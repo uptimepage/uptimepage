@@ -319,6 +319,47 @@ impl ErrorClass {
             Self::Other => ErrorFamily::Other,
         }
     }
+
+    /// What an `error` of this class reads as when the target, not the probe,
+    /// is why no verdict came back. Unreachable: no connection or TLS session
+    /// could be set up, a refusal included, since the host turned the probe
+    /// away. `Timeout` can also land after connect, on an HTTP check whose host
+    /// accepted and then sent nothing, but the stored reason does not say which
+    /// phase ran out, and on a TCP or certificate check it is a connect that
+    /// never finished. Not responding: connected, then nothing came back in
+    /// time. `Transport` and a broken body are neither: the host answered.
+    pub const fn target_word(self) -> Option<&'static str> {
+        match self {
+            Self::Timeout
+            | Self::ConnectTimeout
+            | Self::Connect
+            | Self::ConnectionRefused
+            | Self::ConnectionReset
+            | Self::HostUnreachable
+            | Self::NetworkUnreachable
+            | Self::Tls => Some(UNREACHABLE),
+            Self::NoResponse => Some(NOT_RESPONDING),
+            _ => None,
+        }
+    }
+}
+
+pub const UNREACHABLE: &str = "unreachable";
+pub const NOT_RESPONDING: &str = "not responding";
+
+/// The word a result's status reads as. A stored `error` means the probe
+/// reached no verdict, which a reader takes for the monitoring failing, so one
+/// the target caused says what the target did instead. `error` stays for
+/// failures on the probe's side. A breaker skip repeats the failure that
+/// opened the breaker, so it reads the same as the checks around it.
+pub fn status_word(status: CheckStatus, error: Option<&str>) -> &'static str {
+    if status != CheckStatus::Error {
+        return status.as_str();
+    }
+    error
+        .and_then(strip_served_stale)
+        .and_then(|raw| classify_check_error(raw).target_word())
+        .unwrap_or(status.as_str())
 }
 
 /// A probe that spent its whole budget waiting on the target. Matched on the
@@ -759,6 +800,65 @@ fn fmt_days_label(kind: &str, days: i64, name: &str) -> String {
 mod tests {
     use super::*;
     use crate::domain::SERVED_STALE_PREFIX;
+
+    #[test]
+    fn a_check_that_never_reached_the_target_reads_unreachable() {
+        let skipped = CheckResult::error(uuid::Uuid::nil(), uuid::Uuid::nil(), "connect timeout")
+            .repeated_by_breaker();
+        for raw in [
+            skipped.error.as_deref().unwrap(),
+            "tls handshake reset",
+            "connection refused",
+            "connect timeout",
+            "tls handshake rejected",
+            "timeout",
+        ] {
+            assert_eq!(
+                status_word(CheckStatus::Error, Some(raw)),
+                UNREACHABLE,
+                "{raw}"
+            );
+        }
+    }
+
+    /// The host took the connection and then said nothing: reachable, so the
+    /// word must not contradict the "connected" its cause line reads.
+    #[test]
+    fn a_host_that_connected_and_went_quiet_reads_not_responding() {
+        let skipped = CheckResult::error(uuid::Uuid::nil(), uuid::Uuid::nil(), "no response")
+            .repeated_by_breaker();
+        for raw in ["no response", skipped.error.as_deref().unwrap()] {
+            assert_eq!(
+                status_word(CheckStatus::Error, Some(raw)),
+                NOT_RESPONDING,
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failure_on_the_probe_side_still_reads_error() {
+        for raw in [
+            "circuit_open",
+            "flow engine not configured on this node",
+            "body timeout",
+            "dns: lookup failed",
+            "response headers too large",
+            "reset before response",
+        ] {
+            assert_eq!(status_word(CheckStatus::Error, Some(raw)), "error", "{raw}");
+        }
+        assert_eq!(status_word(CheckStatus::Error, None), "error");
+    }
+
+    #[test]
+    fn only_an_error_status_is_relabelled() {
+        assert_eq!(
+            status_word(CheckStatus::Down, Some("connection refused")),
+            "down"
+        );
+        assert_eq!(status_word(CheckStatus::Up, Some("timeout")), "up");
+    }
 
     #[test]
     fn expands_terse_transport_codes() {

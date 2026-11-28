@@ -2,7 +2,7 @@
    incidents_has_more, `unconfirmed` (failures with no incident to explain them,
    `None` on the share view), and `results_base` — the URL prefix incidents_tab.js
    appends `/results` to for the per-incident timeline. The operator page
-   passes `/api/v1/targets/{id}`; the public share view passes `/m/{token}`,
+   passes `/web/partials/targets/{id}`; the public share view passes `/m/{token}`,
    so no operator target id leaks onto a shared page. `incident_links`, set by
    the including page, adds a link to each incident's own page, which the share
    view cannot open. #}
@@ -61,7 +61,7 @@
           data-ongoing="{% if inc.ongoing %}true{% else %}false{% endif %}"
           class="cursor-pointer border-t border-[color:var(--theme-line)] hover:bg-[color:var(--theme-surface-sunk)]{% if inc.ongoing %} sm-incident-ongoing{% endif %}">
         <td class="whitespace-nowrap px-3 py-3 align-top">
-          <span class="status-badge status-badge--{{ inc.severity }}{% if inc.ongoing %} motion-safe:animate-pulse{% endif %}">{{ inc.severity }}</span>
+          <span class="status-badge status-badge--{{ inc.severity }}{% if inc.ongoing %} motion-safe:animate-pulse{% endif %}">{{ inc.status_word }}</span>
         </td>
         <td class="min-w-0 px-3 py-3 align-top">
           {% if !inc.title.is_empty() %}

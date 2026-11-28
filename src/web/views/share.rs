@@ -56,9 +56,9 @@ use crate::web::views::page_branding::{BrandingView, resolve_branding};
 use crate::web::views::targets_detail::{
     CustomWindow, DEFAULT_RANGE, DetailParams, INCIDENT_DEFAULT_RANGE, INCIDENT_RANGE_KEYS,
     IncidentRow, KpiTrend, LiveDataCache, PingTally, RANGE_KEYS, ResultRow, SUBTAB_INCIDENTS,
-    SUBTAB_MONITOR, UptimeStatsView, WindowLabels, badge_status, fmt_error_display, header_status,
-    load_incidents_data, load_live_data_cached, ongoing_for_target, read_liveness,
-    resolve_incident_window, resolve_window,
+    SUBTAB_MONITOR, UptimeStatsView, WindowLabels, badge_status, banner_ongoing_count,
+    header_status, load_incidents_data, load_live_data_cached, ongoing_for_target, read_liveness,
+    resolve_incident_window, resolve_window, timeline_items,
 };
 use crate::web::views::{RangeOption, build_range_options, resolve_range_key};
 
@@ -248,6 +248,8 @@ pub struct ShareDetailPage {
     pub to_iso: String,
     pub from_human: String,
     pub to_human: String,
+    /// `from` or `to` given in the URL: the live poll stays off.
+    pub custom_window: bool,
     /// Always `None` — the public share surface is not region-filtered; the
     /// field exists so the shared range-pills partial type-checks.
     pub selected_region: Option<String>,
@@ -267,6 +269,9 @@ pub struct ShareDetailPage {
 pub struct ShareLive {
     pub token: String,
     pub range: &'static str,
+    /// The banner reads these, so the poll can raise, change and clear it.
+    pub kind: &'static str,
+    pub ongoing_count: usize,
     pub enabled: bool,
     pub watched: bool,
     pub last_status: &'static str,
@@ -280,6 +285,8 @@ pub struct ShareLive {
     /// Always `false`: remediation advice and the server address are for the
     /// monitor's owner.
     pub owner_view: bool,
+    /// Always `None`, like the page's: the banner partial reads it.
+    pub selected_region: Option<String>,
 }
 
 #[derive(Template, WebTemplate)]
@@ -368,13 +375,11 @@ pub async fn detail(
 
     // The same override the owner's page applies, so one monitor cannot read
     // late on one surface and up on the other.
-    let last_status = header_status(
-        &target,
-        badge_status(
-            live.last_status,
-            read_liveness(&state, resolved.org, &target).await.as_ref(),
-        ),
+    let status = badge_status(
+        live.last_status,
+        read_liveness(&state, resolved.org, &target).await.as_ref(),
     );
+    let last_status = header_status(&target, status);
 
     let watched = target.is_watched();
     Ok(uncached(
@@ -404,6 +409,7 @@ pub async fn detail(
             to_iso: labels.to_iso,
             from_human: labels.from_human,
             to_human: labels.to_human,
+            custom_window: params.from.is_some() || params.to.is_some(),
             selected_region: None,
             show_region: false,
             owner_view: false,
@@ -447,17 +453,19 @@ pub async fn live_partial(
         None,
     )
     .await?;
-    let last_status = header_status(
-        &target,
-        badge_status(
-            live.last_status,
-            read_liveness(&state, resolved.org, &target).await.as_ref(),
-        ),
+    let status = badge_status(
+        live.last_status,
+        read_liveness(&state, resolved.org, &target).await.as_ref(),
     );
+    let last_status = header_status(&target, status);
+    let ongoing_count =
+        banner_ongoing_count(&state, resolved.org, resolved.target_id, last_status).await;
 
     let page = ShareLive {
         token,
         range: range_key,
+        kind: target.check.describe().0,
+        ongoing_count,
         enabled: target.enabled,
         watched: target.is_watched(),
         last_status,
@@ -469,6 +477,7 @@ pub async fn live_partial(
         last_at_iso: Arc::clone(&live.last_at_iso),
         show_region: false,
         owner_view: false,
+        selected_region: None,
     };
     let rendered = page
         .render()
@@ -520,13 +529,11 @@ pub async fn incidents(
     let (kind, address) = target.check.describe();
     let range_base_path = format!("/m/{token}/incidents");
     let results_base = format!("/m/{token}");
-    let last_status = header_status(
-        &target,
-        badge_status(
-            data.last_status,
-            read_liveness(&state, resolved.org, &target).await.as_ref(),
-        ),
+    let status = badge_status(
+        data.last_status,
+        read_liveness(&state, resolved.org, &target).await.as_ref(),
     );
+    let last_status = header_status(&target, status);
 
     let watched = target.is_watched();
     Ok(uncached(
@@ -603,24 +610,8 @@ pub async fn latency(
     }))))
 }
 
-/// One check result as the public timeline drawer sees it. A deliberately
-/// narrow projection of `CheckResult`: no `org_id`/`target_id` (internal tenant
-/// ids), and `error` run through `fmt_error_display` so the served-stale
-/// annotation and raw payloads never reach the anonymous surface.
-#[derive(serde::Serialize)]
-struct ShareResultRow {
-    timestamp: chrono::DateTime<chrono::Utc>,
-    status: &'static str,
-    duration_ms: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    response_code: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-}
-
-/// Token-scoped twin of `results::list_results` — powers the incident-timeline
-/// drawer's `${base}/results` fetch. Returns `{ "items": [...] }` of the
-/// redacted [`ShareResultRow`].
+/// Token-scoped twin of the owner's `timeline_results` — powers the
+/// incident-timeline drawer's `${base}/results` fetch.
 pub async fn results(
     State(state): State<AppState>,
     Path(token): Path<String>,
@@ -641,19 +632,7 @@ pub async fn results(
             None,
         )
         .await?;
-    let items: Vec<ShareResultRow> = rows
-        .into_iter()
-        .map(|r| ShareResultRow {
-            timestamp: r.timestamp,
-            status: r.status.as_str(),
-            duration_ms: r.duration_ms,
-            response_code: r.response_code,
-            error: r.error.as_deref().map(fmt_error_display),
-        })
-        .collect();
-    Ok(uncached(noindexed(Json(
-        serde_json::json!({ "items": items }),
-    ))))
+    Ok(uncached(noindexed(Json(timeline_items(rows)))))
 }
 
 #[cfg(test)]
@@ -801,6 +780,7 @@ mod tests {
             to_iso: "2026-07-13T12:00:00Z".into(),
             from_human: "2026-07-12 12:00 UTC".into(),
             to_human: "2026-07-13 12:00 UTC".into(),
+            custom_window: false,
             selected_region: None,
             show_region: false,
             owner_view: false,
@@ -870,6 +850,8 @@ mod tests {
         ShareLive {
             token: "tok".into(),
             range: "24h",
+            kind: "HTTP",
+            ongoing_count: 0,
             enabled: true,
             watched: true,
             last_status: "up",
@@ -888,6 +870,7 @@ mod tests {
             last_at_iso: Arc::from("2026-07-13T12:00:00Z"),
             show_region: false,
             owner_view: false,
+            selected_region: None,
         }
     }
 
@@ -924,7 +907,12 @@ mod tests {
         assert!(
             html.contains(r#"<span id="share-state-chips" class="contents" hx-swap-oob="true">"#)
         );
-        assert!(html.ends_with("</span>"));
+        assert!(
+            html.ends_with(
+                r#"</span><div id="status-banner" hx-swap-oob="true" data-oob-if-changed class="empty:hidden"></div>"#
+            ),
+            "{html}"
+        );
     }
 
     #[test]
@@ -938,6 +926,16 @@ mod tests {
         // The hx-on it replaced was dead twice over: Function() under the CSP,
         // and dropping hx-trigger cancels neither timer nor from:body listeners.
         assert!(!html.contains("hx-on::response-error"));
+    }
+
+    /// The poll asks for the preset range, so a window from the URL stays put.
+    #[test]
+    fn a_custom_window_on_the_shared_link_is_not_polled() {
+        let mut page = share_page(false);
+        page.custom_window = true;
+        let html = page.render().unwrap();
+        assert!(!html.contains("/m/tok/live"), "{html}");
+        assert!(html.contains(r#"<section id="detail-live-kpi""#));
     }
 
     #[test]

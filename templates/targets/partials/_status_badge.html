@@ -1,6 +1,8 @@
 {# Enabled monitor with no result yet reads "checking…", not "no data".
    An unwired heartbeat reads "waiting": nothing is checking it yet, and one
-   past its period but inside its grace reads "late": overdue, not down. #}
+   past its period but inside its grace reads "late": overdue, not down.
+   One whose target turned it away or went quiet reads "unreachable" or "not
+   responding" in the error colour. #}
 {% macro show(last_status, enabled, oob) -%}
-<span id="detail-status-badge"{% if oob %} hx-swap-oob="true"{% endif %} class="status-badge status-badge--{% if last_status == "up" %}up{% else if last_status == "down" %}down{% else if last_status == "degraded" %}degraded{% else if last_status == "error" %}error{% else if last_status == "waiting" %}pending{% else if last_status == "late" %}late{% else if enabled %}pending{% else %}none{% endif %}">{% if last_status == "up" %}up{% else if last_status == "down" %}down{% else if last_status == "degraded" %}degraded{% else if last_status == "error" %}error{% else if last_status == "waiting" %}waiting for first ping{% else if last_status == "late" %}late{% else if enabled %}checking…{% else %}no data{% endif %}</span>
+<span id="detail-status-badge"{% if oob %} hx-swap-oob="true"{% endif %} class="status-badge status-badge--{% if last_status == "up" %}up{% else if last_status == "down" %}down{% else if last_status == "degraded" %}degraded{% else if last_status == "error" || last_status == "unreachable" || last_status == "not responding" %}error{% else if last_status == "waiting" %}pending{% else if last_status == "late" %}late{% else if enabled %}pending{% else %}none{% endif %}">{% if last_status == "up" %}up{% else if last_status == "down" %}down{% else if last_status == "degraded" %}degraded{% else if last_status == "error" || last_status == "unreachable" || last_status == "not responding" %}{{ last_status }}{% else if last_status == "waiting" %}waiting for first ping{% else if last_status == "late" %}late{% else if enabled %}checking…{% else %}no data{% endif %}</span>
 {%- endmacro %}

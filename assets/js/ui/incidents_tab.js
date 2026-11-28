@@ -58,7 +58,7 @@
         const time = el("time", "font-mono text-xs tabular-nums", fmtTime(ev.timestamp));
         time.dateTime = ev.timestamp;
         const outcome = el("span", "min-w-0 text-body [overflow-wrap:anywhere]");
-        outcome.append(el("span", `status-badge status-badge--${ev.status} mr-2`, ev.status), meta);
+        outcome.append(el("span", `status-badge status-badge--${ev.status} mr-2`, ev.status_word ?? ev.status), meta);
         const row = el("div", "grid grid-cols-1 gap-x-3 gap-y-0.5 py-1 sm:grid-cols-[7rem_11rem_1fr]");
         row.append(el("span", "font-mono text-xs text-quiet", label), time, outcome);
         return row;
@@ -68,7 +68,7 @@
         const body = detail.querySelector("[data-incident-detail-body]");
         if (!body) return;
         // `data-results-base` carries the per-surface results prefix
-        // (`/api/v1/targets/{id}` operator-side, `/m/{token}` on a shared page),
+        // (`/web/partials/targets/{id}` operator-side, `/m/{token}` on a shared page),
         // so the same drawer works without leaking an operator id onto a share.
         const base = row.dataset.resultsBase;
         const fromIso = row.dataset.from;
@@ -89,6 +89,8 @@
         body.replaceChildren(note("# loading timeline…"));
         try {
             const r = await fetch(url, { headers: { "Accept": "application/json" } });
+            // A lapsed session is sent to the login page, which is not JSON.
+            if (r.redirected) throw new Error("signed out, reload the page");
             if (!r.ok) throw new Error(`HTTP ${r.status}`);
             const json = await r.json();
             const items = Array.isArray(json.items) ? json.items : [];

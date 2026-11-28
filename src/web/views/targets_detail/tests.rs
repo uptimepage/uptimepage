@@ -152,6 +152,7 @@ fn sample_page() -> DetailPage {
         to_iso: "2026-05-13T12:00:00Z".into(),
         from_human: "2026-05-12 12:00 UTC".into(),
         to_human: "2026-05-13 12:00 UTC".into(),
+        custom_window: false,
         regions: Vec::new(),
         selected_region: None,
         region_breakdown: Vec::new(),
@@ -280,6 +281,191 @@ fn an_unwatched_monitor_reports_why_instead_of_its_last_result() {
     assert_eq!(super::header_status(&t, "down"), super::HELD);
     t.enabled = true;
     assert_eq!(super::header_status(&t, "up"), super::HELD);
+}
+
+fn refused_note(word: Option<&'static str>) -> FailureNote {
+    FailureNote {
+        causes: vec![crate::targets::FailureCause {
+            text: "connection refused".into(),
+            regions: 1,
+        }],
+        more_causes: 0,
+        region_count: 1,
+        advice: None,
+        word,
+    }
+}
+
+/// A host that refuses outside connections is the target failing, not the
+/// monitoring, so the header must not read like a tool fault. A fold reads the
+/// word its regions agree on; a single stored result reads its own.
+#[test]
+fn an_error_the_target_caused_reads_as_what_the_target_did() {
+    use super::load::reads_as;
+    use crate::domain::{NOT_RESPONDING, UNREACHABLE};
+    let note = refused_note(Some(UNREACHABLE));
+    assert_eq!(reads_as("error", true, Some(&note), None), UNREACHABLE);
+    let split = refused_note(None);
+    assert_eq!(
+        reads_as("error", true, Some(&split), Some(UNREACHABLE)),
+        "error"
+    );
+    // The note lets go of a result older than the fold counts; the row stays.
+    assert_eq!(
+        reads_as("error", false, Some(&split), Some(NOT_RESPONDING)),
+        NOT_RESPONDING
+    );
+    assert_eq!(reads_as("error", false, None, None), "error");
+    assert_eq!(
+        reads_as("down", true, Some(&note), Some(UNREACHABLE)),
+        "down"
+    );
+}
+
+/// Regions that failed differently, then an edit: the vote still reads
+/// `error` while the note sees none of it. The newest row is one region and
+/// must not speak for the others.
+#[test]
+fn a_region_vote_without_a_note_reads_error() {
+    use super::load::reads_as;
+    use crate::domain::NOT_RESPONDING;
+    assert_eq!(reads_as("error", true, None, Some(NOT_RESPONDING)), "error");
+    assert_eq!(reads_as("error", true, None, Some("up")), "error");
+}
+
+/// Connected, then silent: the banner says so in the down style, and the
+/// badge keeps the error colour.
+#[test]
+fn a_quiet_host_reads_not_responding() {
+    let mut page = sample_page();
+    page.last_status = crate::domain::NOT_RESPONDING;
+    let html = page.render().unwrap();
+    assert!(
+        html.contains("<strong>Monitor is not responding.</strong>"),
+        "{html}"
+    );
+    assert!(html.contains(r#"status-badge status-badge--error">not responding</span>"#));
+}
+
+#[test]
+fn an_unreachable_monitor_gets_the_down_banner_and_an_error_badge() {
+    let mut page = sample_page();
+    page.last_status = crate::domain::UNREACHABLE;
+    let html = page.render().unwrap();
+    assert!(html.contains("<strong>Monitor is unreachable.</strong>"));
+    assert!(html.contains(r#"status-badge status-badge--error">unreachable</span>"#));
+    assert!(!html.contains("Monitor check failed."));
+}
+
+/// The poll changes the badge, so it must change the banner beside it too:
+/// one read refused and the other "check failed" says two things at once.
+#[test]
+fn the_live_poll_carries_the_banner_with_the_badge() {
+    let mut live = sample_live();
+    live.last_status = crate::domain::UNREACHABLE;
+    live.ongoing_count = 1;
+    let html = live.render().unwrap();
+    assert!(
+        html.contains(r#"<div id="status-banner" hx-swap-oob="true" data-oob-if-changed"#),
+        "{html}"
+    );
+    assert!(html.contains("<strong>Monitor is unreachable.</strong> An incident is open"));
+
+    live.last_status = "up";
+    let html = live.render().unwrap();
+    assert!(
+        html.contains(
+            r#"<div id="status-banner" hx-swap-oob="true" data-oob-if-changed class="empty:hidden"></div>"#
+        ),
+        "{html}"
+    );
+}
+
+/// The polls skip the incident count where the banner would not show it, so
+/// that rule has to match the template.
+#[test]
+fn the_poll_counts_incidents_only_where_the_banner_reads_them() {
+    for status in [
+        "",
+        "up",
+        "degraded",
+        "waiting",
+        "late",
+        "down",
+        "error",
+        super::PAUSED,
+        super::HELD,
+        crate::domain::UNREACHABLE,
+    ] {
+        let banner = |count| {
+            let mut live = sample_live();
+            live.last_status = status;
+            live.ongoing_count = count;
+            let html = live.render().unwrap();
+            let start = html.find(r#"<div id="status-banner""#).unwrap();
+            let end = html.find(r#"<div id="failure-note""#).unwrap();
+            html[start..end].to_owned()
+        };
+        assert_eq!(
+            banner(0) != banner(1),
+            super::banner_counts_incidents(status),
+            "{status}"
+        );
+    }
+}
+
+/// One region refusing opens nothing while the policy waits on the others.
+#[test]
+fn a_region_view_says_an_incident_needs_enough_regions() {
+    let mut page = sample_page();
+    page.last_status = "down";
+    page.ongoing_count = 0;
+    let html = page.render().unwrap();
+    assert!(html.contains("An incident opens once the failures persist."));
+    assert!(!html.contains("in enough regions"), "{html}");
+    page.selected_region = Some("eu".into());
+    let html = page.render().unwrap();
+    assert!(
+        html.contains("An incident opens once the failures persist in enough regions."),
+        "{html}"
+    );
+}
+
+/// A window from the URL does not move, so the poll must not swap in the
+/// preset range a minute later.
+#[test]
+fn a_custom_window_is_not_polled() {
+    let mut page = sample_page();
+    assert!(page.render().unwrap().contains("/live?range=24h"));
+    page.custom_window = true;
+    let html = page.render().unwrap();
+    assert!(!html.contains("/live?range="), "{html}");
+    assert!(html.contains(r#"<section id="detail-live-kpi""#));
+}
+
+#[test]
+fn the_page_banner_is_not_out_of_band() {
+    let html = sample_page().render().unwrap();
+    assert!(
+        html.contains(r#"<div id="status-banner" data-oob-if-changed class="empty:hidden">"#),
+        "{html}"
+    );
+}
+
+/// The drawer picks its events by the stored status and labels them by what
+/// they read as, so an expanded incident says what its row says.
+#[test]
+fn a_timeline_check_that_never_connected_reads_unreachable() {
+    let refused = CheckResult::error(Uuid::nil(), Uuid::nil(), "connection refused");
+    let skipped =
+        CheckResult::error(Uuid::nil(), Uuid::nil(), "body timeout").repeated_by_breaker();
+    let json = super::timeline_items(vec![refused, skipped]);
+    let items = json["items"].as_array().unwrap();
+    assert_eq!(items[0]["status"], "error");
+    assert_eq!(items[0]["status_word"], "unreachable");
+    assert_eq!(items[1]["status"], "error");
+    assert_eq!(items[1]["status_word"], "error");
+    assert!(items[0].get("target_id").is_none());
 }
 
 /// Paused while down: no red banner, and a grey note only when an incident is
@@ -1229,6 +1415,9 @@ fn sample_live() -> DetailLive {
         id: "00000000-0000-0000-0000-000000000001".into(),
         name: "api".into(),
         range: "24h",
+        kind: "HTTP",
+        enabled: true,
+        ongoing_count: 0,
         watched: true,
         last_status: "up",
         uptime: Arc::new(UptimeStatsView {
@@ -1274,7 +1463,7 @@ fn live_partial_renders_kpi_swap_target_plus_oob_ribbon() {
     assert!(html.starts_with("<section id=\"detail-live-kpi\""));
     assert!(html.contains("</section><div id=\"detail-ribbon\""));
     assert!(html.contains("</div><span id=\"detail-status-badge\""));
-    assert!(html.ends_with("</span><div id=\"failure-note\" hx-swap-oob=\"true\" hidden class=\"alert-card alert-card--muted space-y-1\" role=\"note\"></div>"));
+    assert!(html.ends_with("</span><div id=\"status-banner\" hx-swap-oob=\"true\" data-oob-if-changed class=\"empty:hidden\"></div><div id=\"failure-note\" hx-swap-oob=\"true\" hidden class=\"alert-card alert-card--muted space-y-1\" role=\"note\"></div>"));
     // The ribbon rides along as an out-of-band swap so the newest cell stays
     // current without a full-page reload; the recent-results table is gone.
     assert!(html.contains(r#"id="detail-ribbon""#));
@@ -1301,7 +1490,7 @@ fn live_partial_seams_stay_bare_for_a_heartbeat_monitor() {
     assert!(html.contains("</section><div id=\"detail-ribbon\""));
     assert!(html.contains("</div><div id=\"hb-liveness\""));
     assert!(html.contains("</div><span id=\"detail-status-badge\""));
-    assert!(html.ends_with("</span><div id=\"failure-note\" hx-swap-oob=\"true\" hidden class=\"alert-card alert-card--muted space-y-1\" role=\"note\"></div>"));
+    assert!(html.ends_with("</span><div id=\"status-banner\" hx-swap-oob=\"true\" data-oob-if-changed class=\"empty:hidden\"></div><div id=\"failure-note\" hx-swap-oob=\"true\" hidden class=\"alert-card alert-card--muted space-y-1\" role=\"note\"></div>"));
 }
 
 #[test]
@@ -1798,6 +1987,7 @@ fn ongoing_row() -> IncidentRow {
     IncidentRow {
         id: Uuid::from_u128(0x0000_0001),
         severity: "down",
+        status_word: "down",
         started_at: Utc.with_ymd_and_hms(2026, 5, 13, 11, 50, 0).unwrap(),
         ended_at: None,
         duration_secs: None,
@@ -1816,6 +2006,7 @@ fn resolved_row() -> IncidentRow {
     IncidentRow {
         id: Uuid::from_u128(0x0000_0002),
         severity: "down",
+        status_word: "down",
         started_at: Utc.with_ymd_and_hms(2026, 5, 12, 8, 0, 0).unwrap(),
         ended_at: Some(Utc.with_ymd_and_hms(2026, 5, 12, 8, 7, 0).unwrap()),
         duration_secs: Some(420),
@@ -2287,6 +2478,16 @@ fn a_record_already_expired_shows_no_cached_until() {
 }
 
 #[test]
+fn a_refused_connection_row_reads_unreachable() {
+    let html = owner_rows(vec![failed_row(None)]);
+    assert!(
+        html.contains(r#"status-badge status-badge--error">unreachable</span>"#),
+        "{html}"
+    );
+    assert!(html.contains("result-row--bad"));
+}
+
+#[test]
 fn a_failure_without_a_path_shows_no_network_lines() {
     let html = owner_rows(vec![failed_row(None)]);
     for label in ["server IP:", "tried:", "final URL:", "dns "] {
@@ -2527,7 +2728,7 @@ fn live_partial_seams_stay_bare_with_a_facts_card() {
         "{html}"
     );
     assert!(html.contains("</section><span id=\"detail-status-badge\""));
-    assert!(html.ends_with("</span><div id=\"failure-note\" hx-swap-oob=\"true\" hidden class=\"alert-card alert-card--muted space-y-1\" role=\"note\"></div>"));
+    assert!(html.ends_with("</span><div id=\"status-banner\" hx-swap-oob=\"true\" data-oob-if-changed class=\"empty:hidden\"></div><div id=\"failure-note\" hx-swap-oob=\"true\" hidden class=\"alert-card alert-card--muted space-y-1\" role=\"note\"></div>"));
 }
 
 #[test]
@@ -2558,6 +2759,7 @@ fn silent_ping_note(regions: usize, advice: Option<crate::domain::CheckAdvice>) 
         more_causes: 0,
         region_count: regions,
         advice,
+        word: None,
     }
 }
 
@@ -2606,6 +2808,7 @@ fn a_diagnosed_block_reads_as_recommended_with_no_generic_hint() {
         advice: Some(CheckAdvice::Diagnosed(
             CheckDiagnosticKind::AccessInterference,
         )),
+        word: None,
     });
     let html = page.render().unwrap();
     assert!(html.contains("access-policy block detected at the Cloudflare edge"));
@@ -2629,7 +2832,7 @@ fn the_live_poll_swaps_the_note_in() {
     live.last_status = "down";
     live.failure = Some(silent_ping_note(1, Some(SILENT_HOST)));
     let html = live.render().unwrap();
-    assert!(html.contains(r#"</span><div id="failure-note" hx-swap-oob="true" class="#));
+    assert!(html.contains(r#"</div><div id="failure-note" hx-swap-oob="true" class="#));
     assert!(html.contains("Many firewalls drop ICMP"));
     assert!(html.ends_with("</div>"));
 }

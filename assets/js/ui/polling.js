@@ -8,6 +8,9 @@
 // share token, deleted monitor, unpublished page — or answers 401, a private
 // page this browser may no longer read.
 //
+// [data-oob-if-changed] elements take an out-of-band swap only when it changes
+// them: a polled alert re-inserted as it was would be read out every interval.
+//
 // Not an hx-trigger filter or an hx-on attribute: htmx compiles both with
 // Function(), which the status-page CSP forbids, and drops a filter it can't
 // compile without saying so.
@@ -18,6 +21,13 @@
         if (elt && elt.matches && elt.matches("[data-poll-pause]")) {
             ev.preventDefault();
         }
+    });
+
+    document.body.addEventListener("htmx:oobBeforeSwap", (ev) => {
+        const { target, fragment } = ev.detail;
+        if (!target?.matches?.("[data-oob-if-changed]")) return;
+        const next = fragment?.firstElementChild;
+        if (next && next.innerHTML === target.innerHTML) ev.detail.shouldSwap = false;
     });
 
     document.addEventListener("visibilitychange", () => {

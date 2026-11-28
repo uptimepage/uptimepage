@@ -21,7 +21,7 @@
     {% if r.status == "up" %}<span class="status-badge status-badge--up">up</span>
     {% else if r.status == "down" %}<span class="status-badge status-badge--down">down</span>
     {% else if r.status == "degraded" %}<span class="status-badge status-badge--degraded">degraded</span>
-    {% else %}<span class="status-badge status-badge--error">{{ r.status }}</span>{% endif %}
+    {% else %}<span class="status-badge status-badge--error">{{ r.status_word }}</span>{% endif %}
   </td>
   <td class="px-3 py-2 text-body">{{ r.duration_ms }} ms</td>
   <td class="px-3 py-2 font-mono text-xs text-body">{{ r.response_code }}</td>

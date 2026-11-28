@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::domain::agent_wire::StepOutcome;
-use crate::domain::{CheckResult, CheckStatus, Incident, IncidentImpact, NetworkPath};
+use crate::domain::{CheckResult, CheckStatus, Incident, IncidentImpact, NetworkPath, status_word};
 use crate::storage::UptimeStats;
 use crate::templates::filters;
 use crate::templates::format::{fmt_human, fmt_ts};
@@ -16,10 +16,44 @@ use super::facts::{CHIPS_SHOWN, Facts};
 use super::fmt_error_display;
 use crate::web::views::dashboard;
 
+/// One check as the incident timeline drawer shows it, on the owner's page and
+/// on a shared link alike. Narrow on purpose: no tenant ids, and `error` run
+/// through `fmt_error_display` so the served-stale annotation and raw payloads
+/// never reach the anonymous surface. `status` picks the events and colours
+/// them; `status_word` is what they read as.
+#[derive(serde::Serialize)]
+struct TimelineResult {
+    timestamp: DateTime<Utc>,
+    status: &'static str,
+    status_word: &'static str,
+    duration_ms: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_code: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// The drawer's `{ "items": [...] }` body.
+pub(crate) fn timeline_items(rows: Vec<CheckResult>) -> serde_json::Value {
+    let items: Vec<TimelineResult> = rows
+        .into_iter()
+        .map(|r| TimelineResult {
+            timestamp: r.timestamp,
+            status: r.status.as_str(),
+            status_word: status_word(r.status, r.error.as_deref()),
+            duration_ms: r.duration_ms,
+            response_code: r.response_code,
+            error: r.error.as_deref().map(fmt_error_display),
+        })
+        .collect();
+    serde_json::json!({ "items": items })
+}
+
 #[derive(Clone)]
 pub struct ResultRow {
     pub timestamp: chrono::DateTime<chrono::Utc>,
     pub status: &'static str,
+    pub status_word: &'static str,
     pub duration_ms: u32,
     pub response_code: String,
     pub error: String,
@@ -137,6 +171,7 @@ pub struct IncidentRow {
     pub id: Uuid,
     /// "down" | "error" | "degraded" — drives the `status-badge--*` CSS class.
     pub severity: &'static str,
+    pub status_word: &'static str,
     pub started_at: DateTime<Utc>,
     pub ended_at: Option<DateTime<Utc>>,
     /// `Some(secs)` for closed incidents (template renders via
@@ -228,6 +263,10 @@ pub struct DetailLive {
     pub id: String,
     pub name: String,
     pub range: &'static str,
+    /// The banner reads these, so the poll can raise, change and clear it.
+    pub kind: &'static str,
+    pub enabled: bool,
+    pub ongoing_count: usize,
     /// Enabled and not held: an empty status then reads "checking…".
     pub watched: bool,
     pub last_status: &'static str,
@@ -538,6 +577,7 @@ impl From<CheckResult> for ResultRow {
         Self {
             timestamp: r.timestamp,
             status: r.status.as_str(),
+            status_word: status_word(r.status, r.error.as_deref()),
             duration_ms: r.duration_ms,
             response_code: r.response_code.map(|c| c.to_string()).unwrap_or_default(),
             error,
@@ -575,6 +615,7 @@ impl From<Incident> for IncidentRow {
         Self {
             id: inc.id,
             severity: inc.status.as_str(),
+            status_word: status_word(inc.status, inc.error_sample.as_deref()),
             started_at: inc.started_at,
             ended_at: inc.ended_at,
             duration_secs,

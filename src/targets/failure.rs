@@ -3,7 +3,7 @@
 
 use chrono::{DateTime, Duration, Utc};
 
-use crate::domain::{CheckAdvice, CheckStatus, OrgId, Target, explain_check_error};
+use crate::domain::{CheckAdvice, CheckStatus, OrgId, Target, explain_check_error, status_word};
 use crate::storage::traits::{ClampedRange, RegionNewest};
 use crate::storage::{ResultsStore, TimeRange};
 
@@ -34,15 +34,19 @@ pub struct FailureNote {
     /// about the target instead. A diagnostic's guidance rests on evidence, so
     /// it holds either way.
     pub advice: Option<CheckAdvice>,
+    /// What the monitor's `error` reads as when every region in view whose
+    /// check reached no verdict says the same thing about the host. `None`
+    /// when they differ, or when any of them is a fault on the probe's side.
+    pub word: Option<&'static str>,
 }
 
 impl FailureNote {
     /// `region` narrows the causes to that region's own. The advice is a
     /// statement about the monitor, so it reads every region either way.
-    fn fold(rows: &[RegionNewest], region: Option<&str>, now: DateTime<Utc>) -> Option<Self> {
+    fn fold(rows: &[RegionNewest], region: Option<&str>, at: DateTime<Utc>) -> Option<Self> {
         // The denominator the status fold votes by: a region that stopped
         // reporting must not freeze its last verdict into the answer.
-        let reporting_since = now - Duration::hours(FOLD_LOOKBACK_HOURS);
+        let reporting_since = at - Duration::hours(FOLD_LOOKBACK_HOURS);
         let reporting: Vec<&RegionNewest> =
             rows.iter().filter(|r| r.at >= reporting_since).collect();
         let passed = rows.iter().any(|r| r.passed);
@@ -70,6 +74,14 @@ impl FailureNote {
         if causes.is_empty() {
             return None;
         }
+        let mut words = in_view
+            .iter()
+            .filter(|r| r.status == CheckStatus::Error)
+            .map(|r| status_word(r.status, r.error.as_deref()));
+        let word = words
+            .next()
+            .filter(|first| *first != CheckStatus::Error.as_str())
+            .filter(|first| words.all(|w| w == *first));
         causes.sort_by_key(|c| std::cmp::Reverse(c.regions));
         let more_causes = causes.len().saturating_sub(CAUSES_SHOWN);
         causes.truncate(CAUSES_SHOWN);
@@ -78,40 +90,59 @@ impl FailureNote {
             more_causes,
             region_count: in_view.len(),
             advice,
+            word,
         })
     }
 }
 
-/// `status` is the one the caller shows for the monitor; nothing is read for
-/// one that is not failing. Best-effort: a failed read costs the note, never
-/// the page around it.
+/// `status` is the one the caller shows for the monitor, read now or, for a
+/// window with a fixed end, over `lookback`: the span before that end the
+/// status was read from, already clamped to what the plan shows. Nothing is
+/// read for a status that is not failing. Best-effort: a failed read costs the
+/// note, never the page around it.
 pub async fn failure_note(
     results: &dyn ResultsStore,
     org: OrgId,
     target: &Target,
     status: &str,
     region: Option<&str>,
+    lookback: Option<ClampedRange>,
 ) -> Option<FailureNote> {
     if !matches!(status, "down" | "error" | "degraded") {
         return None;
     }
-    let now = Utc::now();
-    let since = target
-        .created_at
-        .max(target.updated_at)
-        .max(now - Duration::days(SETUP_LOOKBACK_DAYS));
-    // Current state, not history browsing, so the plan's window does not
-    // apply. A probe clock a little ahead of ours must not hide its newest run.
-    let range = ClampedRange::unclamped(TimeRange {
-        from: since,
-        to: now + Duration::minutes(5),
-    });
+    // Current state is not history browsing, so the plan's window does not
+    // apply, and a probe clock a little ahead of ours must not hide its newest
+    // run. A fixed window holds nothing past its end, and an edit after that
+    // end changed a check it never saw run; earlier edits are not kept, so such
+    // a window reads from creation.
+    let (floor, at, to, set_up) = match lookback {
+        Some(range) => {
+            let set_up = if target.updated_at <= range.to {
+                target.updated_at
+            } else {
+                target.created_at
+            };
+            (range.from, range.to, range.to, set_up)
+        }
+        None => {
+            let now = Utc::now();
+            (
+                now - Duration::days(SETUP_LOOKBACK_DAYS),
+                now,
+                now + Duration::minutes(5),
+                target.updated_at,
+            )
+        }
+    };
+    let since = target.created_at.max(set_up).max(floor);
+    let range = ClampedRange::unclamped(TimeRange { from: since, to });
     let rows = results
         .newest_by_region(org, target.id, range)
         .await
         .map_err(|err| tracing::warn!(error = %err, "failure note unavailable"))
         .ok()?;
-    FailureNote::fold(&rows, region, now)
+    FailureNote::fold(&rows, region, at)
 }
 
 #[cfg(test)]
@@ -119,7 +150,7 @@ mod tests {
     use super::*;
     use crate::domain::{
         CheckDiagnostic, CheckDiagnosticKind, CheckHint, CheckResult, DiagnosticConfidence,
-        EdgeProvider,
+        EdgeProvider, NOT_RESPONDING, UNREACHABLE,
     };
     use crate::storage::{InMemorySink, ResultSink};
     use uuid::Uuid;
@@ -266,6 +297,49 @@ mod tests {
         assert_eq!(note.advice, Some(SILENT_HOST));
     }
 
+    #[test]
+    fn regions_that_could_not_connect_read_unreachable() {
+        let reset = region("eu", CheckStatus::Error, Some("tls handshake reset"));
+        let refused = region("us", CheckStatus::Error, Some("connection refused"));
+        assert_eq!(
+            fold(&[reset.clone(), refused]).unwrap().word,
+            Some(UNREACHABLE)
+        );
+
+        let internal = region(
+            "ap",
+            CheckStatus::Error,
+            Some("flow engine not configured on this node"),
+        );
+        assert_eq!(fold(&[reset.clone(), internal.clone()]).unwrap().word, None);
+        assert_eq!(fold(&[internal, reset]).unwrap().word, None);
+        assert_eq!(fold(&[silent("eu")]).unwrap().word, None);
+    }
+
+    /// A host refusing one region and hanging on another is doing two
+    /// different things, and neither word covers both.
+    #[test]
+    fn regions_failing_the_host_differently_agree_on_no_word() {
+        let refused = region("eu", CheckStatus::Error, Some("connection refused"));
+        let quiet = region("us", CheckStatus::Error, Some("no response"));
+        assert_eq!(
+            fold(std::slice::from_ref(&quiet)).unwrap().word,
+            Some(NOT_RESPONDING)
+        );
+        assert_eq!(fold(&[refused, quiet]).unwrap().word, None);
+    }
+
+    #[test]
+    fn a_breaker_skip_keeps_the_failure_it_repeats() {
+        let timeout = CheckResult::error(Uuid::nil(), Uuid::nil(), "connect timeout");
+        let skipped = timeout.repeated_by_breaker();
+        let rows = [
+            region("eu", CheckStatus::Error, timeout.error.as_deref()),
+            region("us", CheckStatus::Error, skipped.error.as_deref()),
+        ];
+        assert_eq!(fold(&rows).unwrap().word, Some(UNREACHABLE));
+    }
+
     fn result(target: &Target, ago: Duration, error: Option<&str>) -> CheckResult {
         let mut result = CheckResult::error(target.id, Uuid::nil(), error.unwrap_or_default());
         result.timestamp = Utc::now() - ago;
@@ -288,7 +362,7 @@ mod tests {
     ) -> Option<FailureNote> {
         let sink = InMemorySink::new();
         sink.write_batch(results).await.unwrap();
-        failure_note(&sink, OrgId(Uuid::nil()), target, status, None).await
+        failure_note(&sink, OrgId(Uuid::nil()), target, status, None, None).await
     }
 
     fn monitor(created: Duration, edited: Duration) -> Target {
@@ -343,6 +417,53 @@ mod tests {
             let note = note_for(&target, "down", &results).await.unwrap();
             assert_eq!(note.advice, advice, "pass {passed} ago");
         }
+    }
+
+    /// The edit's timestamp comes from another clock, which may run a little
+    /// ahead: the edit still hides what came before it.
+    #[tokio::test]
+    async fn an_edit_stamped_ahead_of_our_clock_still_hides_the_rows_before_it() {
+        let mut target = monitor(Duration::days(2), Duration::zero());
+        target.updated_at = Utc::now() + Duration::seconds(2);
+        let failing = [result(&target, Duration::minutes(1), SILENCE)];
+        assert_eq!(note_for(&target, "down", &failing).await, None);
+    }
+
+    /// A window with a fixed end reads its status as of that end, so the note
+    /// explains the failure then: not a later check, not one an edit since has
+    /// hidden, and nothing from before what the plan shows.
+    #[tokio::test]
+    async fn a_fixed_window_explains_the_failure_at_its_end() {
+        let target = monitor(Duration::days(2), Duration::hours(1));
+        let end = Utc::now() - Duration::hours(2);
+        let mut then = CheckResult::error(target.id, Uuid::nil(), "body timeout");
+        then.timestamp = end - Duration::hours(1);
+        let mut just_after = CheckResult::error(target.id, Uuid::nil(), "connection refused");
+        just_after.timestamp = end + Duration::minutes(2);
+        let mut latest = just_after.clone();
+        latest.timestamp = Utc::now() - Duration::minutes(1);
+        let sink = InMemorySink::new();
+        sink.write_batch(&[then, just_after, latest]).await.unwrap();
+        let read =
+            |lookback| failure_note(&sink, OrgId(Uuid::nil()), &target, "error", None, lookback);
+        assert_eq!(read(None).await.unwrap().word, Some(UNREACHABLE));
+        let lookback = ClampedRange::unclamped(TimeRange {
+            from: end - Duration::days(SETUP_LOOKBACK_DAYS),
+            to: end,
+        });
+        let past = read(Some(lookback))
+            .await
+            .expect("the edit since keeps no row out");
+        assert_eq!(past.word, None);
+        let clamped = ClampedRange::unclamped(TimeRange {
+            from: end - Duration::minutes(30),
+            to: end,
+        });
+        assert_eq!(read(Some(clamped)).await, None, "past the plan's floor");
+        assert_eq!(
+            past.causes[0].text,
+            explain_check_error(Some("body timeout"), None).unwrap()
+        );
     }
 
     #[test]

@@ -1414,6 +1414,180 @@ async fn the_check_drawer_shows_the_network_path_of_a_failed_check() {
     assert!(html.contains("cached until"), "{html}");
 }
 
+/// The owner's incident drawer labels a refused check the way the incident row
+/// above it does, and an id from outside the org reads as missing.
+#[tokio::test]
+async fn the_incident_drawer_reads_a_refused_check_as_unreachable() {
+    let state = common::build_test_app_state(|_| {});
+    let sink = state.result_sink.clone();
+    let router = common::with_session(
+        uptimepage::build_app_router(state, tokio_util::sync::CancellationToken::new()),
+        common::test_user_id(),
+        Some(common::test_org_id()),
+        Some("test-owner-session"),
+    );
+    let id = create_http_target(&router, "refused-host").await;
+    let at = chrono::Utc::now() - chrono::Duration::minutes(5);
+    sink.write_batch(&[uptimepage::domain::CheckResult {
+        timestamp: at,
+        ..uptimepage::domain::CheckResult::error(
+            id.parse().expect("target id"),
+            common::test_org_id().0,
+            "connection refused",
+        )
+    }])
+    .await
+    .expect("seed a refused check");
+
+    let from =
+        (at - chrono::Duration::minutes(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let to = (at + chrono::Duration::minutes(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let uri = format!("/web/partials/targets/{id}/results?from={from}&to={to}");
+    let resp = router
+        .clone()
+        .oneshot(Request::get(uri.clone()).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+    let json: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+    assert_eq!(json["items"][0]["status"], "error", "{json}");
+    assert_eq!(json["items"][0]["status_word"], "unreachable", "{json}");
+
+    let foreign = uuid::Uuid::new_v4();
+    let resp = router
+        .oneshot(
+            Request::get(format!("/web/partials/targets/{foreign}/results"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+/// The header reads what the target did. A host gone quiet after connecting is
+/// not responding; a refusal older than the region fold counts is read from
+/// the one stored result the badge falls back to.
+#[tokio::test]
+async fn the_header_says_what_the_target_did() {
+    let state = common::build_test_app_state(|_| {});
+    let sink = state.result_sink.clone();
+    let router = common::with_session(
+        uptimepage::build_app_router(state, tokio_util::sync::CancellationToken::new()),
+        common::test_user_id(),
+        Some(common::test_org_id()),
+        Some("test-owner-session"),
+    );
+    let page = |id: String| {
+        let router = router.clone();
+        async move {
+            let resp = router
+                .oneshot(
+                    Request::get(format!("/targets/{id}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            body_text(resp).await
+        }
+    };
+    let seed = |id: &str, ago: chrono::Duration, error: &str| uptimepage::domain::CheckResult {
+        timestamp: chrono::Utc::now() - ago,
+        ..uptimepage::domain::CheckResult::error(
+            id.parse().expect("target id"),
+            common::test_org_id().0,
+            error,
+        )
+    };
+
+    let quiet = create_http_target(&router, "quiet-host").await;
+    sink.write_batch(&[seed(&quiet, chrono::Duration::zero(), "no response")])
+        .await
+        .expect("seed");
+    let html = page(quiet).await;
+    assert!(
+        html.contains("<strong>Monitor is not responding.</strong>"),
+        "{html}"
+    );
+
+    let refused = create_http_target(&router, "refused-long-ago").await;
+    sink.write_batch(&[seed(
+        &refused,
+        chrono::Duration::hours(30),
+        "connection refused",
+    )])
+    .await
+    .expect("seed");
+    let html = page(refused).await;
+    assert!(
+        html.contains(r#"status-badge status-badge--error">unreachable</span>"#),
+        "{html}"
+    );
+    assert!(html.contains("<strong>Monitor is unreachable.</strong>"));
+}
+
+/// An explicit `to` is a fixed end however recent: the header reads the
+/// failure up to it, not a refusal a minute later. The monitor predates the
+/// window, so only that end keeps the refusal out.
+#[tokio::test]
+async fn a_recent_fixed_window_reads_its_failure_up_to_its_end() {
+    use chrono::{Duration, SecondsFormat, Utc};
+    use uptimepage::domain::{CheckResult, humanize_check_error};
+
+    let mut state = common::build_test_app_state(|_| {});
+    let targets = std::sync::Arc::new(uptimepage::storage::InMemoryTargetStore::new());
+    let mut target = common::http_target("127.0.0.1:9".parse().unwrap(), "/", 60_000);
+    target.created_at = Utc::now() - Duration::days(2);
+    target.updated_at = target.created_at;
+    let id = target.id;
+    targets.insert(target);
+    state.target_store = targets;
+    let sink = state.result_sink.clone();
+    let router = common::with_session(
+        uptimepage::build_app_router(state, tokio_util::sync::CancellationToken::new()),
+        common::test_user_id(),
+        Some(common::test_org_id()),
+        Some("test-owner-session"),
+    );
+
+    let end = Utc::now() - Duration::minutes(2);
+    let at = |offset: Duration, error: &str| CheckResult {
+        timestamp: end + offset,
+        ..CheckResult::error(id, common::test_org_id().0, error)
+    };
+    sink.write_batch(&[
+        at(-Duration::minutes(1), "body timeout"),
+        at(Duration::minutes(1), "connection refused"),
+    ])
+    .await
+    .expect("seed");
+
+    let to = end.to_rfc3339_opts(SecondsFormat::Secs, true);
+    let resp = router
+        .oneshot(
+            Request::get(format!("/targets/{id}?to={to}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = body_text(resp).await;
+    assert!(
+        html.contains(r#"status-badge status-badge--error">error</span>"#),
+        "{html}"
+    );
+    assert!(html.contains("<strong>Monitor check failed.</strong>"));
+    assert!(
+        html.contains(&humanize_check_error("body timeout")),
+        "{html}"
+    );
+    assert!(!html.contains(&humanize_check_error("connection refused")));
+    assert!(!html.contains(">unreachable<"));
+}
+
 /// A monitor that has not passed since it was created says why under its
 /// banner and what to try; the first pass retires the advice, not the cause.
 #[tokio::test]
@@ -1476,7 +1650,8 @@ async fn a_monitor_that_never_passed_explains_itself_on_its_page() {
     sink.write_batch(&[passed, not_found(2)])
         .await
         .expect("seed a pass, then a failure");
-    let html = page(format!("/targets/{id}")).await;
+    // Another range: the note rides in the live data, cached for seconds.
+    let html = page(format!("/targets/{id}?range=7d")).await;
     assert!(html.contains("unexpected status 404"), "{html}");
     assert!(
         !html.contains(HINT),
@@ -1628,9 +1803,10 @@ async fn a_diagnosed_block_shows_its_guidance_and_no_generic_hint() {
         }),
         ..CheckResult::error(target_id, org_id, "unexpected status 403")
     };
-    let page = || {
+    // A range per read: the note rides in the live data, cached for seconds.
+    let page = |range: &str| {
         let router = router.clone();
-        let uri = format!("/targets/{id}");
+        let uri = format!("/targets/{id}?range={range}");
         async move {
             let resp = router
                 .oneshot(Request::get(uri).body(Body::empty()).unwrap())
@@ -1645,12 +1821,12 @@ async fn a_diagnosed_block_shows_its_guidance_and_no_generic_hint() {
     const RECOMMENDED: &str = r#"<span class="flag-label">recommended</span>"#;
 
     sink.write_batch(&[refused(0, false)]).await.expect("seed");
-    let html = page().await;
+    let html = page("24h").await;
     assert!(html.contains(GENERIC), "a bare 403 gets the hint: {html}");
     assert!(!html.contains(RECOMMENDED));
 
     sink.write_batch(&[refused(1, true)]).await.expect("seed");
-    let html = page().await;
+    let html = page("7d").await;
     assert!(
         html.contains("access-policy block detected at the Cloudflare edge"),
         "{html}"
@@ -1670,7 +1846,7 @@ async fn a_diagnosed_block_shows_its_guidance_and_no_generic_hint() {
     sink.write_batch(&[passed, refused(3, true)])
         .await
         .expect("seed");
-    let html = page().await;
+    let html = page("30d").await;
     assert!(html.contains(RECOMMENDED), "{html}");
     assert!(html.contains(GUIDANCE));
 }

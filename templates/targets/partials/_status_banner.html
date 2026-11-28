@@ -1,29 +1,35 @@
-{# Current-state banner, shared by the operator and share headers so the two
-   cannot drift apart. Needs `last_status`, `ongoing_count`, `enabled` and
-   `public_view` in scope; a shared link's viewer is not the account holder.
+{#- Current-state banner, shared by the operator and share headers so the two
+   cannot drift apart. Needs `last_status`, `ongoing_count`, `enabled`,
+   `selected_region` and `public_view` in scope; a shared link's viewer is not
+   the account holder. One region failing opens nothing while the monitor's
+   policy waits for more, so a region view says so.
    A paused or held monitor is not checked, so its open incident is
    explained rather than reported as an outage happening now.
    A count of zero is also what a failed count reads as, so nothing here
-   asserts that no incident exists — only that one is open when it is. #}
-{% if last_status == "down" %}
+   asserts that no incident exists — only that one is open when it is.
+   Always rendered, empty and so hidden when there is nothing to say, so the
+   live poll (`banner_oob`) can raise, change and clear it. Unchanged, the
+   poll leaves it alone: a re-inserted alert would be read out again. -#}
+<div id="status-banner"{% if banner_oob %} hx-swap-oob="true"{% endif %} data-oob-if-changed class="empty:hidden">
+{%- if last_status == "down" || last_status == "unreachable" || last_status == "not responding" %}
 <div class="alert-card alert-card--error" role="alert" aria-live="polite">
-  <strong>Monitor is down.</strong>
+  <strong>Monitor is {{ last_status }}.</strong>
   {%- if ongoing_count > 0 %} An incident is open — see the Incidents tab for details.
-  {%- else %} An incident opens once the failures persist.{% endif %}
+  {%- else %} An incident opens once the failures persist{% if selected_region.is_some() %} in enough regions{% endif %}.{% endif %}
 </div>
-{% else if last_status == "error" %}
+{%- else if last_status == "error" %}
 <div class="alert-card alert-card--error" role="alert" aria-live="polite">
   <strong>Monitor check failed.</strong> The last check couldn't complete, so nothing was learned about the target.
   {%- if ongoing_count > 0 %} See the Incidents tab for details.{% endif %}
 </div>
-{% else if last_status == "degraded" %}
+{%- else if last_status == "degraded" %}
 <div class="alert-card alert-card--warn" role="alert" aria-live="polite">
   <strong>Monitor is degraded.</strong>
   {%- if kind == "TLS" %} The certificate expires inside its warning window, or some regions cannot read it.
   {%- else if kind == "DOMAIN" %} The registration expires inside its warning window, or some regions cannot look it up.
   {%- else %} Response times are elevated or partial failures are occurring.{% endif %}
 </div>
-{% else if (last_status == "paused" || last_status == "held") && ongoing_count > 0 %}
+{%- else if (last_status == "paused" || last_status == "held") && ongoing_count > 0 %}
 <div class="alert-card alert-card--muted" role="note">
   {%- if last_status == "held" && public_view %}
   <strong>Monitor is not being checked.</strong> {% if ongoing_count == 1 %}Its incident stays{% else %}Its incidents stay{% endif %} open until checks resume and it recovers, or until resolved by hand.
@@ -33,4 +39,5 @@
   <strong>Monitor is paused.</strong> {% if ongoing_count == 1 %}Its incident stays{% else %}Its incidents stay{% endif %} open until it is resumed and recovers, or until resolved by hand.
   {%- endif %}
 </div>
-{% endif %}
+{%- endif -%}
+</div>

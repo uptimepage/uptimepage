@@ -1215,9 +1215,11 @@ fn request_failure(target_id: Uuid, hop: u8, err: hyper::Error) -> Cow<'static, 
 }
 
 /// Post-handshake only: stable codes for the common shapes, `transport: <root cause>` otherwise.
+/// A timeout here came after connect, so it is the same `no response` the
+/// request deadline records.
 fn classify_hyper_error(err: &hyper::Error) -> Cow<'static, str> {
     if has_timeout_in_chain(err) {
-        return "timeout".into();
+        return "no response".into();
     }
     if err.is_incomplete_message() {
         return "closed before response".into();
@@ -2017,6 +2019,55 @@ mod tests {
             src: Some(Box::new(leaf)),
         };
         assert!(!has_timeout_in_chain(&root));
+    }
+
+    /// The socket gives up after the host took the connection: the host was
+    /// reached, so the reason must not be the bare `timeout` a connect that
+    /// never finished leaves.
+    #[tokio::test]
+    async fn a_request_timing_out_after_connect_records_no_response() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+        struct TimesOut;
+        impl AsyncRead for TimesOut {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()))
+            }
+        }
+        impl AsyncWrite for TimesOut {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let (mut sender, conn) = hyper::client::conn::http1::handshake::<_, Full<HBytes>>(
+            hyper_util::rt::TokioIo::new(TimesOut),
+        )
+        .await
+        .unwrap();
+        tokio::spawn(conn);
+        let request = Request::get("/").body(Full::default()).unwrap();
+        let err = sender.send_request(request).await.unwrap_err();
+        assert_eq!(classify_hyper_error(&err), "no response", "{err:?}");
     }
 
     #[test]

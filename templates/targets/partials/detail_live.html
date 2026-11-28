@@ -20,4 +20,7 @@
 {%- include "targets/partials/_check_facts.html" -%}
 {%- import "targets/partials/_status_badge.html" as sb -%}
 {%- call sb::show(last_status, watched, true) %}{% endcall -%}
+{%- let public_view = false -%}
+{%- let banner_oob = true -%}
+{%- include "targets/partials/_status_banner.html" -%}
 {%- include "targets/partials/_failure_note.html" -%}

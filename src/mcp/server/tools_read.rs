@@ -390,6 +390,7 @@ impl McpServer {
             &target,
             state,
             None,
+            None,
         )
         .await
         .and_then(|note| note.advice?.hint())

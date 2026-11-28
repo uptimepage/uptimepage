@@ -26,3 +26,6 @@
 {%- import "share/partials/_state_chips.html" as sc -%}
 {%- call sb::show(last_status, watched, true) %}{% endcall -%}
 {%- call sc::show(enabled, watched, true) %}{% endcall -%}
+{%- let public_view = true -%}
+{%- let banner_oob = true -%}
+{%- include "targets/partials/_status_banner.html" -%}

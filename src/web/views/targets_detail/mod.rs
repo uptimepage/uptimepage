@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use askama::Template;
 use askama_web::WebTemplate;
+use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
@@ -11,9 +12,10 @@ use uuid::Uuid;
 
 use crate::app::AppState;
 use crate::domain::long_down::LONG_DOWN;
-use crate::domain::{CheckSpec, Target};
+use crate::domain::{CheckSpec, NOT_RESPONDING, OrgId, Target, UNREACHABLE};
 use crate::error::AppError;
 use crate::error::codes;
+use crate::request::range::RangeQuery;
 use crate::request::{AuthedBrowser, CurrentOrg};
 use crate::storage::{HeartbeatMonitor, TimeRange};
 use crate::targets::FailureNote;
@@ -42,7 +44,7 @@ pub use rows::{
     IncidentRow, KpiTrend, PingTally, RegionBreakdownRow, ResultRow, StatusSeg, UptimeStatsView,
 };
 
-pub(crate) use rows::WindowLabels;
+pub(crate) use rows::{WindowLabels, timeline_items};
 
 pub(crate) use load::{load_incidents_data, load_live_data_cached, ongoing_for_target};
 
@@ -121,7 +123,7 @@ pub struct IncidentsPage {
     pub incidents: Vec<IncidentRow>,
     pub incidents_has_more: bool,
     /// URL prefix incidents_tab.js appends `/results` to for the timeline
-    /// drawer (`/api/v1/targets/{id}`).
+    /// drawer (`/web/partials/targets/{id}`).
     pub results_base: String,
     pub range: &'static str,
     pub range_options: Vec<RangeOption>,
@@ -195,6 +197,9 @@ pub struct DetailPage {
     pub to_iso: String,
     pub from_human: String,
     pub to_human: String,
+    /// `from` or `to` given in the URL: a window that does not move, so the
+    /// live poll stays off rather than snapping back to the preset.
+    pub custom_window: bool,
     /// Distinct regions this org's targets run in; drives the region selector,
     /// rendered only when there is more than one.
     pub regions: Vec<LabeledRegion>,
@@ -403,14 +408,6 @@ pub async fn index(
         .as_ref()
         .map(|h| HeartbeatLiveness::derive(h, Utc::now(), target.is_watched()));
     let status = badge_status(live.last_status, liveness.as_ref());
-    let failure = crate::targets::failure_note(
-        state.results_store.as_ref(),
-        org,
-        &target,
-        status,
-        selected_region.as_deref(),
-    )
-    .await;
     let last_status = header_status(&target, status);
 
     let slowed = SlowedView::of(&target);
@@ -433,7 +430,7 @@ pub async fn index(
         flapping_opens,
         flap_hold_minutes: state.cfg.escalation.flap_hold_secs.div_ceil(60),
         last_status,
-        failure,
+        failure: live.failure.clone(),
         failure_oob: false,
         last_at_iso: Arc::clone(&live.last_at_iso),
         uptime: Arc::clone(&live.uptime),
@@ -451,6 +448,7 @@ pub async fn index(
         to_iso: labels.to_iso,
         from_human: labels.from_human,
         to_human: labels.to_human,
+        custom_window: params.from.is_some() || params.to.is_some(),
         regions,
         selected_region,
         region_breakdown,
@@ -564,6 +562,39 @@ pub async fn check_rows(
         .into_response())
 }
 
+/// The owner's incident timeline drawer: the rows a shared link's
+/// `/m/{token}/results` serves, read for this org's monitor.
+pub async fn timeline_results(
+    _auth: AuthedBrowser,
+    CurrentOrg(org): CurrentOrg,
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Query(q): Query<RangeQuery>,
+) -> WebResult<Response> {
+    let target = state
+        .target_store
+        .get(org, id)
+        .await?
+        .ok_or_else(|| AppError::not_found(codes::TARGET_NOT_FOUND, "monitor not found"))?;
+    let range = state.quotas.clamp_raw(org, q.resolve()?).await?;
+    let rows = state
+        .results_store
+        .list_results(
+            org,
+            target.id,
+            range,
+            q.limit(),
+            q.offset,
+            q.region.as_deref(),
+        )
+        .await?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(timeline_items(rows)),
+    )
+        .into_response())
+}
+
 /// Pretty check config for the panel, with a read-only `registered_domain`
 /// added when a `domain_expiry` input reduces, so the displayed input isn't
 /// rewritten.
@@ -625,23 +656,19 @@ pub async fn live_partial(
     let liveness = read_liveness(&state, org, &target).await;
     let status = badge_status(live.last_status, liveness.as_ref());
     let facts = facts::load(&state, org, &target, selected_region.as_deref()).await;
-    let failure = crate::targets::failure_note(
-        state.results_store.as_ref(),
-        org,
-        &target,
-        status,
-        selected_region.as_deref(),
-    )
-    .await;
     let last_status = header_status(&target, status);
+    let ongoing_count = banner_ongoing_count(&state, org, target.id, last_status).await;
 
     let page = DetailLive {
         id: target.id.to_string(),
         watched: target.is_watched(),
         name: target.name,
         range: range_key,
+        kind: target.check.describe().0,
+        enabled: target.enabled,
+        ongoing_count,
         last_status,
-        failure,
+        failure: live.failure.clone(),
         failure_oob: true,
         uptime: Arc::clone(&live.uptime),
         kpi: Arc::clone(&live.kpi),
@@ -753,9 +780,6 @@ pub async fn incidents(
         data.last_status,
         read_liveness(&state, org, &target).await.as_ref(),
     );
-    let failure =
-        crate::targets::failure_note(state.results_store.as_ref(), org, &target, status, None)
-            .await;
     let last_status = header_status(&target, status);
 
     let slowed = SlowedView::of(&target);
@@ -776,12 +800,12 @@ pub async fn incidents(
         share_count,
         alerts_nobody: reaches_nobody,
         last_status,
-        failure,
+        failure: data.failure,
         failure_oob: false,
         last_at_iso: data.last_at_iso,
         incidents: data.rows,
         incidents_has_more: data.has_more,
-        results_base: format!("/api/v1/targets/{}", target.id),
+        results_base: format!("/web/partials/targets/{}", target.id),
         range: range_key,
         range_options: build_range_options(range_key, &INCIDENT_RANGE_KEYS),
         range_base_path: format!("/targets/{}/incidents", target.id),
@@ -852,6 +876,30 @@ pub(crate) fn header_status(target: &Target, status: &'static str) -> &'static s
     } else {
         status
     }
+}
+
+/// The open-incident count for a polled banner, read only for a status whose
+/// banner mentions incidents: every poll would otherwise pay for a count that
+/// a healthy monitor's empty banner never shows.
+pub(crate) async fn banner_ongoing_count(
+    state: &AppState,
+    org: OrgId,
+    target_id: Uuid,
+    status: &str,
+) -> usize {
+    if banner_counts_incidents(status) {
+        ongoing_for_target(state, org, target_id).await
+    } else {
+        0
+    }
+}
+
+/// Mirrors `_status_banner.html`: the statuses whose banner reads the count.
+fn banner_counts_incidents(status: &str) -> bool {
+    matches!(
+        status,
+        "down" | "error" | PAUSED | HELD | UNREACHABLE | NOT_RESPONDING
+    )
 }
 
 /// Every other kind gets its stored status back untouched.
