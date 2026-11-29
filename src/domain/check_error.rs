@@ -67,6 +67,8 @@ pub fn humanize_check_error(raw: &str) -> String {
         "dns: no IPv6 address" => "no IPv6 address (DNS AAAA record)".into(),
         "dns: lookup timed out" => "DNS lookup timed out".into(),
         "dns: lookup failed" => "DNS lookup failed".into(),
+        "dns: server failure" => "DNS server failure (SERVFAIL)".into(),
+        "dns: query refused" => "DNS server refused the query (REFUSED)".into(),
         other => humanize_prefixed(other),
     }
 }
@@ -915,6 +917,14 @@ mod tests {
             humanize_check_error("dns: lookup timed out"),
             "DNS lookup timed out"
         );
+        assert_eq!(
+            humanize_check_error("dns: server failure"),
+            "DNS server failure (SERVFAIL)"
+        );
+        assert_eq!(
+            humanize_check_error("dns: query refused"),
+            "DNS server refused the query (REFUSED)"
+        );
     }
 
     #[test]
@@ -1115,6 +1125,8 @@ mod tests {
         ),
         ("dns: lookup timed out", ErrorClass::DnsFailed),
         ("dns: lookup failed", ErrorClass::DnsFailed),
+        ("dns: server failure", ErrorClass::DnsFailed),
+        ("dns: query refused", ErrorClass::DnsFailed),
         (
             "server returned no certificate chain",
             ErrorClass::CertChain,

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use hickory_resolver::TokioResolver;
 use hickory_resolver::proto::rr::{Name, Record};
 use tokio::time::timeout;
@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::domain::dns_record::{ExpectedRecord, expected_record, mx_host_key, record_key};
 use crate::domain::{CheckDetails, CheckResult, CheckStatus, DnsCheck, DnsDetails, DnsRecordType};
+use crate::http_client::connector::dns_reason;
 use crate::http_client::{HttpClients, build_single_resolver};
 
 pub async fn execute_dns_check(
@@ -35,26 +36,34 @@ pub async fn execute_dns_check(
                 verdict.details,
             )
         },
-        Ok(Err(err)) => CheckResult {
-            target_id,
-            org_id,
-            timestamp: started_at,
-            status: CheckStatus::Down,
-            duration_ms,
-            dns_ms: None,
-            connect_ms: None,
-            tls_ms: None,
-            ttfb_ms: None,
-            response_code: None,
-            response_size: None,
-            network: None,
-            diagnostic: None,
-            error: Some(err.to_string()),
-            details: None,
-        },
+        Ok(Err(err)) => {
+            tracing::debug!(domain = %check.domain, error = format!("{err:#}"), "dns check lookup failed");
+            failed_lookup(target_id, org_id, started_at, duration_ms, &err)
+        }
         Err(_) => {
             CheckResult::error_with_elapsed(target_id, org_id, started_at, duration_ms, "timeout")
         }
+    }
+}
+
+// The resolver's own Display names the query struct and all, which no error
+// class can name and the customer should never read.
+fn failed_lookup(
+    target_id: Uuid,
+    org_id: Uuid,
+    started_at: DateTime<Utc>,
+    duration_ms: u32,
+    err: &anyhow::Error,
+) -> CheckResult {
+    CheckResult {
+        status: CheckStatus::Down,
+        ..CheckResult::error_with_elapsed(
+            target_id,
+            org_id,
+            started_at,
+            duration_ms,
+            dns_reason(err),
+        )
     }
 }
 
@@ -633,5 +642,19 @@ mod tests {
             &["v=spf1 -all"],
         );
         assert_eq!(v.status, CheckStatus::Up);
+    }
+
+    #[test]
+    fn a_failed_lookup_is_down_with_a_named_reason() {
+        use hickory_resolver::net::{DnsError, NetError};
+        use hickory_resolver::proto::op::ResponseCode;
+
+        let servfail = anyhow::Error::new(NetError::Dns(DnsError::ResponseCode(
+            ResponseCode::ServFail,
+        )));
+        let r = failed_lookup(Uuid::nil(), Uuid::nil(), Utc::now(), 12, &servfail);
+        assert_eq!(r.status, CheckStatus::Down);
+        assert_eq!(r.error.as_deref(), Some("dns: server failure"));
+        assert!(r.details.is_none());
     }
 }

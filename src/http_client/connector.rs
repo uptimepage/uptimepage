@@ -4,6 +4,8 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use hickory_resolver::net::{DnsError, NetError};
+use hickory_resolver::proto::op::ResponseCode;
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
 use hyper::{Request, Response};
@@ -182,23 +184,26 @@ impl ConnectError {
 
 const DNS_TIMEOUT: &str = "dns: lookup timed out";
 
-/// Shared with the TCP and TLS-cert kinds through `dial::allowed_addrs`,
-/// which would otherwise hand the resolver's own Display to the customer.
+/// Shared with the TCP and TLS-cert kinds through `dial::allowed_addrs`, and
+/// with the DNS kind, which would otherwise hand the resolver's own Display to
+/// the customer.
 pub(crate) fn dns_reason(e: &anyhow::Error) -> &'static str {
     if let Some(missing) = e.downcast_ref::<NoAddressInFamily>() {
         return missing.reason();
     }
-    let Some(n) = e.downcast_ref::<hickory_resolver::net::NetError>() else {
+    let Some(n) = e.downcast_ref::<NetError>() else {
         return "dns: lookup failed";
     };
-    if n.is_nx_domain() {
-        "dns: domain not found"
-    } else if n.is_no_records_found() {
-        "dns: no address records"
-    } else if matches!(n, hickory_resolver::net::NetError::Timeout) {
-        DNS_TIMEOUT
-    } else {
-        "dns: lookup failed"
+    match n {
+        _ if n.is_nx_domain() => "dns: domain not found",
+        _ if n.is_no_records_found() => "dns: no address records",
+        NetError::Timeout => DNS_TIMEOUT,
+        NetError::Dns(DnsError::ResponseCode(ResponseCode::ServFail)) => "dns: server failure",
+        NetError::Dns(DnsError::ResponseCode(ResponseCode::Refused)) => "dns: query refused",
+        // The pool reports every I/O failure as `NoConnections`, a socket the
+        // probe could not open as much as a resolver that refused, so neither
+        // gets a name that blames the resolver.
+        _ => "dns: lookup failed",
     }
 }
 
@@ -838,9 +843,30 @@ mod tests {
 
     #[test]
     fn dns_timeout_and_unknown_split() {
-        let t = ConnectError::Dns(anyhow::Error::new(hickory_resolver::net::NetError::Timeout));
+        let t = ConnectError::Dns(anyhow::Error::new(NetError::Timeout));
         assert_eq!(t.reason(), "dns: lookup timed out");
         let other = ConnectError::Dns(anyhow::anyhow!("plain message"));
         assert_eq!(other.reason(), "dns: lookup failed");
+    }
+
+    #[test]
+    fn a_resolver_error_code_is_named_not_quoted() {
+        let code = |c| anyhow::Error::new(NetError::Dns(DnsError::ResponseCode(c)));
+        assert_eq!(
+            dns_reason(&code(ResponseCode::ServFail)),
+            "dns: server failure"
+        );
+        assert_eq!(
+            dns_reason(&code(ResponseCode::Refused)),
+            "dns: query refused"
+        );
+        assert_eq!(
+            dns_reason(&code(ResponseCode::FormErr)),
+            "dns: lookup failed"
+        );
+        assert_eq!(
+            dns_reason(&anyhow::Error::new(NetError::NoConnections)),
+            "dns: lookup failed"
+        );
     }
 }
