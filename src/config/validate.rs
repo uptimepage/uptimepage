@@ -487,6 +487,27 @@ impl AppConfig {
                         "email.smtp sends its password unencrypted: security = \"none\""
                     );
                 }
+                let tls_settings = !e.smtp.ca_file.trim().is_empty() || e.smtp.accept_invalid_certs;
+                if e.smtp.security == SmtpSecurity::None && tls_settings {
+                    tracing::warn!(
+                        "email.smtp.ca_file and accept_invalid_certs do nothing with security = \"none\""
+                    );
+                } else if e.smtp.accept_invalid_certs {
+                    let exposed = if e.smtp.logs_in() {
+                        "the mail and the password"
+                    } else {
+                        "the mail"
+                    };
+                    tracing::warn!(
+                        host = %e.smtp.host,
+                        "email.smtp.accept_invalid_certs skips every certificate check, so anyone on the path can read {exposed}"
+                    );
+                    if !e.smtp.ca_file.trim().is_empty() {
+                        tracing::warn!(
+                            "email.smtp.ca_file does nothing while accept_invalid_certs is on"
+                        );
+                    }
+                }
             }
             EmailProvider::Log | EmailProvider::Memory => return Ok(()),
         }

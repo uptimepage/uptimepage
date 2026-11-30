@@ -151,6 +151,11 @@ email:
     # Both or neither; leave both empty for a relay that takes mail without a login.
     username: ""
     password: ""
+    # Path to a PEM bundle for a server signed by a private CA; mount it with
+    # app.extraVolumes and app.extraVolumeMounts.
+    caFile: ""
+    # Skips every certificate check; prefer caFile.
+    acceptInvalidCerts: false
 
 tenancy:
   pathBasedPublicRoutes: true

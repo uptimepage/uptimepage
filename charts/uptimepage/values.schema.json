@@ -108,7 +108,9 @@
           "type": "object",
           "properties": {
             "port": { "type": "integer", "minimum": 0, "maximum": 65535 },
-            "security": { "type": "string", "enum": ["starttls", "tls", "none"] }
+            "security": { "type": "string", "enum": ["starttls", "tls", "none"] },
+            "caFile": { "type": "string" },
+            "acceptInvalidCerts": { "type": "boolean" }
           }
         }
       }

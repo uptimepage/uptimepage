@@ -317,6 +317,10 @@ pub struct SmtpConfig {
     pub username: String,
     #[serde(default = "empty_secret", with = "secret_str")]
     pub password: SecretString,
+    /// A PEM bundle trusted on top of the usual roots, for a server signed
+    /// by a private CA.
+    pub ca_file: String,
+    pub accept_invalid_certs: bool,
 }
 
 impl Default for SmtpConfig {
@@ -327,6 +331,8 @@ impl Default for SmtpConfig {
             security: SmtpSecurity::default(),
             username: String::new(),
             password: empty_secret(),
+            ca_file: String::new(),
+            accept_invalid_certs: false,
         }
     }
 }

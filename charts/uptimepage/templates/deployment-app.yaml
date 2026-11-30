@@ -270,6 +270,12 @@ spec:
               value: {{ .Values.email.smtp.port | quote }}
             - name: UPTIMEPAGE_EMAIL__SMTP__SECURITY
               value: {{ .Values.email.smtp.security | quote }}
+            - name: UPTIMEPAGE_EMAIL__SMTP__ACCEPT_INVALID_CERTS
+              value: {{ .Values.email.smtp.acceptInvalidCerts | quote }}
+            {{- with .Values.email.smtp.caFile }}
+            - name: UPTIMEPAGE_EMAIL__SMTP__CA_FILE
+              value: {{ . | quote }}
+            {{- end }}
             {{- with .Values.email.smtp.username }}
             - name: UPTIMEPAGE_EMAIL__SMTP__USERNAME
               value: {{ . | quote }}

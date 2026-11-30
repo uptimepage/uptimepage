@@ -118,7 +118,7 @@ Set `secrets.existingSecret` to manage credentials with External Secrets, Vault,
 | `github-client-secret` | with GitHub OAuth | |
 | `google-client-secret` | with Google OAuth | |
 | `resend-api-key` | with `email.provider=resend` | |
-| `smtp-password` | with `email.provider=smtp` and `email.smtp.username` | |
+| `smtp-password` | with `email.provider=smtp` and `email.smtp.username` | read only when `email.smtp.username` is set |
 
 Database credentials are separate, so they can come from a different source: `postgresql.existingSecret` holds the whole DSN under `postgres-url`, and `clickhouse.existingSecret` holds the password under `clickhouse-password`.
 

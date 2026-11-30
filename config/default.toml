@@ -237,6 +237,13 @@ security = "starttls"
 # login. Prefer env UPTIMEPAGE_EMAIL__SMTP__PASSWORD for the password.
 username = ""
 password = ""
+# A PEM bundle trusted on top of the system roots, for a server signed by a
+# private CA. With starttls or tls, a missing file or one without a
+# certificate stops the boot.
+ca_file = ""
+# Skips every certificate check. Anyone on the path can then read the mail
+# and the password; prefer ca_file.
+accept_invalid_certs = false
 
 [billing]
 # "paddle" turns on checkout, the webhook receiver at /hooks/billing/paddle,

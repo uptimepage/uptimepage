@@ -6,16 +6,21 @@
 use std::future::Future;
 use std::time::Duration;
 
+use anyhow::Context;
 use async_trait::async_trait;
 use lettre::message::header::{HeaderName, HeaderValue};
 use lettre::message::{Mailbox, MultiPart};
 use lettre::transport::smtp::Error as SmtpError;
 use lettre::transport::smtp::authentication::{Credentials, DEFAULT_MECHANISMS};
-use lettre::transport::smtp::client::{AsyncSmtpConnection, CertificateStore, TlsParameters};
+use lettre::transport::smtp::client::{
+    AsyncSmtpConnection, Certificate, CertificateStore, TlsParameters,
+};
 use lettre::transport::smtp::commands::{Data, Mail, Rcpt, Rset};
 use lettre::transport::smtp::extension::{ClientId, Extension, MailParameter};
 use lettre::transport::smtp::response::{Response, Severity};
 use lettre::{Address, Message};
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject;
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{AcquireError, Semaphore, SemaphorePermit};
@@ -80,10 +85,18 @@ impl SmtpEmailSender {
         site_name: impl Into<String>,
     ) -> anyhow::Result<Self> {
         let host = config.host.trim().to_string();
-        let tls = || {
-            TlsParameters::builder(host.clone())
+        let tls = || -> anyhow::Result<TlsParameters> {
+            let builder = TlsParameters::builder(host.clone())
                 .certificate_store(trusted_roots())
+                .dangerous_accept_invalid_certs(config.accept_invalid_certs);
+            let ca_file = config.ca_file.trim();
+            if ca_file.is_empty() {
+                return Ok(builder.build()?);
+            }
+            builder
+                .add_root_certificate(private_ca(ca_file)?)
                 .build()
+                .with_context(|| format!("email.smtp.ca_file {ca_file}"))
         };
         let security = match config.security {
             SmtpSecurity::Starttls => Security::Starttls(tls()?),
@@ -255,6 +268,16 @@ fn trusted_roots() -> CertificateStore {
     } else {
         CertificateStore::Default
     }
+}
+
+/// Read once at boot, so a missing file or one holding no certificate stops
+/// the boot instead of failing every send.
+fn private_ca(path: &str) -> anyhow::Result<Certificate> {
+    let pem = std::fs::read(path).with_context(|| format!("email.smtp.ca_file {path}"))?;
+    if !CertificateDer::pem_slice_iter(&pem).any(|cert| cert.is_ok()) {
+        anyhow::bail!("email.smtp.ca_file {path} holds no PEM certificate");
+    }
+    Certificate::from_pem(&pem).with_context(|| format!("email.smtp.ca_file {path}"))
 }
 
 /// The machine's name when it is a public domain. A container's is a bare
@@ -664,9 +687,12 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use parking_lot::Mutex;
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+    use rustls::pki_types::PrivateKeyDer;
     use secrecy::SecretString;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
 
     use super::*;
     use crate::domain::Locale;
@@ -698,20 +724,36 @@ mod tests {
     }
 
     async fn stub(script: Script) -> (u16, Arc<Received>) {
+        serve(script, None).await
+    }
+
+    /// With an acceptor, speaks TLS from the first byte, as on port 465.
+    async fn serve(script: Script, tls: Option<TlsAcceptor>) -> (u16, Arc<Received>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let received = Arc::new(Received::default());
         let shared = received.clone();
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
-                tokio::spawn(session(socket, script, shared.clone()));
+                let received = shared.clone();
+                match tls.clone() {
+                    None => drop(tokio::spawn(session(socket, script, received))),
+                    Some(acceptor) => drop(tokio::spawn(async move {
+                        if let Ok(socket) = acceptor.accept(socket).await {
+                            session(socket, script, received).await;
+                        }
+                    })),
+                }
             }
         });
         (port, received)
     }
 
-    async fn session(socket: tokio::net::TcpStream, script: Script, received: Arc<Received>) {
-        let (read, mut write) = socket.into_split();
+    async fn session<S>(socket: S, script: Script, received: Arc<Received>)
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let (read, mut write) = tokio::io::split(socket);
         let mut lines = BufReader::new(read).lines();
         let mut reply = async |line: &str| write.write_all(line.as_bytes()).await.is_ok();
         reply("220 stub ESMTP\r\n").await;
@@ -778,6 +820,52 @@ mod tests {
                 String::new()
             },
             password: SecretString::from(if login { "secret" } else { "" }.to_string()),
+            ..SmtpConfig::default()
+        };
+        SmtpEmailSender::new(&config, "status@acme.test", "Uptimepage").unwrap()
+    }
+
+    /// A server certificate for 127.0.0.1 signed by a CA no system trusts.
+    struct PrivateCa {
+        ca_file: tempfile::NamedTempFile,
+        acceptor: TlsAcceptor,
+    }
+
+    fn private_ca() -> PrivateCa {
+        crate::http_client::client::install_default_crypto_provider();
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = Issuer::from_params(&ca_params, &ca_key);
+        let key = KeyPair::generate().unwrap();
+        let leaf = CertificateParams::new(vec!["127.0.0.1".to_string()])
+            .unwrap()
+            .signed_by(&key, &issuer)
+            .unwrap();
+        let server = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf.der().clone()],
+                PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+            )
+            .unwrap();
+        let mut ca_file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut ca_file, ca_cert.pem().as_bytes()).unwrap();
+        PrivateCa {
+            ca_file,
+            acceptor: TlsAcceptor::from(Arc::new(server)),
+        }
+    }
+
+    fn tls_sender(port: u16, ca_file: &str, accept_invalid_certs: bool) -> SmtpEmailSender {
+        let config = SmtpConfig {
+            host: "127.0.0.1".into(),
+            port,
+            security: SmtpSecurity::Tls,
+            ca_file: ca_file.into(),
+            accept_invalid_certs,
+            ..SmtpConfig::default()
         };
         SmtpEmailSender::new(&config, "status@acme.test", "Uptimepage").unwrap()
     }
@@ -1000,6 +1088,65 @@ mod tests {
             .unwrap_err();
         assert!(matches!(failure.error, EmailError::Rejected(_)));
         assert!(delivered(&received).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_private_ca_is_trusted_only_through_ca_file() {
+        let ca = private_ca();
+        let (port, received) = serve(PLAIN, Some(ca.acceptor.clone())).await;
+        let mail = || subscriber_mail("reader@example.test");
+
+        let err = tls_sender(port, "", false)
+            .send(mail(), SendClass::Immediate)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, EmailError::Refused(_)),
+            "an untrusted certificate is our setup to fix: {err:?}"
+        );
+
+        let ca_file = ca.ca_file.path().to_str().unwrap();
+        tls_sender(port, ca_file, false)
+            .send(mail(), SendClass::Immediate)
+            .await
+            .unwrap();
+        assert_eq!(delivered(&received), ["reader@example.test"]);
+    }
+
+    #[tokio::test]
+    async fn skipping_certificate_checks_takes_any_certificate() {
+        let ca = private_ca();
+        let (port, received) = serve(PLAIN, Some(ca.acceptor.clone())).await;
+        tls_sender(port, "", true)
+            .send(subscriber_mail("reader@example.test"), SendClass::Immediate)
+            .await
+            .unwrap();
+        assert_eq!(delivered(&received), ["reader@example.test"]);
+    }
+
+    #[test]
+    fn a_ca_file_without_a_certificate_stops_the_boot() {
+        let build = |ca_file: &str| {
+            let config = SmtpConfig {
+                host: "mail.example.test".into(),
+                ca_file: ca_file.into(),
+                ..SmtpConfig::default()
+            };
+            SmtpEmailSender::new(&config, "status@acme.test", "Uptimepage").err()
+        };
+        let missing = build("/nonexistent/ca.pem").expect("missing file");
+        assert!(
+            format!("{missing:#}").contains("email.smtp.ca_file"),
+            "{missing:#}"
+        );
+
+        let mut empty = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut empty, b"not a certificate").unwrap();
+        let empty = build(empty.path().to_str().unwrap()).expect("no certificate");
+        assert!(
+            format!("{empty:#}").contains("holds no PEM certificate"),
+            "{empty:#}"
+        );
     }
 
     #[test]

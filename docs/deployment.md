@@ -86,11 +86,11 @@ security = "starttls"   # or "tls" for port 465, "none" for a relay without TLS
 username = "status@acme.test"
 ```
 
-With the bundled `docker-compose.yml`, set `UPTIMEPAGE_EMAIL_PROVIDER=smtp` and the `UPTIMEPAGE_EMAIL_SMTP_*` variables (`HOST`, `PORT`, `SECURITY`, `USERNAME`, `PASSWORD`) in `.env`; on Kubernetes, the chart's `email.smtp` values. Directly via env: `UPTIMEPAGE_EMAIL__PROVIDER=smtp`, `UPTIMEPAGE_EMAIL__FROM_ADDRESS=status@acme.test`, `UPTIMEPAGE_EMAIL__SMTP__HOST=mail.acme.test`, `UPTIMEPAGE_EMAIL__SMTP__USERNAME=status@acme.test`, `UPTIMEPAGE_EMAIL__SMTP__PASSWORD=…`.
+With the bundled `docker-compose.yml`, set `UPTIMEPAGE_EMAIL_PROVIDER=smtp` and the `UPTIMEPAGE_EMAIL_SMTP_*` variables (`HOST`, `PORT`, `SECURITY`, `USERNAME`, `PASSWORD`, `CA_FILE`, `ACCEPT_INVALID_CERTS`) in `.env`, mounting a CA file into the container yourself; on Kubernetes, the chart's `email.smtp` values. Directly via env: `UPTIMEPAGE_EMAIL__PROVIDER=smtp`, `UPTIMEPAGE_EMAIL__FROM_ADDRESS=status@acme.test`, `UPTIMEPAGE_EMAIL__SMTP__HOST=mail.acme.test`, `UPTIMEPAGE_EMAIL__SMTP__USERNAME=status@acme.test`, `UPTIMEPAGE_EMAIL__SMTP__PASSWORD=…`.
 
 - `security = "starttls"` (port 587) connects in plain text and refuses to go on unless the server upgrades to TLS. `"tls"` (port 465) speaks TLS from the first byte. `"none"` never encrypts: fine for a relay on the same host or a network you trust, and boot warns when a password would cross it.
 - Leave `username` and `password` both empty for a relay that takes mail without a login.
-- The server's certificate is checked against the system's trusted roots.
+- The server's certificate is checked against the system's trusted roots. For a server signed by a private CA, as in many company networks and home labs, point `ca_file` at that CA's PEM certificate: it is trusted on top of the system roots, and with `starttls` or `tls` a missing or empty file stops the boot. `accept_invalid_certs = true` skips the check altogether, for a self-signed test server; anyone on the path can then read the mail and the password, and boot warns about it.
 - The host may be a private or loopback address; it is your configuration, not user input.
 - The client greets the server (EHLO) with the machine's host name, or with the sender's domain when the host name is not a full domain, as inside a container.
 
