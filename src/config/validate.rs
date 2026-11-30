@@ -477,21 +477,14 @@ impl AppConfig {
                 "email.support_address must be one bare user@domain address: no display name, brackets, quotes or whitespace",
             ));
         }
-        if e.provider != EmailProvider::Resend {
-            return Ok(());
-        }
-        if e.resend.api_key.expose_secret().trim().is_empty() {
-            return Err(err(
-                "email.resend.api_key is required when email.provider = \"resend\"",
-            ));
+        match e.provider {
+            EmailProvider::Resend => e.resend.validate().map_err(err)?,
+            EmailProvider::Log | EmailProvider::Memory => return Ok(()),
         }
         if e.from_address.is_empty() {
             return Err(err(
-                "email.from_address is required when email.provider = \"resend\"",
+                "email.from_address is required when the provider sends mail",
             ));
-        }
-        if e.resend.rate_limit_per_second == 0 {
-            return Err(err("email.resend.rate_limit_per_second must be at least 1"));
         }
         Ok(())
     }

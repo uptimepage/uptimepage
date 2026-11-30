@@ -270,6 +270,16 @@ impl ResendConfig {
     pub fn webhook_enabled(&self) -> bool {
         !self.webhook_secret.expose_secret().trim().is_empty()
     }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.api_key.expose_secret().trim().is_empty() {
+            return Err("email.resend.api_key is required when email.provider = \"resend\"");
+        }
+        if self.rate_limit_per_second == 0 {
+            return Err("email.resend.rate_limit_per_second must be at least 1");
+        }
+        Ok(())
+    }
 }
 
 impl Default for ResendConfig {

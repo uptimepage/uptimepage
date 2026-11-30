@@ -11,6 +11,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::json;
 
+use super::compose::OutgoingMail;
 use super::templates::single_line;
 use super::trait_def::{
     BatchFailure, BatchResult, EmailAddress, EmailError, EmailResult, EmailSender, MessageId,
@@ -49,31 +50,23 @@ impl ResendEmailSender {
 
     /// One mail as Resend's send and batch endpoints both take it.
     fn message(&self, email: &TransactionalEmail) -> serde_json::Value {
-        let rendered = email.template.render(&self.site_name);
+        let mail = OutgoingMail::compose(email, &self.site_name);
         let mut body = json!({
-            "from": from_header(&email.from),
-            "to": [email.to.address],
-            "subject": rendered.subject,
-            "text": rendered.text_body,
-            "html": rendered.html_body,
+            "from": from_header(&mail.from),
+            "to": [mail.to],
+            "subject": mail.subject,
+            "text": mail.text,
+            "html": mail.html,
         });
-        if let Some(addr) = email.template.reply_to() {
-            body["reply_to"] = json!(single_line(addr));
+        if let Some(addr) = mail.reply_to {
+            body["reply_to"] = json!(addr);
         }
-        let mut headers = serde_json::Map::new();
-        // RFC 8058 one-click unsubscribe for public-subscriber mail: a stable
-        // header link plus the One-Click marker so Gmail/Outlook render it.
-        if let Some(url) = email.template.list_unsubscribe_url() {
-            headers.insert("List-Unsubscribe".into(), json!(format!("<{url}>")));
-            headers.insert(
-                "List-Unsubscribe-Post".into(),
-                json!("List-Unsubscribe=One-Click"),
-            );
-        }
-        for (name, value) in email.template.custom_headers() {
-            headers.insert(name.into(), json!(single_line(&value)));
-        }
-        if !headers.is_empty() {
+        if !mail.headers.is_empty() {
+            let headers = mail
+                .headers
+                .into_iter()
+                .map(|(name, value)| (name.to_string(), json!(value)))
+                .collect();
             body["headers"] = serde_json::Value::Object(headers);
         }
         body
@@ -311,6 +304,62 @@ mod tests {
 
         let bare = EmailAddress::new("hello@example.test", "");
         assert_eq!(from_header(&bare), "hello@example.test");
+    }
+
+    fn sender() -> ResendEmailSender {
+        ResendEmailSender::new(
+            SecretString::from("re_test".to_string()),
+            "Uptimepage",
+            crate::http_outbound::build_single_use_outbound_client(
+                crate::security::SsrfGuard::strict(),
+            ),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_mail_goes_out_with_its_reply_to_and_headers() {
+        let email = TransactionalEmail {
+            to: EmailAddress::new("ops@example.test", "Ops"),
+            from: EmailAddress::new("hello@example.test", "Uptimepage"),
+            template: crate::email::EmailTemplate::SupportRequest {
+                request_id: "r-1".into(),
+                topic: "bug".into(),
+                message: "help".into(),
+                from_email: "jane@acme.test".into(),
+                org_slug: "acme".into(),
+                org_id: "o-1".into(),
+                plan: "free".into(),
+                page_url: None,
+                app_version: "1.0.0".into(),
+            },
+        };
+        let body = sender().message(&email);
+        assert_eq!(body["from"], "Uptimepage <hello@example.test>");
+        assert_eq!(body["to"], json!(["ops@example.test"]));
+        assert_eq!(body["reply_to"], "jane@acme.test");
+        assert_eq!(
+            body["headers"],
+            json!({
+                "Uptimepage-Request-Id": "r-1",
+                "Uptimepage-Topic": "bug",
+                "Uptimepage-Org": "acme",
+            })
+        );
+        for key in ["subject", "text", "html"] {
+            assert!(body[key].as_str().is_some_and(|s| !s.is_empty()), "{key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mail_without_extras_sends_no_reply_to_or_headers() {
+        let email = TransactionalEmail {
+            to: EmailAddress::new("ops@example.test", "Ops"),
+            from: EmailAddress::new("hello@example.test", "Uptimepage"),
+            template: crate::email::EmailTemplate::AccountRestored,
+        };
+        let body = sender().message(&email);
+        assert!(body.get("reply_to").is_none());
+        assert!(body.get("headers").is_none());
     }
 
     fn kind(status: u16, name: &str) -> EmailError {

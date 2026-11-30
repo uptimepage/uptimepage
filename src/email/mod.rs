@@ -2,6 +2,7 @@
 //! sender behind `crate::notifier`'s alert mail and status-page subscriber
 //! updates. Provider is pluggable per the top-level `[email]` config table.
 
+pub mod compose;
 pub mod gate;
 pub mod log_only;
 pub mod memory;
