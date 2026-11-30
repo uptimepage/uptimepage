@@ -10,4 +10,6 @@ Pick `starttls`, `tls` or `none`, log in or not, and trust a server signed by a 
 
 The compose file and the Helm chart take the new settings.
 
-Docs: [deployment](/docs/deployment#email-provider-smtp), [configuration](/docs/configuration).
+**Also in 1.9.0.** When a check reaches no verdict because of the host, the monitor page and share link now say what happened: "unreachable" when the probe could not connect or set up TLS, and "not responding" when the host took the connection and sent nothing. The API and MCP still report `error`. A failed DNS lookup shows a plain reason instead of quoting the resolver, and names SERVFAIL and REFUSED. A DNS check whose test resolves a host's name to one address says it only proves the name resolves, and points to a TCP, HTTP or ping check, or to a heartbeat when the address is private. A dependency update clears RUSTSEC-2026-0620.
+
+Docs: [deployment](/docs/deployment#email-provider-smtp), [configuration](/docs/configuration), [monitor types](/docs/monitor-types).
