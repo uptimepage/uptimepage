@@ -611,6 +611,57 @@ fn resend_boot_needs_the_api_key_and_a_well_formed_from_address() {
 }
 
 #[test]
+fn smtp_boot_needs_a_host_a_sender_and_a_whole_login() {
+    let mut cfg = AppConfig::load().expect("load");
+    cfg.email.provider = EmailProvider::Smtp;
+    cfg.email.from_address = "hello@example.test".into();
+    cfg.email.support_address = String::new();
+    cfg.email.smtp = SmtpConfig::default();
+    let err = cfg.validate_email().expect_err("no host").to_string();
+    assert!(err.contains("email.smtp.host"), "{err}");
+
+    cfg.email.smtp.host = "mail.example.test".into();
+    assert!(
+        cfg.validate_email().is_ok(),
+        "a relay that takes mail without a login"
+    );
+
+    cfg.email.smtp.username = "uptime".into();
+    let err = cfg.validate_email().expect_err("no password").to_string();
+    assert!(err.contains("set together"), "{err}");
+
+    cfg.email.smtp.password = secrecy::SecretString::from("secret".to_string());
+    assert!(cfg.validate_email().is_ok());
+
+    cfg.email.smtp.username = String::new();
+    let err = cfg.validate_email().expect_err("no username").to_string();
+    assert!(err.contains("set together"), "{err}");
+
+    cfg.email.smtp.username = "uptime".into();
+    cfg.email.smtp.security = SmtpSecurity::None;
+    assert!(
+        cfg.validate_email().is_ok(),
+        "a home lab relay without TLS is allowed"
+    );
+
+    cfg.email.from_address = String::new();
+    let err = cfg.validate_email().expect_err("no sender").to_string();
+    assert!(err.contains("email.from_address is required"), "{err}");
+}
+
+#[test]
+fn smtp_port_follows_security_unless_set() {
+    let mut smtp = SmtpConfig::default();
+    assert_eq!(smtp.port(), 587);
+    smtp.security = SmtpSecurity::Tls;
+    assert_eq!(smtp.port(), 465);
+    smtp.security = SmtpSecurity::None;
+    assert_eq!(smtp.port(), 25);
+    smtp.port = 2525;
+    assert_eq!(smtp.port(), 2525);
+}
+
+#[test]
 fn a_configured_mailbox_must_be_bare_under_every_provider() {
     let mut cfg = AppConfig::load().expect("load");
     cfg.email.provider = EmailProvider::Log;

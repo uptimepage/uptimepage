@@ -134,8 +134,8 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 {{- end }}
 {{- if .Values.secrets.existingSecret }}
-{{- if or .Values.auth.github.clientSecret .Values.auth.google.clientSecret .Values.auth.microsoft.clientSecret .Values.auth.gitlab.clientSecret .Values.email.resend.apiKey }}
-{{- fail "uptimepage: secrets.existingSecret owns every core key - put github-client-secret / google-client-secret / microsoft-client-secret / gitlab-client-secret / resend-api-key in that Secret rather than in values" }}
+{{- if or .Values.auth.github.clientSecret .Values.auth.google.clientSecret .Values.auth.microsoft.clientSecret .Values.auth.gitlab.clientSecret .Values.email.resend.apiKey .Values.email.smtp.password }}
+{{- fail "uptimepage: secrets.existingSecret owns every core key - put github-client-secret / google-client-secret / microsoft-client-secret / gitlab-client-secret / resend-api-key / smtp-password in that Secret rather than in values" }}
 {{- end }}
 {{- else }}
 {{- if and .Values.auth.github.clientId (not .Values.auth.github.clientSecret) }}
@@ -153,9 +153,15 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if and (eq .Values.email.provider "resend") (not .Values.email.resend.apiKey) }}
 {{- fail "uptimepage: email.provider=resend needs email.resend.apiKey" }}
 {{- end }}
+{{- if and (eq .Values.email.provider "smtp") (ne (empty .Values.email.smtp.username) (empty .Values.email.smtp.password)) }}
+{{- fail "uptimepage: email.smtp.username and email.smtp.password are set together or not at all" }}
 {{- end }}
-{{- if and (eq .Values.email.provider "resend") (not .Values.email.fromAddress) }}
-{{- fail "uptimepage: email.provider=resend needs email.fromAddress" }}
+{{- end }}
+{{- if and (has .Values.email.provider (list "resend" "smtp")) (not .Values.email.fromAddress) }}
+{{- fail (printf "uptimepage: email.provider=%s needs email.fromAddress" .Values.email.provider) }}
+{{- end }}
+{{- if and (eq .Values.email.provider "smtp") (not .Values.email.smtp.host) }}
+{{- fail "uptimepage: email.provider=smtp needs email.smtp.host" }}
 {{- end }}
 {{- if and .Values.tenancy.subdomainPublicRoutes .Values.ingress.enabled (not .Values.ingress.wildcard.enabled) }}
 {{- fail "uptimepage: tenancy.subdomainPublicRoutes needs ingress.wildcard.enabled, or per-org status pages have no route" }}

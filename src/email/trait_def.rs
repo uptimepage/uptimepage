@@ -37,7 +37,7 @@ impl SendClass {
 
 /// Every provider answer keeps the `email provider rejected:` prefix it has
 /// always logged with; the kind is what a retry decision reads.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum EmailError {
     /// The provider's rate limit, or no send slot before the caller's
     /// deadline. The `"retry_after":N` fragment rides the escalation engine's

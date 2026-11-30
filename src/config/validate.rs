@@ -5,7 +5,7 @@ use secrecy::ExposeSecret;
 
 use crate::error::Result;
 
-use super::{AppConfig, EmailProvider};
+use super::{AppConfig, EmailProvider, SmtpSecurity};
 use crate::domain::mailbox;
 
 impl AppConfig {
@@ -444,7 +444,7 @@ impl AppConfig {
         Ok(())
     }
 
-    /// A half-configured Resend sender is a clean startup error, not a
+    /// A half-configured mail sender is a clean startup error, not a
     /// per-send failure after cutover. The webhook secret alone is fine —
     /// the bounce receiver works regardless of the sending provider.
     pub fn validate_email(&self) -> Result<()> {
@@ -454,7 +454,7 @@ impl AppConfig {
         let e = &self.email;
         if e.provider == EmailProvider::Memory {
             return Err(err(
-                "email.provider = \"memory\" keeps every mail in process for tests; use \"log\" or \"resend\"",
+                "email.provider = \"memory\" keeps every mail in process for tests; use \"log\", \"resend\" or \"smtp\"",
             ));
         }
         // The sender feeds the operator-domain block under every provider,
@@ -479,6 +479,15 @@ impl AppConfig {
         }
         match e.provider {
             EmailProvider::Resend => e.resend.validate().map_err(err)?,
+            EmailProvider::Smtp => {
+                e.smtp.validate().map_err(err)?;
+                if e.smtp.logs_in() && e.smtp.security == SmtpSecurity::None {
+                    tracing::warn!(
+                        host = %e.smtp.host,
+                        "email.smtp sends its password unencrypted: security = \"none\""
+                    );
+                }
+            }
             EmailProvider::Log | EmailProvider::Memory => return Ok(()),
         }
         if e.from_address.is_empty() {

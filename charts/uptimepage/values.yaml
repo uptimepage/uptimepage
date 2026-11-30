@@ -141,6 +141,16 @@ email:
   resend:
     apiKey: ""
     webhookSecret: ""
+  # Your own mail server, for provider `smtp`.
+  smtp:
+    host: ""
+    # 0 follows security: 587, 465, 25.
+    port: 0
+    # starttls | tls | none. `none` sends the password unencrypted.
+    security: starttls
+    # Both or neither; leave both empty for a relay that takes mail without a login.
+    username: ""
+    password: ""
 
 tenancy:
   pathBasedPublicRoutes: true

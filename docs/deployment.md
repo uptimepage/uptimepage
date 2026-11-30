@@ -70,6 +70,42 @@ Boot refuses `provider = "resend"` without both the API key and the from address
 
 Resend limits requests per second for the whole team, across every API key, so every instance books its sends in one Postgres row and together they stay under `email.resend.rate_limit_per_second` (10 unless Resend raised yours). Sign-in links, alerts, billing notices and other mail someone is waiting for go ahead of status-page subscriber updates, which travel 100 to a request, and owner reminders. When Resend still answers 429, every instance waits the time it names. An instance that cannot reach Postgres keeps sending sign-in links and alerts at a fifth of the limit and holds subscriber updates until it can.
 
+### Email provider (SMTP)
+
+To send through your own mail server (Postfix, Mailcow, Exchange, a relay in a home lab) instead of an HTTP API, use the `smtp` provider. Every mail goes through it, the same as above.
+
+```toml
+[email]
+provider = "smtp"
+from_name = "Acme Status"
+from_address = "status@acme.test"
+
+[email.smtp]
+host = "mail.acme.test"
+security = "starttls"   # or "tls" for port 465, "none" for a relay without TLS
+username = "status@acme.test"
+```
+
+With the bundled `docker-compose.yml`, set `UPTIMEPAGE_EMAIL_PROVIDER=smtp` and the `UPTIMEPAGE_EMAIL_SMTP_*` variables (`HOST`, `PORT`, `SECURITY`, `USERNAME`, `PASSWORD`) in `.env`; on Kubernetes, the chart's `email.smtp` values. Directly via env: `UPTIMEPAGE_EMAIL__PROVIDER=smtp`, `UPTIMEPAGE_EMAIL__FROM_ADDRESS=status@acme.test`, `UPTIMEPAGE_EMAIL__SMTP__HOST=mail.acme.test`, `UPTIMEPAGE_EMAIL__SMTP__USERNAME=status@acme.test`, `UPTIMEPAGE_EMAIL__SMTP__PASSWORD=…`.
+
+- `security = "starttls"` (port 587) connects in plain text and refuses to go on unless the server upgrades to TLS. `"tls"` (port 465) speaks TLS from the first byte. `"none"` never encrypts: fine for a relay on the same host or a network you trust, and boot warns when a password would cross it.
+- Leave `username` and `password` both empty for a relay that takes mail without a login.
+- The server's certificate is checked against the system's trusted roots.
+- The host may be a private or loopback address; it is your configuration, not user input.
+- The client greets the server (EHLO) with the machine's host name, or with the sender's domain when the host name is not a full domain, as inside a container.
+
+Boot refuses `provider = "smtp"` without a host and a from address, or with only one of username and password.
+
+How a refusal is handled depends on what the server refused:
+
+- The login, the connection or the sender address: every mail would meet the same answer, so status page subscriber updates wait and go out once the configuration is fixed. A server-wide 4xx "try later" waits 30 seconds.
+- One recipient: a mail is given up only when the server's enhanced status code puts the fault on the address or the message, such as `5.1.1` no such user, `5.2.2` mailbox full or `5.3.4` too big. Any other refusal, including a policy one such as relaying denied or one with no enhanced code at all, may be about your setup, so that mail waits instead. A 4xx such as greylisting tries that mail again later, and a recipient that stalls or drops the connection costs the rest of the batch one 30 second wait, not its delivery.
+- A message timed out after it was sent, while the server scanned it, may arrive twice when it is tried again: SMTP has no way to ask whether it was taken.
+
+Switching provider while status page subscriber mail is still being retried can send that batch again through the new one.
+
+Bounces that arrive later, after your server accepted a mail, go to the `from_address` mailbox; they are not read back, so an email alert channel pointed at a dead address stays on.
+
 ### Public status surface
 
 The Caddyfile carries an `@public` matcher that handles the public status paths ahead of the catch-all and adds a per-IP rate limit (60 req/min) via the [`caddy-ratelimit`](https://github.com/mholt/caddy-ratelimit) plugin. The stock `caddy:2-alpine` image doesn't include that plugin, so the production deployment uses a custom `custom-caddy:2` image built with `xcaddy`:

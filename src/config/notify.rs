@@ -206,8 +206,8 @@ impl WhatsAppAppBotConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EmailProvider {
-    /// HTTP API; the only one that leaves the machine.
     Resend,
+    Smtp,
     /// Renders to tracing and drops the mail; the dev default.
     Log,
     /// Buffers every send in process so a test can read it back; refused at boot.
@@ -224,6 +224,7 @@ pub struct TransactionalEmailConfig {
     /// self-host install never mails a vendor.
     pub support_address: String,
     pub resend: ResendConfig,
+    pub smtp: SmtpConfig,
 }
 
 impl TransactionalEmailConfig {
@@ -246,6 +247,7 @@ impl Default for TransactionalEmailConfig {
             from_address: String::new(),
             support_address: String::new(),
             resend: ResendConfig::default(),
+            smtp: SmtpConfig::default(),
         }
     }
 }
@@ -277,6 +279,79 @@ impl ResendConfig {
         }
         if self.rate_limit_per_second == 0 {
             return Err("email.resend.rate_limit_per_second must be at least 1");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SmtpSecurity {
+    /// Plain connect, then upgrade; refused when the server cannot.
+    #[default]
+    Starttls,
+    /// TLS from the first byte, as on port 465.
+    Tls,
+    /// No encryption, for a relay on a trusted network.
+    None,
+}
+
+impl SmtpSecurity {
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Starttls => 587,
+            Self::Tls => 465,
+            Self::None => 25,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SmtpConfig {
+    pub host: String,
+    /// 0 follows `security`.
+    pub port: u16,
+    pub security: SmtpSecurity,
+    /// Empty for a relay that takes mail without a login.
+    pub username: String,
+    #[serde(default = "empty_secret", with = "secret_str")]
+    pub password: SecretString,
+}
+
+impl Default for SmtpConfig {
+    fn default() -> Self {
+        Self {
+            host: String::new(),
+            port: 0,
+            security: SmtpSecurity::default(),
+            username: String::new(),
+            password: empty_secret(),
+        }
+    }
+}
+
+impl SmtpConfig {
+    pub fn port(&self) -> u16 {
+        match self.port {
+            0 => self.security.default_port(),
+            port => port,
+        }
+    }
+
+    pub fn logs_in(&self) -> bool {
+        !self.username.trim().is_empty()
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.host.trim().is_empty() {
+            return Err("email.smtp.host is required when email.provider = \"smtp\"");
+        }
+        let has_password = !self.password.expose_secret().trim().is_empty();
+        if self.logs_in() != has_password {
+            return Err(
+                "email.smtp.username and email.smtp.password are set together or not at all",
+            );
         }
         Ok(())
     }

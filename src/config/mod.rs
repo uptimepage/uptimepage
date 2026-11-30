@@ -40,7 +40,8 @@ pub use limits::{
 };
 pub use notify::{
     ConnectOauthConfig, DiscordInteractionsConfig, EmailProvider, ResendConfig,
-    SlackInteractivityConfig, TelegramBotConfig, TransactionalEmailConfig, WhatsAppAppBotConfig,
+    SlackInteractivityConfig, SmtpConfig, SmtpSecurity, TelegramBotConfig,
+    TransactionalEmailConfig, WhatsAppAppBotConfig,
 };
 pub use observability::{GrafanaConfig, HeartbeatConfig, LogFormat, ObservabilityConfig};
 pub use ops::{

@@ -18,3 +18,10 @@ networkPolicy:
   enabled: true
 podDisruptionBudget:
   enabled: true
+email:
+  provider: smtp
+  fromAddress: status@example.com
+  smtp:
+    host: mail.example.com
+    username: status@example.com
+    password: ci-placeholder

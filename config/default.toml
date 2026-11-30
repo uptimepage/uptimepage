@@ -203,12 +203,12 @@ public_per_ip_rate_limit_per_min = 60
 # Every mail the product sends: sign-in links, invitations, outage alerts,
 # status-page subscriber updates, billing notices.
 [email]
-# "resend" | "log". Dev default is "log" so `cargo run` works with no external
+# "resend" | "smtp" | "log". Dev default is "log" so `cargo run` works with no external
 # accounts — action URLs are printed to tracing. ("memory" is the test
 # harness buffer and refused at boot.)
 provider = "log"
 from_name = "Uptimepage"
-# Required when provider = "resend". Use an address somebody reads: replies
+# Required when provider = "resend" or "smtp". Use an address somebody reads: replies
 # and auto-responders to every mail above come back to it, and a no-reply
 # sender leaves the recipient the spam button as their only answer.
 from_address = ""
@@ -224,6 +224,19 @@ api_key = ""
 # they raised it). All instances share 80% of it through Postgres; the other
 # 20% is what an instance that cannot reach Postgres may use on its own.
 rate_limit_per_second = 10
+
+[email.smtp]
+# Your own mail server. Required when provider = "smtp".
+host = ""
+# 0 follows security: 587 for starttls, 465 for tls, 25 for none.
+port = 0
+# "starttls" | "tls" | "none". "none" sends everything, the password
+# included, unencrypted: only for a relay on a network you trust.
+security = "starttls"
+# Both or neither; leave both empty for a relay that takes mail without a
+# login. Prefer env UPTIMEPAGE_EMAIL__SMTP__PASSWORD for the password.
+username = ""
+password = ""
 
 [billing]
 # "paddle" turns on checkout, the webhook receiver at /hooks/billing/paddle,

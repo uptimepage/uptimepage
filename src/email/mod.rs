@@ -7,6 +7,7 @@ pub mod gate;
 pub mod log_only;
 pub mod memory;
 pub mod resend;
+pub mod smtp;
 pub mod svix;
 pub mod templates;
 pub mod trait_def;
@@ -22,6 +23,7 @@ pub use log_only::LogOnlyEmailSender;
 pub(crate) use log_only::mask_email;
 pub use memory::InMemoryEmailSender;
 pub use resend::ResendEmailSender;
+pub use smtp::SmtpEmailSender;
 pub use templates::RenderedEmail;
 pub use trait_def::{
     BatchFailure, BatchResult, EmailAddress, EmailError, EmailResult, EmailSender, EmailTemplate,
@@ -29,14 +31,14 @@ pub use trait_def::{
 };
 
 /// Builds an `EmailSender` from config. Whether the config is complete is
-/// the validator's question, asked at boot. Only a provider that leaves the
-/// machine sits behind the send gate, which books its slots in the database
-/// at `database_url`.
+/// the validator's question, asked at boot. Only the HTTP API provider sits
+/// behind the send gate, which books its slots in the database at
+/// `database_url`.
 pub fn build_email_sender(
     config: &TransactionalEmailConfig,
     guard: SsrfGuard,
     database_url: &str,
-) -> sqlx::Result<Arc<dyn EmailSender>> {
+) -> anyhow::Result<Arc<dyn EmailSender>> {
     Ok(match config.provider {
         EmailProvider::Resend => {
             let resend = Arc::new(ResendEmailSender::new(
@@ -47,6 +49,11 @@ pub fn build_email_sender(
             let gate = SendGate::connect_lazy(database_url, config.resend.rate_limit_per_second)?;
             Arc::new(GatedEmailSender::new(resend, gate))
         }
+        EmailProvider::Smtp => Arc::new(SmtpEmailSender::new(
+            &config.smtp,
+            &config.from_address,
+            config.from_name.clone(),
+        )?),
         EmailProvider::Log => Arc::new(LogOnlyEmailSender::new(config.from_name.clone())),
         EmailProvider::Memory => Arc::new(InMemoryEmailSender::new()),
     })
@@ -208,6 +215,19 @@ mod tests {
         };
         let sender = build_email_sender(&cfg, SsrfGuard::strict(), UNUSED_DB).unwrap();
         let _ = sender;
+    }
+
+    #[tokio::test]
+    async fn factory_smtp_builds_without_connecting() {
+        let cfg = TransactionalEmailConfig {
+            provider: EmailProvider::Smtp,
+            smtp: crate::config::SmtpConfig {
+                host: "mail.example.test".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        build_email_sender(&cfg, SsrfGuard::strict(), UNUSED_DB).unwrap();
     }
 
     #[tokio::test]

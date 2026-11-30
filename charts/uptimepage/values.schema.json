@@ -103,7 +103,14 @@
     "email": {
       "type": "object",
       "properties": {
-        "provider": { "type": "string", "enum": ["log", "resend"] }
+        "provider": { "type": "string", "enum": ["log", "resend", "smtp"] },
+        "smtp": {
+          "type": "object",
+          "properties": {
+            "port": { "type": "integer", "minimum": 0, "maximum": 65535 },
+            "security": { "type": "string", "enum": ["starttls", "tls", "none"] }
+          }
+        }
       }
     },
     "ingress": {

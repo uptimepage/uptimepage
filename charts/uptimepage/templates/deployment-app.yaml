@@ -263,6 +263,23 @@ spec:
                   key: resend-webhook-secret
                   optional: true
             {{- end }}
+            {{- if eq .Values.email.provider "smtp" }}
+            - name: UPTIMEPAGE_EMAIL__SMTP__HOST
+              value: {{ .Values.email.smtp.host | quote }}
+            - name: UPTIMEPAGE_EMAIL__SMTP__PORT
+              value: {{ .Values.email.smtp.port | quote }}
+            - name: UPTIMEPAGE_EMAIL__SMTP__SECURITY
+              value: {{ .Values.email.smtp.security | quote }}
+            {{- with .Values.email.smtp.username }}
+            - name: UPTIMEPAGE_EMAIL__SMTP__USERNAME
+              value: {{ . | quote }}
+            - name: UPTIMEPAGE_EMAIL__SMTP__PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $core }}
+                  key: smtp-password
+            {{- end }}
+            {{- end }}
             - name: UPTIMEPAGE_TENANCY__PATH_BASED_PUBLIC_ROUTES
               value: {{ .Values.tenancy.pathBasedPublicRoutes | quote }}
             - name: UPTIMEPAGE_TENANCY__SUBDOMAIN_PUBLIC_ROUTES
