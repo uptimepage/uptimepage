@@ -1152,6 +1152,16 @@ pub struct IncidentMetricsResult {
     pub mttr_secs: Option<f64>,
     pub by_severity: Vec<MetricCount>,
     pub by_state: Vec<MetricCount>,
+    /// Monitor incidents by what their checks failed with: `dns`, `tls`,
+    /// `timeout`, `connection_refused`, `http_5xx`, `http_4xx`,
+    /// `content_mismatch` or `other`. An incident counts by the error recorded
+    /// when it opened, or when it worsened to the `down` check status if it
+    /// later did; `error` is not `down`. A group incident counts once, by the
+    /// first-started of its members that reached `down`, or of all its members
+    /// when none did, passing over a member with no recorded error. Declared
+    /// and alert incidents, and monitor incidents with no recorded error, are
+    /// left out, so the counts can sum below `total`.
+    pub by_cause: Vec<MetricCount>,
     /// Resolved automatically on recovery, with no human resolver.
     pub auto_resolved: u64,
     /// Resolved by a person.

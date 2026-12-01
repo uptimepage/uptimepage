@@ -15,6 +15,7 @@ pub mod group_choice;
 pub mod heartbeat;
 pub mod hostname;
 pub mod incident;
+pub mod incident_cause;
 pub mod interpolate;
 pub mod linked_app;
 pub mod locale;
@@ -91,6 +92,7 @@ pub use incident::{
     NotificationStatus, OpsIncident, PostmortemUpsert, TransitionError, coalesce_incidents,
     confirmed_downtime_secs, elapsed_at, next_state, uptime_pct_from_downtime,
 };
+pub use incident_cause::CauseTally;
 pub use linked_app::{ExternalId, Linked, LinkedAppAccount};
 pub use locale::Locale;
 pub use maintenance::{

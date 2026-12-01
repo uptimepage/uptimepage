@@ -885,6 +885,115 @@ async fn metrics_rolls_up_mtta_mttr_and_counts_pg() {
 
 #[tokio::test]
 #[ignore]
+async fn metrics_count_monitor_incidents_by_cause_pg() {
+    let Some(pool) = common::pg_pool_from_env().await else {
+        return;
+    };
+    let (org, _user, without_error) = seed(&pool, "inccause").await;
+    let target: Uuid = sqlx::query_scalar("SELECT target_id FROM incidents WHERE id = $1")
+        .bind(without_error)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    for error in [
+        "connect timeout",
+        "no response",
+        "unexpected status 503",
+        "unexpected status 503",
+    ] {
+        sqlx::query(
+            "INSERT INTO incidents \
+                 (org_id, target_id, started_at, ended_at, state, status_at_start, error_sample) \
+             VALUES ($1, $2, now() - interval '10 minutes', now(), 'resolved', 'down', $3)",
+        )
+        .bind(org.0)
+        .bind(target)
+        .bind(error)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO incidents (org_id, started_at, status_at_start, origin, title, error_sample) \
+         VALUES ($1, now(), 'down', 'manual', 'declared', 'connect timeout')",
+    )
+    .bind(org.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let group: Uuid = sqlx::query_scalar(
+        "INSERT INTO monitor_groups (org_id, name, alert_as_one) VALUES ($1, 'edge', true) \
+         RETURNING id",
+    )
+    .bind(org.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    for members in [
+        &[
+            ("degraded", Some("rate-limited 429 (Retry-After: 30)")),
+            ("down", None),
+            ("down", Some("connection refused")),
+        ][..],
+        &[
+            ("degraded", Some("unexpected status 503")),
+            ("degraded", Some("connect timeout")),
+        ],
+    ] {
+        let any_down = members.iter().any(|(status, _)| *status == "down");
+        let worst = if any_down { "down" } else { "degraded" };
+        let group_incident: Uuid = sqlx::query_scalar(
+            "INSERT INTO incidents \
+                 (org_id, group_id, origin, started_at, ended_at, state, status_at_start) \
+             VALUES ($1, $2, 'group', now() - interval '10 minutes', now(), 'resolved', $3) \
+             RETURNING id",
+        )
+        .bind(org.0)
+        .bind(group)
+        .bind(worst)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        for (seq, (status, error)) in members.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO incidents \
+                     (org_id, target_id, started_at, ended_at, state, status_at_start, \
+                      error_sample, group_incident_id, group_member_seq) \
+                 VALUES ($1, $2, now() - interval '10 minutes' + $3 * interval '1 minute', \
+                         now(), 'resolved', $4, $5, $6, $3 + 1)",
+            )
+            .bind(org.0)
+            .bind(target)
+            .bind(seq as i32)
+            .bind(status)
+            .bind(error)
+            .bind(group_incident)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    let m = PgIncidentOpsStore::new(pool.clone())
+        .metrics(org, 30)
+        .await
+        .unwrap();
+    assert_eq!(m.total, 8, "the members count through their group");
+    let by_cause: Vec<(&str, u64)> = m
+        .by_cause
+        .iter()
+        .map(|b| (b.key.as_str(), b.count))
+        .collect();
+    assert_eq!(
+        by_cause,
+        [("http_5xx", 3), ("timeout", 2), ("connection_refused", 1)],
+        "a group counts once, as its first member that reached down with an error, else its first"
+    );
+}
+
+#[tokio::test]
+#[ignore]
 async fn postmortem_publish_events_persist_with_actor_pg() {
     let Some(pool) = common::pg_pool_from_env().await else {
         return;

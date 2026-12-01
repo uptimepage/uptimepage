@@ -57,7 +57,7 @@
     </article>
   </section>
 
-  <div class="grid gap-4 lg:grid-cols-3">
+  <div class="grid gap-4 lg:grid-cols-2">
     <section class="sticker-card p-5">
       <h2 class="panel-label">by severity</h2>
       {% if by_severity.is_empty() %}
@@ -81,6 +81,22 @@
       {% else %}
       <ul class="mt-2 space-y-1 text-sm">
         {% for b in by_state %}
+        <li class="flex items-center justify-between gap-2">
+          <span class="dashboard-chip">{{ b.label }}</span>
+          <span class="tabular-nums">{{ b.count }}</span>
+        </li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </section>
+
+    <section class="sticker-card p-5">
+      <h2 class="panel-label">by cause</h2>
+      {% if by_cause.is_empty() %}
+      <p class="mt-2 font-mono text-xs text-quiet"># no failure causes recorded in this window</p>
+      {% else %}
+      <ul class="mt-2 space-y-1 text-sm">
+        {% for b in by_cause %}
         <li class="flex items-center justify-between gap-2">
           <span class="dashboard-chip">{{ b.label }}</span>
           <span class="tabular-nums">{{ b.count }}</span>

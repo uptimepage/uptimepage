@@ -953,6 +953,10 @@ fn reports_page_renders_kpis_and_top_monitors() {
             label: "resolved".into(),
             count: 3,
         }],
+        by_cause: vec![ReportBucket {
+            label: "http_5xx".into(),
+            count: 2,
+        }],
         auto_resolved: 1,
         human_resolved: 1,
         closed_with_monitor: 1,
@@ -973,6 +977,8 @@ fn reports_page_renders_kpis_and_top_monitors() {
     assert!(html.contains("5m 0s"));
     assert!(html.contains("1h 2m"));
     assert!(html.contains("api-gateway"));
+    assert!(html.contains("by cause"), "{html}");
+    assert!(html.contains(">http_5xx</span>"), "{html}");
     // Every resolved incident is accounted for.
     assert!(
         html.contains("1 closed when their monitor or group was deleted"),

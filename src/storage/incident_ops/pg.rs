@@ -6,15 +6,16 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures::TryStreamExt;
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::domain::{
-    ActorType, GeneratedUpdate, IncidentAcknowledgement, IncidentAlertLink, IncidentAlertSourceRef,
-    IncidentEvent, IncidentEventKind, IncidentGroupLink, IncidentGroupRef, IncidentMetrics,
-    IncidentNotification, IncidentOrigin, IncidentSeverity, IncidentState, IncidentTransition,
-    IncidentUrgency, IncidentVisibility, MetricBucket, MonitorIncidentCount,
+    ActorType, CauseTally, GeneratedUpdate, IncidentAcknowledgement, IncidentAlertLink,
+    IncidentAlertSourceRef, IncidentEvent, IncidentEventKind, IncidentGroupLink, IncidentGroupRef,
+    IncidentMetrics, IncidentNotification, IncidentOrigin, IncidentSeverity, IncidentState,
+    IncidentTransition, IncidentUrgency, IncidentVisibility, MetricBucket, MonitorIncidentCount,
     NewIncidentNotification, NewManualIncident, NotificationOutcome, NotificationReason,
     NotificationStatus, OpsIncident, OrgId, StatusPageId, UserId, next_state,
 };
@@ -1223,28 +1224,58 @@ impl IncidentOpsStore for PgIncidentOpsStore {
                     .fetch_all(&self.pool)
                     .await
                     .map_err(|e| anyhow::anyhow!("incident metrics bucket: {e}"))?;
-                Ok::<_, anyhow::Error>(
+                Ok::<_, anyhow::Error>(MetricBucket::ranked(
                     rows.into_iter()
-                        .map(|(key, count)| MetricBucket {
-                            key,
-                            count: count.max(0) as u64,
-                        })
-                        .collect::<Vec<_>>(),
-                )
+                        .map(|(key, count)| (key, count.max(0) as u64)),
+                ))
             }
         };
         let by_severity = bucket(
             "SELECT severity, count(*) FROM incidents \
              WHERE org_id = $1 AND started_at >= $2 AND group_incident_id IS NULL \
-             GROUP BY severity ORDER BY count DESC",
+             GROUP BY severity",
         )
         .await?;
         let by_state = bucket(
             "SELECT state, count(*) FROM incidents \
              WHERE org_id = $1 AND started_at >= $2 AND group_incident_id IS NULL \
-             GROUP BY state ORDER BY count DESC",
+             GROUP BY state",
         )
         .await?;
+        // A group incident stores no error of its own; the first-started of
+        // its members that reached `down` stands for it, or of all its members
+        // when none did, as a monitor's own incident keeps the error recorded
+        // when it reached `down`. An `error` member ranks with a degraded one:
+        // an error never escalates an incident either. A member with no
+        // recorded error is passed over. Rows are added up as they stream in,
+        // so the app never buffers every distinct error.
+        let by_cause = {
+            let mut causes = CauseTally::default();
+            let mut rows = sqlx::query_as::<_, (String, i64)>(
+                "SELECT error, count(*) FROM ( \
+                     SELECT CASE i.origin WHEN 'monitor' THEN i.error_sample ELSE ( \
+                         SELECT m.error_sample FROM incidents m \
+                         WHERE m.org_id = i.org_id AND m.group_incident_id = i.id \
+                           AND m.error_sample IS NOT NULL \
+                         ORDER BY (m.status_at_start = 'down') DESC, m.started_at, m.id \
+                         LIMIT 1) END AS error \
+                     FROM incidents i \
+                     WHERE i.org_id = $1 AND i.started_at >= $2 AND i.group_incident_id IS NULL \
+                       AND i.origin IN ('monitor', 'group') \
+                 ) causes WHERE error IS NOT NULL GROUP BY error",
+            )
+            .bind(org.0)
+            .bind(since)
+            .fetch(&self.pool);
+            while let Some((error, count)) = rows
+                .try_next()
+                .await
+                .map_err(|e| anyhow::anyhow!("incident metrics causes: {e}"))?
+            {
+                causes.add(&error, count.max(0) as u64);
+            }
+            causes.into_buckets()
+        };
 
         // Grouped by the monitor's kept id, so two deleted monitors that shared
         // a name stay two rows.
@@ -1267,6 +1298,7 @@ impl IncidentOpsStore for PgIncidentOpsStore {
             mttr_secs: s.mttr,
             by_severity,
             by_state,
+            by_cause,
             auto_resolved: s.auto_resolved.max(0) as u64,
             human_resolved: s.human_resolved.max(0) as u64,
             closed_with_monitor: s.closed_with_monitor.max(0) as u64,

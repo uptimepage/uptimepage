@@ -112,6 +112,65 @@ async fn a_close_by_monitor_delete_stays_out_of_resolution_metrics() {
 }
 
 #[tokio::test]
+async fn metrics_count_monitor_incidents_by_cause() {
+    let store = InMemoryIncidentOpsStore::new();
+    for error in ["connect timeout", "no response", "unexpected status 503"] {
+        let id = seed_triggered(&store);
+        store.edit(id, |i| i.error_sample = Some(error.into()));
+    }
+    let declared = seed_triggered(&store);
+    store.edit(declared, |i| i.origin = IncidentOrigin::Manual);
+    let alert = seed_triggered(&store);
+    store.edit(alert, |i| {
+        i.origin = IncidentOrigin::Alert;
+        i.error_sample = Some("unexpected status 500".into());
+    });
+    let group_of = |members: &[Option<&str>]| -> Vec<Uuid> {
+        let group = seed_triggered(&store);
+        store.edit(group, |i| {
+            i.origin = IncidentOrigin::Group;
+            i.error_sample = None;
+        });
+        members
+            .iter()
+            .enumerate()
+            .map(|(nth, error)| {
+                let member = seed_triggered(&store);
+                store.edit(member, |i| {
+                    i.group.group_incident_id = Some(group);
+                    i.started_at += chrono::Duration::seconds(30 * nth as i64);
+                    i.error_sample = error.map(Into::into);
+                });
+                member
+            })
+            .collect()
+    };
+    let members = group_of(&[
+        Some("rate-limited 429 (Retry-After: 30)"),
+        None,
+        Some("connection refused"),
+    ]);
+    store.mark_down(members[1]);
+    store.mark_down(members[2]);
+    group_of(&[Some("unexpected status 503"), Some("connect timeout")]);
+    let silent = seed_triggered(&store);
+    store.edit(silent, |i| i.error_sample = None);
+
+    let m = store.metrics(org(), 30).await.unwrap();
+    assert_eq!(m.total, 8, "the members count through their group");
+    let by_cause: Vec<(&str, u64)> = m
+        .by_cause
+        .iter()
+        .map(|b| (b.key.as_str(), b.count))
+        .collect();
+    assert_eq!(
+        by_cause,
+        [("http_5xx", 2), ("timeout", 2), ("connection_refused", 1)],
+        "a group counts once, as its first member that reached down with an error, else its first"
+    );
+}
+
+#[tokio::test]
 async fn only_a_declared_incident_reopens_once_its_monitor_is_deleted() {
     let store = InMemoryIncidentOpsStore::new();
     let monitors = seed_triggered(&store);

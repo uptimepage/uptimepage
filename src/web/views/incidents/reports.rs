@@ -1,5 +1,5 @@
-//! Incident metrics over a window: counts, MTTA/MTTR and the noisiest
-//! monitors.
+//! Incident metrics over a window: counts, causes, MTTA/MTTR and the
+//! noisiest monitors.
 
 use askama::Template;
 use askama_web::WebTemplate;
@@ -49,6 +49,7 @@ pub struct IncidentsReportPage {
     pub mttr: Option<String>,
     pub by_severity: Vec<ReportBucket>,
     pub by_state: Vec<ReportBucket>,
+    pub by_cause: Vec<ReportBucket>,
     pub auto_resolved: u64,
     pub human_resolved: u64,
     pub closed_with_monitor: u64,
@@ -96,6 +97,7 @@ pub async fn reports(
         mttr: fmt_secs(m.mttr_secs),
         by_severity: m.by_severity.into_iter().map(bucket).collect(),
         by_state: m.by_state.into_iter().map(bucket).collect(),
+        by_cause: m.by_cause.into_iter().map(bucket).collect(),
         auto_resolved: m.auto_resolved,
         human_resolved: m.human_resolved,
         closed_with_monitor: m.closed_with_monitor,

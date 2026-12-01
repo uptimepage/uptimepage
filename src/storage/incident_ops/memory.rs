@@ -10,11 +10,11 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::domain::{
-    ExternalId, IncidentAcknowledgement, IncidentEvent, IncidentEventKind, IncidentGroupLink,
-    IncidentGroupRef, IncidentMetrics, IncidentNotification, IncidentOrigin, IncidentSeverity,
-    IncidentState, IncidentTransition, IncidentVisibility, MetricBucket, MonitorIncidentCount,
-    NewIncidentNotification, NewManualIncident, NotificationOutcome, NotificationStatus,
-    OpsIncident, OrgId, StatusPageId, UserId, next_state,
+    CauseTally, ExternalId, IncidentAcknowledgement, IncidentEvent, IncidentEventKind,
+    IncidentGroupLink, IncidentGroupRef, IncidentMetrics, IncidentNotification, IncidentOrigin,
+    IncidentSeverity, IncidentState, IncidentTransition, IncidentVisibility, MetricBucket,
+    MonitorIncidentCount, NewIncidentNotification, NewManualIncident, NotificationOutcome,
+    NotificationStatus, OpsIncident, OrgId, StatusPageId, UserId, next_state,
 };
 use crate::error::Result;
 
@@ -48,6 +48,8 @@ struct MemState {
     /// Members a group page's row names, by row, as
     /// `incident_notifications.member_incident_ids`.
     covered: HashMap<Uuid, Vec<Uuid>>,
+    /// Incidents that reached `down`, as `incidents.status_at_start = 'down'`.
+    reached_down: std::collections::HashSet<Uuid>,
 }
 
 fn open_member_ids(state: &MemState, group_incident: Uuid) -> Vec<Uuid> {
@@ -203,6 +205,12 @@ impl InMemoryIncidentOpsStore {
         if let Some(i) = self.inner.lock().incidents.iter_mut().find(|i| i.id == id) {
             f(i);
         }
+    }
+
+    /// Test helper: record that the incident reached `down`.
+    #[cfg(test)]
+    pub fn mark_down(&self, id: Uuid) {
+        self.inner.lock().reached_down.insert(id);
     }
 
     /// Test helper: reminders counted against an incident. The backoff itself
@@ -453,6 +461,22 @@ fn in_mem_listed(filter: &IncidentOpsFilter, inc: &OpsIncident) -> bool {
             .is_none_or(|source| inc.alert.source_id() == Some(source))
 }
 
+/// A group incident stores no error of its own; the first-started of its
+/// members that reached `down` stands for it, or of all its members when none
+/// did, passing over a member with no recorded error.
+fn probe_error<'a>(state: &'a MemState, i: &'a OpsIncident) -> Option<&'a str> {
+    match i.origin {
+        IncidentOrigin::Monitor => i.error_sample.as_deref(),
+        IncidentOrigin::Group => state
+            .incidents
+            .iter()
+            .filter(|m| m.group.group_incident_id == Some(i.id) && m.error_sample.is_some())
+            .min_by_key(|m| (!state.reached_down.contains(&m.id), m.started_at, m.id))
+            .and_then(|m| m.error_sample.as_deref()),
+        IncidentOrigin::Manual | IncidentOrigin::Alert => None,
+    }
+}
+
 #[async_trait]
 impl IncidentOpsStore for InMemoryIncidentOpsStore {
     async fn get(&self, _org: OrgId, id: Uuid) -> Result<Option<OpsIncident>> {
@@ -597,16 +621,7 @@ impl IncidentOpsStore for InMemoryIncidentOpsStore {
             .collect();
 
         let tally = |key_of: &dyn Fn(&OpsIncident) -> String| {
-            let mut counts: std::collections::HashMap<String, u64> = Default::default();
-            for i in &counted {
-                *counts.entry(key_of(i)).or_default() += 1;
-            }
-            let mut v: Vec<MetricBucket> = counts
-                .into_iter()
-                .map(|(key, count)| MetricBucket { key, count })
-                .collect();
-            v.sort_by(|a, b| b.count.cmp(&a.count).then(a.key.cmp(&b.key)));
-            v
+            MetricBucket::ranked(counted.iter().map(|i| (key_of(i), 1)))
         };
 
         let mut top: std::collections::HashMap<(Uuid, Option<Uuid>, String), u64> =
@@ -637,6 +652,13 @@ impl IncidentOpsStore for InMemoryIncidentOpsStore {
             mttr_secs: mean(&mttr),
             by_severity: tally(&|i| i.severity.as_db_str().to_string()),
             by_state: tally(&|i| i.state.as_db_str().to_string()),
+            by_cause: {
+                let mut causes = CauseTally::default();
+                for error in counted.iter().filter_map(|i| probe_error(&g, i)) {
+                    causes.add(error, 1);
+                }
+                causes.into_buckets()
+            },
             auto_resolved: counted
                 .iter()
                 .filter(|i| {

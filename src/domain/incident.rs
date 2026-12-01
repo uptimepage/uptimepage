@@ -1256,11 +1256,27 @@ pub struct PostmortemUpsert {
     pub action_items: Vec<ActionItem>,
 }
 
-/// One severity/state bucket in the incident metrics rollup.
+/// One severity/state/cause bucket in the incident metrics rollup.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct MetricBucket {
     pub key: String,
     pub count: u64,
+}
+
+impl MetricBucket {
+    /// One bucket per key, the counts of a repeated key summed, most first, ties by key.
+    pub fn ranked(counts: impl IntoIterator<Item = (String, u64)>) -> Vec<Self> {
+        let mut totals: std::collections::HashMap<String, u64> = Default::default();
+        for (key, n) in counts {
+            *totals.entry(key).or_default() += n;
+        }
+        let mut buckets: Vec<Self> = totals
+            .into_iter()
+            .map(|(key, count)| Self { key, count })
+            .collect();
+        buckets.sort_by(|a, b| b.count.cmp(&a.count).then(a.key.cmp(&b.key)));
+        buckets
+    }
 }
 
 /// Noisiest monitor in the window, by incident count.
@@ -1295,6 +1311,16 @@ pub struct IncidentMetrics {
     pub mttr_secs: Option<f64>,
     pub by_severity: Vec<MetricBucket>,
     pub by_state: Vec<MetricBucket>,
+    /// Monitor incidents by what their checks failed with: `dns`, `tls`,
+    /// `timeout`, `connection_refused`, `http_5xx`, `http_4xx`,
+    /// `content_mismatch` or `other`. An incident counts by the error recorded
+    /// when it opened, or when it worsened to the `down` check status if it
+    /// later did; `error` is not `down`. A group incident counts once, by the
+    /// first-started of its members that reached `down`, or of all its members
+    /// when none did, passing over a member with no recorded error. Declared
+    /// and alert incidents, and monitor incidents with no recorded error, are
+    /// left out, so the counts can sum below `total`.
+    pub by_cause: Vec<MetricBucket>,
     pub auto_resolved: u64,
     pub human_resolved: u64,
     /// Closed because their monitor or their group was deleted: in `total`

@@ -142,6 +142,7 @@ Publishing a postmortem surfaces it on the public incident page: customers see t
 - **MTTA** — mean time to acknowledge (`acknowledged_at − started_at`).
 - **MTTR** — mean time to resolve (`ended_at − started_at`).
 - Total incidents, counts by severity and by state, auto-resolved vs human-resolved, and the noisiest monitors.
+- **By cause**: monitor incidents grouped by what their checks failed with: `dns`, `tls`, `timeout`, `connection_refused`, `http_5xx`, `http_4xx`, `content_mismatch` or `other`. The cause is read from the incident's stored error each time, so it needs no setup and no outside service. An incident counts by the error recorded when it opened, or when it worsened to `down` if it opened as `degraded` or `error` and later did. A group incident counts once, by the member that started first among those that reached `down`, or among all of them when none did; a member with no recorded error is passed over. Declared and alert incidents have no probe error, and a monitor incident may have none recorded; both are left out, so these counts can add up to less than the total.
 
 A group incident counts once: the member incidents attached to it are left out of MTTA, MTTR and the counts, and one that deleting its group closed counts toward neither MTTR nor the resolved totals.
 

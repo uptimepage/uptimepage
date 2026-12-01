@@ -1192,9 +1192,9 @@ impl McpServer {
     }
 
     /// Incident reporting over a trailing window: MTTA/MTTR, counts by
-    /// severity/state, auto-vs-human resolution, and the noisiest monitors.
+    /// severity/state/cause, auto-vs-human resolution, and the noisiest monitors.
     #[tool(
-        description = "Incident metrics over a trailing window (default 30 days): MTTA/MTTR in seconds, total incidents, counts by severity and state, auto- vs human-resolved, and the noisiest monitors. Read-only.",
+        description = "Incident metrics over a trailing window (default 30 days): MTTA/MTTR in seconds, total incidents, counts by severity, state and failure cause, auto- vs human-resolved, and the noisiest monitors. Read-only.",
         title = "Incident metrics",
         annotations(read_only_hint = true)
     )]
@@ -1228,6 +1228,7 @@ impl McpServer {
             mttr_secs: m.mttr_secs,
             by_severity: buckets(m.by_severity),
             by_state: buckets(m.by_state),
+            by_cause: buckets(m.by_cause),
             auto_resolved: m.auto_resolved,
             human_resolved: m.human_resolved,
             closed_with_monitor: m.closed_with_monitor,
