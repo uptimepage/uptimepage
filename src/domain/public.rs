@@ -10,6 +10,9 @@ use super::{CheckStatus, MaintenanceUpdate, MaintenanceUpdatePhase};
 pub enum OverallState {
     Operational,
     Maintenance,
+    /// Nothing is down or degraded, but an incident is still waiting out its
+    /// recovery period.
+    Recovering,
     MinorDisruption,
     PartialOutage,
     MajorOutage,

@@ -34,6 +34,7 @@ const MAX_CHARS_PER_SEGMENT: u32 = 64;
 pub fn overall_badge(state: OverallState, tr: Tr) -> (String, &'static str) {
     let (id, color) = match state {
         OverallState::Operational => ("badge-operational", COLOR_GREEN),
+        OverallState::Recovering => ("badge-recovering", COLOR_YELLOW),
         OverallState::MinorDisruption => ("badge-minor", COLOR_YELLOW),
         OverallState::Maintenance => ("badge-maintenance", COLOR_BLUE),
         OverallState::PartialOutage => ("badge-partial", COLOR_ORANGE),
@@ -95,6 +96,7 @@ mod tests {
     fn overall_state_covers_every_variant() {
         for s in [
             OverallState::Operational,
+            OverallState::Recovering,
             OverallState::MinorDisruption,
             OverallState::Maintenance,
             OverallState::PartialOutage,

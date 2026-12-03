@@ -39,7 +39,7 @@ use crate::storage::status_pages::{COMPONENT_ORDER, SECTION_JOIN};
 use super::cache::{HistoryMarker, MarkerKind, PageSettings};
 use super::history::{WindowQuery, names_on_page, page_windows, public_updates};
 use super::overall_status::{
-    IncidentImpact, component_status, day_state, overall_state, overall_status,
+    IncidentImpact, IncidentSignal, component_status, day_state, headline, overall_status,
 };
 
 /// Aggregator-local configuration. Holds only the knobs the aggregator reads
@@ -276,27 +276,35 @@ impl OrgAggregator {
                 }
             }
         }
+        // Planned work speaks for its component, so an incident on one asks
+        // nothing of a headline.
+        let signals: Vec<(Option<Uuid>, IncidentSignal)> = active_incidents
+            .iter()
+            .filter(|i| {
+                !i.component_id
+                    .is_some_and(|id| maintenance_by_target.contains(&id))
+            })
+            .map(|i| (i.component_id, IncidentSignal::of(i)))
+            .collect();
         for (g, (section, _)) in groups.iter_mut().zip(&keys) {
             if section.is_some() {
                 let members: Vec<PublicComponentStatus> =
                     g.components.iter().map(|c| c.current_status).collect();
-                g.status = Some(overall_state(&members));
+                let own: Vec<IncidentSignal> = signals
+                    .iter()
+                    .filter(|(on, _)| on.is_some_and(|id| g.components.iter().any(|c| c.id == id)))
+                    .map(|(_, signal)| *signal)
+                    .collect();
+                g.status = Some(headline(&members, &own));
             }
         }
 
-        // An incident with no monitor has no component to colour, so its
-        // impact reaches the headline directly.
         let component_statuses: Vec<PublicComponentStatus> = groups
             .iter()
             .flat_map(|g| g.components.iter().map(|c| c.current_status))
-            .chain(
-                active_incidents
-                    .iter()
-                    .filter(|i| i.component_id.is_none())
-                    .map(|i| component_status(Some(i.impact), false, true)),
-            )
             .collect();
-        let overall = overall_status(overall_state(&component_statuses));
+        let page_signals: Vec<IncidentSignal> = signals.iter().map(|(_, signal)| *signal).collect();
+        let overall = overall_status(headline(&component_statuses, &page_signals));
 
         Ok((
             PublicStatusPage {

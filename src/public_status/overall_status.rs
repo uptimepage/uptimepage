@@ -8,7 +8,8 @@
 //! Independent classifiers:
 //!  * [`component_status`] — worst open impact + active maintenance
 //!    → [`PublicComponentStatus`].
-//!  * [`overall_state`] — component statuses → [`OverallState`] (the banner).
+//!  * [`overall_state`] — component statuses → their combined [`OverallState`].
+//!  * [`headline`] — that state plus the active incident cards (the banner).
 //!  * [`day_state`] — worst incident impact overlapping one day + whether the
 //!    day had checks at all → [`DayState`] cell on the daily history strip.
 //!  * [`day_tone`] — a day's state + its downtime → the colour its cell takes.
@@ -18,7 +19,9 @@
 
 pub use crate::domain::IncidentImpact;
 
-use crate::domain::{DayState, Downtime, OverallState, OverallStatus, PublicComponentStatus};
+use crate::domain::{
+    DayState, Downtime, OverallState, OverallStatus, PublicComponentStatus, PublicIncident,
+};
 use crate::i18n::Tr;
 
 /// Component status from the worst impact among its open incidents.
@@ -42,7 +45,7 @@ pub fn component_status(
     }
 }
 
-/// Overall page banner state from per-component statuses.
+/// Combined state of a set of components.
 ///
 /// A `NoData` component carries no evidence, so it neither raises the banner
 /// nor holds it down.
@@ -73,10 +76,56 @@ pub fn overall_state(components: &[PublicComponentStatus]) -> OverallState {
     OverallState::Operational
 }
 
+/// What an active incident card asks of a headline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncidentSignal {
+    Ongoing(IncidentImpact),
+    /// Back up and waiting out its recovery period.
+    Recovering,
+}
+
+impl IncidentSignal {
+    pub fn of(incident: &PublicIncident) -> Self {
+        if incident.recovering {
+            Self::Recovering
+        } else {
+            Self::Ongoing(incident.impact)
+        }
+    }
+}
+
+/// The banner: the components' combined state, never better than an incident
+/// the page still lists as active. An ongoing one counts at its impact even
+/// when it colours no component; one that is recovering holds a page with
+/// nothing down or degraded at `Recovering` until it closes, ahead of planned
+/// work.
+pub fn headline(
+    components: &[PublicComponentStatus],
+    incidents: &[IncidentSignal],
+) -> OverallState {
+    let statuses: Vec<PublicComponentStatus> = components
+        .iter()
+        .copied()
+        .chain(incidents.iter().filter_map(|signal| match signal {
+            IncidentSignal::Ongoing(impact) => Some(component_status(Some(*impact), false, true)),
+            IncidentSignal::Recovering => None,
+        }))
+        .collect();
+    match overall_state(&statuses) {
+        OverallState::Operational | OverallState::Maintenance
+            if incidents.contains(&IncidentSignal::Recovering) =>
+        {
+            OverallState::Recovering
+        }
+        state => state,
+    }
+}
+
 pub fn overall_label_id(state: OverallState) -> &'static str {
     match state {
         OverallState::Operational => "overall-operational",
         OverallState::Maintenance => "overall-maintenance",
+        OverallState::Recovering => "overall-recovering",
         OverallState::MinorDisruption => "overall-minor",
         OverallState::PartialOutage => "overall-partial",
         OverallState::MajorOutage => "overall-major",
@@ -309,6 +358,81 @@ mod tests {
         assert_eq!(overall_state(&s), OverallState::MajorOutage);
     }
 
+    // ── headline truth table ────────────────────────────────────────────────
+
+    #[test]
+    fn headline_without_incidents_is_the_components_state() {
+        use PublicComponentStatus as S;
+        assert_eq!(headline(&[S::Operational], &[]), OverallState::Operational);
+        assert_eq!(headline(&[S::Maintenance], &[]), OverallState::Maintenance);
+        assert_eq!(
+            headline(&[S::Operational, S::PartialOutage], &[]),
+            OverallState::PartialOutage
+        );
+    }
+
+    #[test]
+    fn a_recovering_incident_keeps_a_clear_page_off_operational() {
+        use PublicComponentStatus as S;
+        let recovering = [IncidentSignal::Recovering];
+        assert_eq!(
+            headline(&[S::Operational], &recovering),
+            OverallState::Recovering
+        );
+        assert_eq!(headline(&[], &recovering), OverallState::Recovering);
+        assert_eq!(
+            headline(&[S::Operational, S::Maintenance], &recovering),
+            OverallState::Recovering,
+            "an unresolved incident outranks planned work"
+        );
+    }
+
+    #[test]
+    fn a_recovering_incident_never_softens_a_disruption() {
+        use PublicComponentStatus as S;
+        let recovering = [IncidentSignal::Recovering];
+        for (status, want) in [
+            (S::Degraded, OverallState::MinorDisruption),
+            (S::PartialOutage, OverallState::PartialOutage),
+            (S::MajorOutage, OverallState::MajorOutage),
+        ] {
+            assert_eq!(headline(&[S::Operational, status], &recovering), want);
+        }
+    }
+
+    #[test]
+    fn an_ongoing_incident_raises_the_headline_past_its_component() {
+        use PublicComponentStatus as S;
+        for (impact, want) in [
+            (IncidentImpact::Degraded, OverallState::MinorDisruption),
+            (IncidentImpact::PartialOutage, OverallState::PartialOutage),
+            (IncidentImpact::MajorOutage, OverallState::MajorOutage),
+        ] {
+            assert_eq!(
+                headline(&[S::Operational], &[IncidentSignal::Ongoing(impact)]),
+                want
+            );
+        }
+        assert_eq!(
+            headline(
+                &[S::MajorOutage],
+                &[IncidentSignal::Ongoing(IncidentImpact::Degraded)]
+            ),
+            OverallState::MajorOutage,
+            "the worse of the two stands"
+        );
+        assert_eq!(
+            headline(
+                &[S::Operational],
+                &[
+                    IncidentSignal::Recovering,
+                    IncidentSignal::Ongoing(IncidentImpact::Degraded)
+                ]
+            ),
+            OverallState::MinorDisruption
+        );
+    }
+
     #[test]
     fn overall_labels_match_expected_strings() {
         assert_eq!(
@@ -318,6 +442,10 @@ mod tests {
         assert_eq!(
             overall_label(OverallState::Maintenance),
             "Maintenance in progress"
+        );
+        assert_eq!(
+            overall_label(OverallState::Recovering),
+            "Service Recovering"
         );
         assert_eq!(
             overall_label(OverallState::MinorDisruption),

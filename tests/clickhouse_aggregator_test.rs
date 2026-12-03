@@ -966,6 +966,36 @@ async fn build_component_state_follows_confirmed_incidents() {
             held.status_phase,
             uptimepage::domain::IncidentStatusPhase::Monitoring
         );
+        assert_eq!(
+            page.overall.state,
+            OverallState::PartialOutage,
+            "the other component is still down"
+        );
+
+        sqlx::query(
+            "UPDATE incidents SET recovering_since = now() - interval '1 minute' \
+             WHERE org_id = $1 AND target_id = $2",
+        )
+        .bind(org_id.0)
+        .bind(partial_id)
+        .execute(&pool)
+        .await
+        .expect("mark the other recovering");
+        let (page, _markers, _names, _hidden) = agg
+            .build(page_id, org_id)
+            .await
+            .expect("aggregator rebuild");
+        assert!(
+            page.groups
+                .iter()
+                .flat_map(|g| &g.components)
+                .all(|c| c.current_status == PublicComponentStatus::Operational)
+        );
+        assert_eq!(
+            page.overall.state,
+            OverallState::Recovering,
+            "a page still listing active incidents does not call itself operational"
+        );
     };
 
     let result = AssertUnwindSafe(body).catch_unwind().await;
@@ -1195,7 +1225,7 @@ async fn a_published_declaration_paints_only_when_it_counts() {
             .await
             .expect("add outage component");
 
-        let agg = OrgAggregator::new(pool, ch, AggregatorConfig::default(), None);
+        let agg = OrgAggregator::new(pool.clone(), ch, AggregatorConfig::default(), None);
         let (page, _markers, _names, _hidden) =
             agg.build(page_id, org_id).await.expect("aggregator build");
 
@@ -1237,6 +1267,23 @@ async fn a_published_declaration_paints_only_when_it_counts() {
             page.active_incidents.len(),
             2,
             "both are published, so both are still told to customers"
+        );
+
+        sqlx::query("UPDATE incidents SET ended_at = now() WHERE org_id = $1 AND target_id = $2")
+            .bind(org_id.0)
+            .bind(outage_id)
+            .execute(&pool)
+            .await
+            .expect("end the counted outage");
+        let (page, _markers, _names, _hidden) = agg
+            .build(page_id, org_id)
+            .await
+            .expect("aggregator rebuild");
+        assert_eq!(page.active_incidents.len(), 1);
+        assert_eq!(
+            page.overall.state,
+            OverallState::MajorOutage,
+            "an active notice raises the banner without flipping a dot"
         );
     };
 

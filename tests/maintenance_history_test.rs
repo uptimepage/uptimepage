@@ -17,7 +17,7 @@ use futures::FutureExt;
 use sqlx::PgPool;
 use uptimepage::domain::{
     CheckSpec, DayState, ExpectedStatus, MaintenanceUpdatePhase, NewStatusPage,
-    NewStatusPageComponent, NewTarget, OrgId, PageRef, WriteSource,
+    NewStatusPageComponent, NewTarget, OrgId, OverallState, PageRef, WriteSource,
 };
 use uptimepage::pagination::HistoryCursor;
 use uptimepage::public_status::history::{HistoryEntry, merge};
@@ -563,6 +563,47 @@ async fn a_window_day_reads_as_maintenance_and_the_page_carries_its_updates() {
             snapshot.recent_maintenance[0].updates[0].message,
             "Finished early."
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL + CLICKHOUSE_URL"]
+async fn an_incident_under_a_running_window_leaves_the_banner_to_the_window() {
+    let Some(pool) = common::pg_pool_from_env().await else {
+        return;
+    };
+    let Some(ch) = common::ch_client_from_env().await else {
+        return;
+    };
+    let org = seed_org(&pool).await;
+    with_org_cleanup(&pool, org, async {
+        let target = seed_target(&pool, org, "mh-held").await;
+        let page = seed_page(&pool, org, target).await;
+        seed_window(&pool, org, "upgrade", -1, 1, &[target]).await;
+        sqlx::query(
+            "INSERT INTO incidents (org_id, target_id, started_at, status_at_start, visibility)
+             VALUES ($1, $2, now() - interval '5 minutes', 'down', 'public')",
+        )
+        .bind(org.0)
+        .bind(target)
+        .execute(&pool)
+        .await
+        .expect("insert open incident");
+        let agg = aggregator(&pool, ch);
+
+        let (failing, _, _, _) = agg.build(page, org).await.expect("build");
+        assert_eq!(failing.active_incidents.len(), 1, "still listed");
+        assert_eq!(failing.overall.state, OverallState::Maintenance);
+
+        sqlx::query("UPDATE incidents SET recovering_since = now() WHERE org_id = $1")
+            .bind(org.0)
+            .execute(&pool)
+            .await
+            .expect("mark recovering");
+        let (recovering, _, _, _) = agg.build(page, org).await.expect("rebuild");
+        assert!(recovering.active_incidents[0].recovering);
+        assert_eq!(recovering.overall.state, OverallState::Maintenance);
     })
     .await;
 }

@@ -383,7 +383,9 @@ pub(super) fn build_group(
             let as_component = match state {
                 OverallState::Operational => PublicComponentStatus::Operational,
                 OverallState::Maintenance => PublicComponentStatus::Maintenance,
-                OverallState::MinorDisruption => PublicComponentStatus::Degraded,
+                OverallState::Recovering | OverallState::MinorDisruption => {
+                    PublicComponentStatus::Degraded
+                }
                 OverallState::PartialOutage => PublicComponentStatus::PartialOutage,
                 OverallState::MajorOutage => PublicComponentStatus::MajorOutage,
             };
@@ -728,8 +730,9 @@ pub(super) fn build_maintenance(
 
 // Iconography follows the design system: solid filled circle (U+25CF) for
 // go/no-go states (operational, major outage), gear (U+2699) for maintenance,
-// warning sign (U+26A0) for degraded / partial outage. No emoji — every glyph
-// here is a non-emoji Unicode symbol that inherits text colour via currentColor.
+// clockwise arrow (U+21BB) for recovering, warning sign (U+26A0) for
+// degraded / partial outage. No emoji — every glyph here is a non-emoji
+// Unicode symbol that inherits text colour via currentColor.
 /// (class, icon, screen-reader message id).
 pub(super) fn overall_classes(s: OverallState) -> (&'static str, &'static str, &'static str) {
     match s {
@@ -739,6 +742,7 @@ pub(super) fn overall_classes(s: OverallState) -> (&'static str, &'static str, &
             "\u{2699}\u{FE0E}",
             "overall-aria-maintenance",
         ),
+        OverallState::Recovering => ("public-overall--rec", "\u{21BB}", "overall-aria-recovering"),
         OverallState::MinorDisruption => (
             "public-overall--minor",
             "\u{26A0}\u{FE0E}",

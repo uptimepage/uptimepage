@@ -383,6 +383,16 @@ fn active_incident_banner_renders_when_present() {
     assert!(html.contains("Rolling back the deploy."));
 }
 
+#[test]
+fn a_recovering_page_says_so_in_its_banner() {
+    let mut p = sample_page();
+    p.overall.state = OverallState::Recovering;
+    let view = build_view(&p, &[], &Default::default(), all_tab(), Tr::default());
+    assert_eq!(view.overall_label, "Service Recovering");
+    assert_eq!(view.overall_class, "public-overall--rec");
+    assert_eq!(view.overall_icon, "\u{21BB}");
+}
+
 fn update(message: &str) -> PublicIncidentUpdate {
     PublicIncidentUpdate {
         posted_at: Utc::now(),
@@ -608,6 +618,7 @@ fn every_status_label_has_a_message_in_every_locale() {
     for s in [
         OverallState::Operational,
         OverallState::Maintenance,
+        OverallState::Recovering,
         OverallState::MinorDisruption,
         OverallState::PartialOutage,
         OverallState::MajorOutage,

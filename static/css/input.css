@@ -442,6 +442,7 @@
     .theme-classic .public-callout { border-radius: 1rem; }
     .theme-classic .public-overall--op,
     .theme-classic .public-overall--mnt,
+    .theme-classic .public-overall--rec,
     .theme-classic .public-overall--minor,
     .theme-classic .public-overall--part,
     .theme-classic .public-overall--maj { border-radius: 1rem; border-width: 2px; }
@@ -2565,9 +2566,9 @@
         background: var(--theme-surface-elev);
     }
 
-    /* Overall-status banner tint. Five variants tied to OverallState in
+    /* Overall-status banner tint. Six variants tied to OverallState in
        src/web/views/public_status/view.rs. State tokens carry theme-aware colour;
-       a .theme-* override on <body> re-paints all five without template edits. */
+       a .theme-* override on <body> re-paints all six without template edits. */
     .public-overall--op {
         border-color: var(--theme-state-ok-line);
         background: var(--theme-state-ok-bg);
@@ -2578,6 +2579,7 @@
         background: var(--theme-surface-elev);
         color: var(--theme-text);
     }
+    .public-overall--rec,
     .public-overall--minor {
         border-color: var(--theme-state-warn-line);
         background: var(--theme-state-warn-bg);

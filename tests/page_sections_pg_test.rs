@@ -12,8 +12,8 @@ use uuid::Uuid;
 
 use uptimepage::domain::{
     CheckSpec, ExpectedStatus, MonitorShareId, NewMonitorGroup, NewMonitorShare, NewStatusPage,
-    NewStatusPageComponent, NewTarget, OrgId, StatusPageComponentUpdate, StatusPageId,
-    TargetUpdate, WriteCaps, WriteSource,
+    NewStatusPageComponent, NewTarget, OrgId, OverallState, StatusPageComponentUpdate,
+    StatusPageId, TargetUpdate, WriteCaps, WriteSource,
 };
 use uptimepage::error::{AppError, codes};
 use uptimepage::storage::page_sections;
@@ -531,6 +531,29 @@ async fn the_page_groups_rows_by_section_not_by_heading_text() {
         json[2].get("status").is_none(),
         "a hand-made heading carries no status"
     );
+
+    sqlx::query(
+        "INSERT INTO incidents \
+             (org_id, target_id, started_at, status_at_start, visibility, recovering_since) \
+         VALUES ($1, $2, now() - interval '5 minutes', 'down', 'public', now())",
+    )
+    .bind(f.org.0)
+    .bind(a)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let (page, ..) = agg.build(f.page, f.org).await.unwrap();
+    let statuses: Vec<Option<OverallState>> = page.groups.iter().map(|g| g.status).collect();
+    assert_eq!(
+        statuses,
+        [
+            Some(OverallState::Recovering),
+            Some(OverallState::Operational),
+            None
+        ],
+        "a section follows the incidents on its own members"
+    );
+    assert_eq!(page.overall.state, OverallState::Recovering);
 }
 
 #[tokio::test]
