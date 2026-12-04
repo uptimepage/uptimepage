@@ -23,24 +23,28 @@ use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
 use crate::domain::{
-    ComponentHistoryResponse, DayState, Downtime, ImpactSpan, IncidentSeverity,
-    IncidentStatusPhase, Locale, OrgId, Paused, PublicComponent, PublicComponentGroup,
-    PublicComponentStatus, PublicIncident, PublicIncidentUpdate, PublicMaintenance,
-    PublicStatusPage, Recovered, StatusPageId, outage_parts, page_display_name,
-    stored_incident_impact, uptime_pct_from_downtime,
+    ComponentHistoryResponse, DayState, Downtime, GroupRule, ImpactSpan, IncidentSeverity,
+    IncidentStatusPhase, Locale, MemberDisplay, OrgId, OverallState, Paused, PublicComponent,
+    PublicComponentGroup, PublicComponentStatus, PublicGroupSummary, PublicIncident,
+    PublicIncidentUpdate, PublicMaintenance, PublicStatusPage, Recovered, StatusPageId,
+    outage_parts, page_display_name, stored_incident_impact, uptime_pct_from_downtime,
 };
 use crate::error::Result;
 use crate::i18n::Tr;
 use crate::security::Cipher;
 use crate::storage::capability_token;
 use crate::storage::maintenance::{started_sql, window_spans_sql};
+use crate::storage::monitor_groups::decode_rule;
 use crate::storage::status_pages::{COMPONENT_ORDER, SECTION_JOIN};
 
 use super::cache::{HistoryMarker, MarkerKind, PageSettings};
-use super::history::{WindowQuery, names_on_page, page_windows, public_updates};
+use super::history::{WindowQuery, page_windows, public_updates};
 use super::overall_status::{
-    IncidentImpact, IncidentSignal, component_status, day_state, headline, overall_status,
+    ActiveIncident, IncidentImpact, IncidentSignal, PageMember, SectionState, component_status,
+    day_state, overall_status, page_states,
 };
+use super::roster::{PageRoster, Recorded, RuleState, opened_in};
+use super::section_card::{CardHistory, CardMember, Stretch, card_history};
 
 /// Aggregator-local configuration. Holds only the knobs the aggregator reads
 /// directly; the shared `AppConfig` may shadow these later when env overrides
@@ -106,7 +110,37 @@ struct PageComponent {
     group: Option<String>,
     /// The monitor group section it shows in, which owns its heading.
     section: Option<Uuid>,
+    /// When that group is down. The default outside a section.
+    rule: GroupRule,
+    /// How that section shows its members.
+    display: MemberDisplay,
+    /// Whether its section's rule counts it, as the rule that alerts would.
+    counts: bool,
     detail_url: Option<String>,
+}
+
+impl PageComponent {
+    /// The section that hides it: it is then no component of the page.
+    fn hidden_in(&self) -> Option<Uuid> {
+        self.section
+            .filter(|_| self.display == MemberDisplay::Hidden)
+    }
+}
+
+/// Who is on the page, a hidden member under its section's heading. Nothing
+/// is known of a hidden section before `since` until its rule is applied.
+fn page_roster(components: &[PageComponent], since: DateTime<Utc>) -> PageRoster {
+    let mut roster = PageRoster::default();
+    for c in components {
+        match c.hidden_in() {
+            Some(section) => {
+                let heading = c.group.as_deref().unwrap_or_default();
+                roster.add_hidden(c.id, section, c.rule, heading, since);
+            }
+            None => roster.add(c.id, c.name.clone()),
+        }
+    }
+    roster
 }
 
 /// Page-scoped aggregator. Carries no ids of its own — every method takes the
@@ -135,8 +169,8 @@ impl OrgAggregator {
         }
     }
 
-    /// One atomic snapshot per call: page + 90-day popover markers + the
-    /// `target_id → public name` map (cached for the incident read paths).
+    /// One atomic snapshot per call: page + 90-day popover markers + who is
+    /// on the page under which name (cached for the incident read paths).
     pub async fn build(
         &self,
         page: StatusPageId,
@@ -144,7 +178,7 @@ impl OrgAggregator {
     ) -> Result<(
         PublicStatusPage,
         Vec<HistoryMarker>,
-        HashMap<Uuid, String>,
+        PageRoster,
         PageSettings,
     )> {
         let now = Utc::now();
@@ -154,10 +188,10 @@ impl OrgAggregator {
         )?;
         let tr = Tr::new(settings.locale);
         let component_ids: Vec<Uuid> = components.iter().map(|c| c.id).collect();
-        let name_by_id: HashMap<Uuid, String> =
-            components.iter().map(|c| (c.id, c.name.clone())).collect();
 
         let days = self.cfg.history_days;
+        let since = now - ChronoDuration::days(days as i64);
+        let mut roster = page_roster(&components, since);
         let (
             (active_maintenance, upcoming_maintenance, maintenance_by_target),
             active_incidents,
@@ -168,44 +202,15 @@ impl OrgAggregator {
             window_spans,
             day_presence,
         ) = tokio::try_join!(
-            self.load_maintenance(org, now, &component_ids, &name_by_id),
-            self.load_active_incidents(page, org, &component_ids, &name_by_id, tr),
-            self.load_recent_incidents(page, org, now, &component_ids, &name_by_id, tr),
-            self.load_recent_maintenance(page, org, now, &component_ids, &name_by_id),
+            self.load_maintenance(org, now, &roster),
+            self.load_active_incidents(page, org, &component_ids),
+            self.load_recent_incidents(page, org, now, &component_ids),
+            self.load_recent_maintenance(page, org, now, &roster),
             self.load_marker_windows(org, now, &component_ids),
             self.load_paint_windows(org, now, &component_ids, days),
             self.load_window_spans(org, now, &component_ids, days),
             self.load_day_presence(org, &component_ids, now, days),
         )?;
-
-        let history_markers: Vec<HistoryMarker> = marker_windows
-            .into_iter()
-            .map(|w| {
-                let component_name = name_by_id.get(&w.target_id).cloned().unwrap_or_default();
-                HistoryMarker {
-                    kind: MarkerKind::Incident,
-                    id: w.id,
-                    component_id: w.target_id,
-                    title: truncate_title(w.public_title.unwrap_or_else(|| {
-                        tr.auto_incident_title(&component_name, &w.status_at_start)
-                    })),
-                    started_at: w.started_at,
-                    ended_at: w.ended_at,
-                }
-            })
-            .chain(popover_windows(&window_spans, now).map(|w| HistoryMarker {
-                kind: MarkerKind::Maintenance {
-                    starts_at: w.window_starts_at,
-                },
-                id: w.id,
-                component_id: w.target_id,
-                title: truncate_title(
-                    tr.t_args("popover-maintenance", [("title", w.title.as_str().into())]),
-                ),
-                started_at: w.starts_at,
-                ended_at: Some(w.ends_at),
-            }))
-            .collect();
 
         let mut open_worst: HashMap<Uuid, IncidentImpact> = HashMap::new();
         for w in paint_windows.iter().filter(|w| w.ongoing) {
@@ -221,6 +226,13 @@ impl OrgAggregator {
         let unplanned = outside_maintenance(&paint_windows, &window_spans, now);
         let disrupted: std::collections::HashSet<Uuid> =
             paint_windows.iter().map(|w| w.target_id).collect();
+        let history = SectionHistory {
+            presence: &day_presence,
+            windows: &unplanned,
+            maintenance: &window_spans,
+            now,
+            days,
+        };
         let mut strip_by_target = paint_strips(
             &component_ids,
             &day_presence,
@@ -235,6 +247,8 @@ impl OrgAggregator {
         let mut groups: Vec<PublicComponentGroup> = Vec::new();
         // Neighbours share a group by key, never by heading text.
         let mut keys: Vec<(Option<Uuid>, Option<String>)> = Vec::new();
+        let mut members: Vec<PageMember> = Vec::new();
+        let mut section_rules: Vec<GroupRule> = Vec::new();
         for c in &components {
             let maint = maintenance_by_target.contains(&c.id);
             let DayStrip {
@@ -267,44 +281,141 @@ impl OrgAggregator {
             match groups.last_mut() {
                 Some(g) if keys.last() == Some(&key) => g.components.push(pc),
                 _ => {
+                    if key.0.is_some() {
+                        section_rules.push(c.rule);
+                    }
                     keys.push(key);
                     groups.push(PublicComponentGroup {
                         name: c.group.clone(),
                         components: vec![pc],
                         status: None,
+                        member_display: c.display,
+                        summary: None,
                     });
                 }
             }
+            members.push(PageMember {
+                id: c.id,
+                status: current,
+                section: c.section.map(|_| section_rules.len() - 1),
+                counts: c.counts,
+            });
         }
-        // Planned work speaks for its component, so an incident on one asks
-        // nothing of a headline.
-        let signals: Vec<(Option<Uuid>, IncidentSignal)> = active_incidents
+        // A section that is one card is ruled first: an incident on a member
+        // it hides reads as the section did, which its rule decides.
+        let mut cards: Vec<(usize, Uuid, RuledSection)> = Vec::new();
+        let mut crossings: Vec<Crossing> = Vec::new();
+        let sectioned = groups
             .iter()
-            .filter(|i| {
-                !i.component_id
-                    .is_some_and(|id| maintenance_by_target.contains(&id))
-            })
-            .map(|i| (i.component_id, IncidentSignal::of(i)))
-            .collect();
-        for (g, (section, _)) in groups.iter_mut().zip(&keys) {
-            if section.is_some() {
-                let members: Vec<PublicComponentStatus> =
-                    g.components.iter().map(|c| c.current_status).collect();
-                let own: Vec<IncidentSignal> = signals
-                    .iter()
-                    .filter(|(on, _)| on.is_some_and(|id| g.components.iter().any(|c| c.id == id)))
-                    .map(|(_, signal)| *signal)
-                    .collect();
-                g.status = Some(headline(&members, &own));
+            .zip(&keys)
+            .filter_map(|(g, key)| Some((g, key.0?)));
+        for (at, ((g, section), rule)) in sectioned.zip(&section_rules).enumerate() {
+            let carded = !g.member_display.is_shown();
+            if !carded && rule.is_default() {
+                continue;
+            }
+            let members: Vec<Uuid> = g.components.iter().map(|c| c.id).collect();
+            let ruled = history.rule(*rule, members);
+            if g.member_display == MemberDisplay::Hidden {
+                roster.rule(section, ruled.history.impacts.clone(), since);
+            }
+            if !rule.is_default() {
+                crossings.push(Crossing {
+                    at,
+                    section,
+                    began: ruled.history.outage_edge(true, now),
+                    ended: ruled.history.outage_edge(false, now),
+                });
+            }
+            if carded {
+                cards.push((at, section, ruled));
             }
         }
 
-        let component_statuses: Vec<PublicComponentStatus> = groups
-            .iter()
-            .flat_map(|g| g.components.iter().map(|c| c.current_status))
+        let history_markers: Vec<HistoryMarker> = marker_windows
+            .into_iter()
+            .map(|w| {
+                let component_name = roster.name(w.target_id).unwrap_or_default();
+                let ruled = roster.ruled_impact(
+                    Some(w.target_id),
+                    w.origin == "monitor",
+                    w.started_at,
+                    w.ended_at,
+                    now,
+                );
+                let opened = match ruled {
+                    Some(ruled) => opened_in(ruled),
+                    None => w.status_at_start.as_str(),
+                };
+                HistoryMarker {
+                    kind: MarkerKind::Incident,
+                    id: w.id,
+                    component_id: w.target_id,
+                    title: truncate_title(
+                        w.public_title
+                            .unwrap_or_else(|| tr.auto_incident_title(component_name, opened)),
+                    ),
+                    started_at: w.started_at,
+                    ended_at: w.ended_at,
+                }
+            })
+            .chain(popover_windows(&window_spans, now).map(|w| HistoryMarker {
+                kind: MarkerKind::Maintenance {
+                    starts_at: w.window_starts_at,
+                },
+                id: w.id,
+                component_id: w.target_id,
+                title: truncate_title(
+                    tr.t_args("popover-maintenance", [("title", w.title.as_str().into())]),
+                ),
+                started_at: w.starts_at,
+                ended_at: Some(w.ends_at),
+            }))
             .collect();
-        let page_signals: Vec<IncidentSignal> = signals.iter().map(|(_, signal)| *signal).collect();
-        let overall = overall_status(headline(&component_statuses, &page_signals));
+        let active_incidents = active_incidents.read_on(&roster, tr, now);
+        let recent_incidents = recent_incidents.read_on(&roster, tr, now);
+
+        let active: Vec<ActiveIncident> = active_incidents
+            .iter()
+            .map(|i| ActiveIncident {
+                component: i.monitor,
+                signal: IncidentSignal::of(i),
+                automatic: i.automatic,
+            })
+            .collect();
+        let (sections, banner) = page_states(&members, &section_rules, &active);
+        let mut sectioned: Vec<&mut PublicComponentGroup> = groups
+            .iter_mut()
+            .zip(&keys)
+            .filter(|(_, (section, _))| section.is_some())
+            .map(|(g, _)| g)
+            .collect();
+        for (g, state) in sectioned.iter_mut().zip(&sections) {
+            g.status = Some(state.status);
+        }
+        for crossing in crossings {
+            let outage = matches!(
+                sections[crossing.at].automatic,
+                PublicComponentStatus::MajorOutage | PublicComponentStatus::PartialOutage
+            );
+            roster.watch(RuleState {
+                section: crossing.section,
+                outage,
+                edge: if outage {
+                    crossing.began
+                } else {
+                    crossing.ended
+                },
+            });
+        }
+        for (at, section, ruled) in cards {
+            let g = &mut sectioned[at];
+            g.summary = Some(ruled.summary(section, sections[at]));
+            if g.member_display == MemberDisplay::Hidden {
+                g.components.clear();
+            }
+        }
+        let overall = overall_status(banner);
 
         Ok((
             PublicStatusPage {
@@ -321,7 +432,7 @@ impl OrgAggregator {
                 recent_maintenance_has_more,
             },
             history_markers,
-            name_by_id,
+            roster,
             settings,
         ))
     }
@@ -339,7 +450,7 @@ impl OrgAggregator {
         let components = self.load_page_components(page, org).await?;
         let component = components
             .into_iter()
-            .find(|c| c.id == id)
+            .find(|c| c.id == id && c.hidden_in().is_none())
             .ok_or_else(|| anyhow::anyhow!("component not on this page"))?;
 
         // Fetch only the requested span — this endpoint is uncached.
@@ -413,6 +524,8 @@ impl OrgAggregator {
                       spc.public_name, spc.public_description,
                       spc.public_group, sec.id AS section_id,
                       COALESCE(sec.heading, mg.name) AS section_heading,
+                      mg.down_rule, mg.down_count, sec.member_display,
+                      {in_count} AS counts,
                       CASE WHEN spc.detail_link_enabled THEN ms.token_enc END AS share_token_enc
                FROM status_page_components spc
                JOIN targets t ON t.id = spc.target_id AND t.org_id = spc.org_id
@@ -424,39 +537,50 @@ impl OrgAggregator {
                      AND (ms.expires_at IS NULL OR ms.expires_at > now())
                WHERE spc.status_page_id = $1 AND spc.org_id = $2
                  AND t.plan_hold_at IS NULL
-               ORDER BY {COMPONENT_ORDER}, t.name"#
+               ORDER BY {COMPONENT_ORDER}, t.name"#,
+            in_count = crate::storage::group_incidents::in_count_sql(),
         ))
         .bind(page.0)
         .bind(org.0)
         .fetch_all(&self.pg)
         .await
         .context("load page components")?;
-        Ok(rows
-            .into_iter()
-            .map(|r| PageComponent {
-                id: r.target_id,
-                name: r.public_name.unwrap_or(r.monitor_name),
-                description: r.public_description,
-                group: match r.section_id {
-                    Some(_) => r.section_heading,
-                    None => r.public_group,
-                },
-                section: r.section_id,
-                detail_url: r
-                    .share_token_enc
-                    .as_deref()
-                    .and_then(|sealed| capability_token::open(sealed, self.cipher.as_deref()))
-                    .map(|token| format!("/m/{token}")),
+        rows.into_iter()
+            .map(|r| {
+                Ok(PageComponent {
+                    id: r.target_id,
+                    name: r.public_name.unwrap_or(r.monitor_name),
+                    description: r.public_description,
+                    group: match r.section_id {
+                        Some(_) => r.section_heading,
+                        None => r.public_group,
+                    },
+                    section: r.section_id,
+                    rule: match (r.down_rule, r.down_count) {
+                        (Some(rule), Some(count)) => decode_rule(&rule, count)?,
+                        _ => GroupRule::default(),
+                    },
+                    display: match r.member_display.as_deref() {
+                        Some(display) => MemberDisplay::from_db_str(display)
+                            .with_context(|| format!("unknown member display {display:?}"))?,
+                        None => MemberDisplay::Shown,
+                    },
+                    counts: r.counts,
+                    detail_url: r
+                        .share_token_enc
+                        .as_deref()
+                        .and_then(|sealed| capability_token::open(sealed, self.cipher.as_deref()))
+                        .map(|token| format!("/m/{token}")),
+                })
             })
-            .collect())
+            .collect()
     }
 
     async fn load_maintenance(
         &self,
         org: OrgId,
         now: DateTime<Utc>,
-        component_ids: &[Uuid],
-        name_by_id: &HashMap<Uuid, String>,
+        roster: &PageRoster,
     ) -> Result<(Vec<PublicMaintenance>, Vec<PublicMaintenance>, Vec<Uuid>)> {
         let horizon_end = now + self.cfg.upcoming_maintenance_horizon;
         let rows: Vec<MaintenanceRow> = sqlx::query_as::<_, MaintenanceRow>(
@@ -481,7 +605,6 @@ impl OrgAggregator {
         .await
         .context("load maintenance windows")?;
 
-        let on_page: std::collections::HashSet<Uuid> = component_ids.iter().copied().collect();
         let mut active = Vec::new();
         let mut upcoming = Vec::new();
         let mut active_target_ids: Vec<Uuid> = Vec::new();
@@ -491,17 +614,13 @@ impl OrgAggregator {
                 .component_ids
                 .iter()
                 .copied()
-                .filter(|id| on_page.contains(id))
+                .filter(|id| roster.contains(*id))
                 .collect();
             if on_page_components.is_empty() {
                 continue;
             }
             let pm = PublicMaintenance {
-                affected_component_names: names_on_page(
-                    component_ids,
-                    &on_page_components,
-                    name_by_id,
-                ),
+                affected_component_names: roster.names_of(&on_page_components),
                 id: row.id,
                 title: row.title,
                 description: row.description,
@@ -529,9 +648,7 @@ impl OrgAggregator {
         page: StatusPageId,
         org: OrgId,
         component_ids: &[Uuid],
-        name_by_id: &HashMap<Uuid, String>,
-        tr: Tr,
-    ) -> Result<Vec<PublicIncident>> {
+    ) -> Result<LoadedIncidents> {
         let rows: Vec<IncidentRow> = sqlx::query_as::<_, IncidentRow>(&format!(
             r#"SELECT i.id, i.target_id,
                       i.started_at, i.ended_at, i.severity, i.status_at_start,
@@ -554,7 +671,7 @@ impl OrgAggregator {
         .fetch_all(&self.pg)
         .await
         .context("load active incidents")?;
-        self.hydrate_incidents(org, rows, name_by_id, tr).await
+        self.with_updates(org, rows).await
     }
 
     async fn load_recent_incidents(
@@ -563,9 +680,7 @@ impl OrgAggregator {
         org: OrgId,
         now: DateTime<Utc>,
         component_ids: &[Uuid],
-        name_by_id: &HashMap<Uuid, String>,
-        tr: Tr,
-    ) -> Result<(Vec<PublicIncident>, bool)> {
+    ) -> Result<(LoadedIncidents, bool)> {
         let since = now - ChronoDuration::days(self.cfg.recent_days as i64);
         let peek_limit = self.cfg.max_recent as i64 + 1;
         let mut rows: Vec<IncidentRow> = sqlx::query_as::<_, IncidentRow>(&format!(
@@ -597,8 +712,7 @@ impl OrgAggregator {
         if has_more {
             rows.truncate(self.cfg.max_recent as usize);
         }
-        let hydrated = self.hydrate_incidents(org, rows, name_by_id, tr).await?;
-        Ok((hydrated, has_more))
+        Ok((self.with_updates(org, rows).await?, has_more))
     }
 
     /// Windows that ended, over the span `load_recent_incidents` covers.
@@ -607,16 +721,14 @@ impl OrgAggregator {
         page: StatusPageId,
         org: OrgId,
         now: DateTime<Utc>,
-        component_ids: &[Uuid],
-        name_by_id: &HashMap<Uuid, String>,
+        roster: &PageRoster,
     ) -> Result<(Vec<PublicMaintenance>, bool)> {
         let max = self.cfg.max_recent as usize;
         let mut windows = page_windows(
             &self.pg,
             org,
             page.0,
-            component_ids,
-            name_by_id,
+            roster,
             WindowQuery {
                 now,
                 since: now - ChronoDuration::days(self.cfg.recent_days as i64),
@@ -647,7 +759,7 @@ impl OrgAggregator {
         let since = now - ChronoDuration::days(self.cfg.history_days as i64);
         let rows = sqlx::query_as::<_, MarkerWindowRow>(
             r#"SELECT i.id, i.target_id,
-                      i.public_title, i.status_at_start,
+                      i.public_title, i.status_at_start, i.origin,
                       i.started_at, COALESCE(i.ended_at, i.recovering_since) AS ended_at
                FROM incidents i
                WHERE i.org_id = $2
@@ -747,15 +859,70 @@ impl OrgAggregator {
         Ok(rows)
     }
 
-    async fn hydrate_incidents(
+    /// `roster` as it reads an incident that ended before the days the page's
+    /// strip shows: the section hiding the incident's monitor is ruled over
+    /// the time since the incident began. `None` when `roster` already reads
+    /// it. A member counts from the day its monitor was created, which is all
+    /// that is known of it that far back.
+    pub(super) async fn roster_back_to(
+        &self,
+        org: OrgId,
+        roster: &PageRoster,
+        incident: &IncidentRow,
+    ) -> Result<Option<PageRoster>> {
+        let hiding = incident
+            .target_id
+            .filter(|_| incident.origin == "monitor")
+            .and_then(|id| roster.hidden(id));
+        let (Some(section), Some(ended_at)) = (hiding, incident.ended_at) else {
+            return Ok(None);
+        };
+        if ended_at >= section.since {
+            return Ok(None);
+        }
+        let now = Utc::now();
+        let since = incident.started_at;
+        let days = (now - since).num_days() as u32 + 1;
+        let members = &section.members;
+        let (windows, planned, created) = tokio::try_join!(
+            self.load_paint_windows(org, now, members, days),
+            self.load_window_spans(org, now, members, days),
+            self.load_created_at(org, members),
+        )?;
+        let unplanned = outside_maintenance(&windows, &planned, now);
+        let card: Vec<CardMember> = members
+            .iter()
+            .map(|id| card_member(*id, created.get(id).copied(), &unplanned, &planned, now))
+            .collect();
+        let history = card_history(section.rule, &card, since, now);
+        let mut roster = roster.clone();
+        roster.rule(section.id, history.impacts, since);
+        Ok(Some(roster))
+    }
+
+    async fn load_created_at(
+        &self,
+        org: OrgId,
+        monitors: &[Uuid],
+    ) -> Result<HashMap<Uuid, DateTime<Utc>>> {
+        let rows: Vec<(Uuid, DateTime<Utc>)> =
+            sqlx::query_as("SELECT id, created_at FROM targets WHERE org_id = $1 AND id = ANY($2)")
+                .bind(org.0)
+                .bind(monitors)
+                .fetch_all(&self.pg)
+                .await
+                .context("load monitor creation times")?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// `rows` with their public updates.
+    pub(super) async fn with_updates(
         &self,
         org: OrgId,
         rows: Vec<IncidentRow>,
-        name_by_id: &HashMap<Uuid, String>,
-        tr: Tr,
-    ) -> Result<Vec<PublicIncident>> {
+    ) -> Result<LoadedIncidents> {
         if rows.is_empty() {
-            return Ok(Vec::new());
+            return Ok(LoadedIncidents::default());
         }
         let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
         let updates: Vec<IncidentUpdateRow> = sqlx::query_as::<_, IncidentUpdateRow>(
@@ -769,60 +936,7 @@ impl OrgAggregator {
         .fetch_all(&self.pg)
         .await
         .context("load incident updates")?;
-
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                let component_name = r
-                    .target_id
-                    .and_then(|t| name_by_id.get(&t).cloned())
-                    .or_else(|| r.kept_component_name.clone())
-                    .unwrap_or_default();
-                let my_updates: Vec<PublicIncidentUpdate> = updates
-                    .iter()
-                    .filter(|u| u.incident_id == r.id)
-                    .map(|u| PublicIncidentUpdate {
-                        posted_at: u.posted_at,
-                        phase: IncidentStatusPhase::from_db_str(&u.phase),
-                        message: tr.update_message(&u.message, u.generated),
-                        generated: u.generated,
-                    })
-                    .collect();
-                let status_phase = my_updates
-                    .last()
-                    .map(|u| u.phase)
-                    .unwrap_or(IncidentStatusPhase::Investigating);
-                let title = r
-                    .public_title
-                    .clone()
-                    .unwrap_or_else(|| tr.auto_incident_title(&component_name, &r.status_at_start));
-                let severity = IncidentSeverity::from_db_str(&r.severity);
-                let recovering = r.ended_at.is_none() && r.recovering_since.is_some();
-                PublicIncident {
-                    id: r.id,
-                    // A monitor that left the page is not one of its components.
-                    component_id: r.target_id.filter(|t| name_by_id.contains_key(t)),
-                    component_name,
-                    title,
-                    description: PublicIncident::stored_description(r.public_description),
-                    started_at: r.started_at,
-                    ended_at: r.ended_at,
-                    severity,
-                    impact: stored_incident_impact(
-                        &r.origin,
-                        severity,
-                        &r.status_at_start,
-                        r.regions_up.as_deref(),
-                    ),
-                    status_phase: status_phase.shown(recovering),
-                    updates: my_updates,
-                    recovered: Recovered::paired(r.recovered_from, r.recovered_until),
-                    paused: Paused::stored(r.paused_from, r.paused_until, r.paused_since),
-                    recovering,
-                    postmortem: None,
-                }
-            })
-            .collect())
+        Ok(LoadedIncidents { rows, updates })
     }
 
     /// Per-(component, day) check counts from the hour rollup — the `NoData`
@@ -897,99 +1011,119 @@ fn paint_strips(
     span_days: u32,
 ) -> HashMap<Uuid, DayStrip> {
     let days = span_days as usize;
-    let from = now - ChronoDuration::days(span_days as i64);
+    let has_data = checked_days(presence, now, span_days);
+    let mut spans: HashMap<Uuid, Vec<ImpactSpan>> = HashMap::new();
+    for w in windows {
+        spans.entry(w.target_id).or_default().push(w.span(now));
+    }
+    let mut planned: HashMap<Uuid, Vec<Stretch>> = HashMap::new();
+    for w in maintenance {
+        planned
+            .entry(w.target_id)
+            .or_default()
+            .push((w.starts_at, w.ends_at));
+    }
+    component_ids
+        .iter()
+        .map(|id| {
+            let strip = day_strip(
+                has_data
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| vec![false; days]),
+                spans.get(id).map_or(&[], Vec::as_slice),
+                planned.get(id).map_or(&[], Vec::as_slice),
+                now,
+            );
+            (*id, strip)
+        })
+        .collect()
+}
 
+/// Whether a check ran each day of the span, per component with any.
+fn checked_days(
+    presence: &[HistoryDayRow],
+    now: DateTime<Utc>,
+    span_days: u32,
+) -> HashMap<Uuid, Vec<bool>> {
     let mut has_data: HashMap<Uuid, Vec<bool>> = HashMap::new();
     for r in presence.iter().filter(|r| r.day_total > 0) {
         let day = ts_to_datetime(r.day).date_naive();
         if let Some(i) = days_ago_index(day, now, span_days) {
             has_data
                 .entry(r.target_id)
-                .or_insert_with(|| vec![false; days])[i] = true;
+                .or_insert_with(|| vec![false; span_days as usize])[i] = true;
         }
     }
+    has_data
+}
 
-    // Worst confirmed-incident impact per (component, day slot). Half-open on
-    // the end timestamp — a window ending exactly at midnight does not touch
-    // that day — matching the popover's `day_related` so cell colour and
-    // popover content never disagree.
-    let mut worst: HashMap<Uuid, Vec<Option<IncidentImpact>>> = HashMap::new();
-    let mut spans: HashMap<Uuid, Vec<Vec<ImpactSpan>>> = HashMap::new();
-    for w in windows {
-        let slots = worst.entry(w.target_id).or_insert_with(|| vec![None; days]);
-        let day_spans = spans
-            .entry(w.target_id)
-            .or_insert_with(|| vec![Vec::new(); days]);
-        let impact = w.impact();
-        let end = w.ended_at.unwrap_or(now).min(now);
-        let mut d = w.started_at.max(from).date_naive();
-        while day_start_utc(d) < end {
-            if let Some(i) = days_ago_index(d, now, span_days) {
-                slots[i] = slots[i].max(Some(impact));
-                day_spans[i].push((w.started_at, end, impact));
-            }
-            match d.succ_opt() {
-                Some(next) => d = next,
-                None => break,
-            }
+/// Each day slot of `[start, end)` inside a strip of `days` slots ending today.
+fn day_slots(
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    now: DateTime<Utc>,
+    days: usize,
+) -> impl Iterator<Item = usize> {
+    let from = now - ChronoDuration::days(days as i64);
+    let end = end.min(now);
+    std::iter::successors(Some(start.max(from).date_naive()), |d| d.succ_opt())
+        .take_while(move |d| day_start_utc(*d) < end)
+        .filter_map(move |d| days_ago_index(d, now, days as u32))
+}
+
+/// One strip, a slot per entry of `checked`, from the stretches something
+/// spent at an impact and the stretches it spent in planned work.
+fn day_strip(
+    checked: Vec<bool>,
+    spans: &[ImpactSpan],
+    planned: &[Stretch],
+    now: DateTime<Utc>,
+) -> DayStrip {
+    let days = checked.len();
+    // Worst confirmed-incident impact per day slot. Half-open on the end
+    // timestamp — a window ending exactly at midnight does not touch that day
+    // — matching the popover's `day_related` so cell colour and popover
+    // content never disagree.
+    let mut worst: Vec<Option<IncidentImpact>> = vec![None; days];
+    let mut day_spans: Vec<Vec<ImpactSpan>> = vec![Vec::new(); days];
+    for &(started_at, ended_at, impact) in spans {
+        let end = ended_at.min(now);
+        for i in day_slots(started_at, end, now, days) {
+            worst[i] = worst[i].max(Some(impact));
+            day_spans[i].push((started_at, end, impact));
         }
     }
-
-    let mut planned: HashMap<Uuid, Vec<bool>> = HashMap::new();
-    for w in maintenance {
-        let slots = planned
-            .entry(w.target_id)
-            .or_insert_with(|| vec![false; days]);
-        let end = w.ends_at.min(now);
-        let mut d = w.starts_at.max(from).date_naive();
-        while day_start_utc(d) < end {
-            if let Some(i) = days_ago_index(d, now, span_days) {
-                slots[i] = true;
-            }
-            match d.succ_opt() {
-                Some(next) => d = next,
-                None => break,
-            }
+    let mut in_window = vec![false; days];
+    for &(starts_at, ends_at) in planned {
+        for i in day_slots(starts_at, ends_at, now, days) {
+            in_window[i] = true;
         }
     }
 
     let today = now.date_naive();
-    component_ids
-        .iter()
-        .map(|id| {
-            let data = has_data.get(id);
-            let impacts = worst.get(id);
-            let day_spans = spans.get(id);
-            let windows = planned.get(id);
-            let states = (0..days)
-                .map(|i| {
-                    day_state(
-                        data.is_some_and(|v| v[i]),
-                        impacts.and_then(|v| v[i]),
-                        windows.is_some_and(|v| v[i]),
-                    )
-                })
-                .collect();
-            let downtime = (0..days)
-                .map(|i| {
-                    let Some(spans) = day_spans.map(|s| &s[i]).filter(|s| !s.is_empty()) else {
-                        return Downtime::default();
-                    };
-                    let day = today - chrono::Days::new((days - 1 - i) as u64);
-                    let start = day_start_utc(day);
-                    Downtime::between(spans, start, (start + ChronoDuration::days(1)).min(now))
-                })
-                .collect();
-            (
-                *id,
-                DayStrip {
-                    states,
-                    downtime,
-                    checked: data.cloned().unwrap_or_else(|| vec![false; days]),
-                },
+    let states = (0..days)
+        .map(|i| day_state(checked[i], worst[i], in_window[i]))
+        .collect();
+    let downtime = (0..days)
+        .map(|i| {
+            if day_spans[i].is_empty() {
+                return Downtime::default();
+            }
+            let day = today - chrono::Days::new((days - 1 - i) as u64);
+            let start = day_start_utc(day);
+            Downtime::between(
+                &day_spans[i],
+                start,
+                (start + ChronoDuration::days(1)).min(now),
             )
         })
-        .collect()
+        .collect();
+    DayStrip {
+        states,
+        downtime,
+        checked,
+    }
 }
 
 /// Confirmed incident downtime over wall-clock time, from the first hour the
@@ -1006,6 +1140,25 @@ fn component_uptime(
     span_days: u32,
 ) -> HashMap<Uuid, Option<f64>> {
     let span_from = now - ChronoDuration::days(span_days as i64);
+    let first_seen = first_seen(presence);
+    component_ids
+        .iter()
+        .map(|id| {
+            let pct = first_seen.get(id).map(|seen| {
+                let spans: Vec<ImpactSpan> = windows
+                    .iter()
+                    .filter(|w| w.target_id == *id)
+                    .map(|w| w.span(now))
+                    .collect();
+                uptime_since((*seen).max(span_from), &spans, now)
+            });
+            (*id, pct)
+        })
+        .collect()
+}
+
+/// The first hour each component was probed in.
+fn first_seen(presence: &[HistoryDayRow]) -> HashMap<Uuid, DateTime<Utc>> {
     let mut first_seen: HashMap<Uuid, DateTime<Utc>> = HashMap::new();
     for r in presence.iter().filter(|r| r.day_total > 0) {
         let at = ts_to_datetime(r.first_hour);
@@ -1014,22 +1167,238 @@ fn component_uptime(
             .and_modify(|cur| *cur = (*cur).min(at))
             .or_insert(at);
     }
-    component_ids
-        .iter()
-        .map(|id| {
-            let pct = first_seen.get(id).map(|seen| {
-                let from = (*seen).max(span_from);
-                let spans: Vec<ImpactSpan> = windows
+    first_seen
+}
+
+fn uptime_since(from: DateTime<Utc>, spans: &[ImpactSpan], now: DateTime<Utc>) -> f64 {
+    let downtime_secs = Downtime::between(spans, from, now).weighted_secs();
+    uptime_pct_from_downtime(downtime_secs, (now - from).num_seconds())
+}
+
+/// Incidents read for a page, before the page says how each reads on it.
+#[derive(Default)]
+pub(super) struct LoadedIncidents {
+    rows: Vec<IncidentRow>,
+    updates: Vec<IncidentUpdateRow>,
+}
+
+impl LoadedIncidents {
+    pub(super) fn read_on(
+        self,
+        roster: &PageRoster,
+        tr: Tr,
+        now: DateTime<Utc>,
+    ) -> Vec<PublicIncident> {
+        let updates = self.updates;
+        self.rows
+            .into_iter()
+            .map(|r| {
+                let component_name = r
+                    .target_id
+                    .and_then(|t| roster.name(t).map(str::to_owned))
+                    .or_else(|| r.kept_component_name.clone())
+                    .unwrap_or_default();
+                let my_updates: Vec<PublicIncidentUpdate> = updates
                     .iter()
-                    .filter(|w| w.target_id == *id)
-                    .map(|w| (w.started_at, w.ended_at.unwrap_or(now), w.impact()))
+                    .filter(|u| u.incident_id == r.id)
+                    .map(|u| PublicIncidentUpdate {
+                        posted_at: u.posted_at,
+                        phase: IncidentStatusPhase::from_db_str(&u.phase),
+                        message: tr.update_message(&u.message, u.generated),
+                        generated: u.generated,
+                    })
                     .collect();
-                let downtime_secs = Downtime::between(&spans, from, now).weighted_secs();
-                uptime_pct_from_downtime(downtime_secs, (now - from).num_seconds())
-            });
-            (*id, pct)
-        })
-        .collect()
+                let status_phase = my_updates
+                    .last()
+                    .map(|u| u.phase)
+                    .unwrap_or(IncidentStatusPhase::Investigating);
+                let severity = IncidentSeverity::from_db_str(&r.severity);
+                let reading = roster.reading(
+                    &Recorded {
+                        target: r.target_id,
+                        origin: &r.origin,
+                        severity,
+                        status_at_start: &r.status_at_start,
+                        regions_up: r.regions_up.as_deref(),
+                        started_at: r.started_at,
+                        ended_at: r.ended_at,
+                    },
+                    now,
+                );
+                let title = r
+                    .public_title
+                    .clone()
+                    .unwrap_or_else(|| tr.auto_incident_title(&component_name, reading.opened_in));
+                let recovering = r.ended_at.is_none() && r.recovering_since.is_some();
+                // A monitor that left the page is not one of its components.
+                let monitor = r.target_id.filter(|t| roster.contains(*t));
+                PublicIncident {
+                    id: r.id,
+                    component_id: monitor.filter(|t| roster.hidden(*t).is_none()),
+                    monitor,
+                    component_name,
+                    title,
+                    description: PublicIncident::stored_description(r.public_description),
+                    started_at: r.started_at,
+                    ended_at: r.ended_at,
+                    severity,
+                    impact: reading.impact,
+                    status_phase: status_phase.shown(recovering),
+                    updates: my_updates,
+                    recovered: Recovered::paired(r.recovered_from, r.recovered_until),
+                    paused: Paused::stored(r.paused_from, r.paused_until, r.paused_since),
+                    recovering,
+                    automatic: r.origin == "monitor",
+                    postmortem: None,
+                }
+            })
+            .collect()
+    }
+}
+
+/// What a page's sections are summed up from: its components' history over
+/// the days the strip shows.
+struct SectionHistory<'a> {
+    presence: &'a [HistoryDayRow],
+    /// Incident windows with planned work cut out.
+    windows: &'a [PaintWindowRow],
+    maintenance: &'a [WindowSpanRow],
+    now: DateTime<Utc>,
+    days: u32,
+}
+
+impl SectionHistory<'_> {
+    /// What `rule` made of `members` over the days shown. It is applied to
+    /// their own incidents at every instant; an incident an operator
+    /// declared is kept apart, to be laid over that at its own impact as the
+    /// live state reads it.
+    fn rule(&self, rule: GroupRule, members: Vec<Uuid>) -> RuledSection {
+        let (now, days) = (self.now, self.days);
+        let from = now - ChronoDuration::days(days as i64);
+        let mut checked = vec![false; days as usize];
+        let mut seen: Option<DateTime<Utc>> = None;
+        let mut declared: Vec<ImpactSpan> = Vec::new();
+        let mut card: Vec<CardMember> = Vec::new();
+        for id in &members {
+            let days_checked = self
+                .presence
+                .iter()
+                .filter(|r| r.target_id == *id && r.day_total > 0);
+            let mut counts_from: Option<DateTime<Utc>> = None;
+            for r in days_checked {
+                let day = ts_to_datetime(r.day);
+                if let Some(i) = days_ago_index(day.date_naive(), now, days) {
+                    checked[i] = true;
+                    counts_from = Some(counts_from.map_or(day, |cur| cur.min(day)));
+                }
+                let hour = ts_to_datetime(r.first_hour);
+                seen = Some(seen.map_or(hour, |cur| cur.min(hour)));
+            }
+            let own = self.windows.iter().filter(|w| w.target_id == *id);
+            declared.extend(own.filter(|w| !w.automatic()).map(|w| w.span(now)));
+            card.push(card_member(
+                *id,
+                counts_from,
+                self.windows,
+                self.maintenance,
+                now,
+            ));
+        }
+        RuledSection {
+            history: card_history(rule, &card, from, now),
+            members,
+            declared,
+            checked,
+            seen,
+            from,
+            now,
+        }
+    }
+}
+
+/// One member as a card counts it: from `counts_from` on, by its own
+/// incidents in `windows` and out of the count through its planned work.
+fn card_member(
+    id: Uuid,
+    counts_from: Option<DateTime<Utc>>,
+    windows: &[PaintWindowRow],
+    maintenance: &[WindowSpanRow],
+    now: DateTime<Utc>,
+) -> CardMember {
+    CardMember {
+        counts_from,
+        outages: windows
+            .iter()
+            .filter(|w| w.target_id == id && w.automatic())
+            .map(|w| w.span(now))
+            .collect(),
+        maintenance: maintenance
+            .iter()
+            .filter(|w| w.target_id == id)
+            .map(|w| (w.starts_at, w.ends_at))
+            .collect(),
+    }
+}
+
+/// Where the members' record has the outage of a section under a rule of its
+/// own begin, if it reaches now, and its last one end, for whoever tells the
+/// page's subscribers about it.
+struct Crossing {
+    /// The section's place among the page's sections.
+    at: usize,
+    section: Uuid,
+    began: Option<DateTime<Utc>>,
+    ended: Option<DateTime<Utc>>,
+}
+
+/// A section's members under its rule over the days the strip shows.
+struct RuledSection {
+    history: CardHistory,
+    members: Vec<Uuid>,
+    /// Declared incidents on its members, at their own impact.
+    declared: Vec<ImpactSpan>,
+    /// Whether any member was checked each day.
+    checked: Vec<bool>,
+    /// The first hour any member was probed in.
+    seen: Option<DateTime<Utc>>,
+    from: DateTime<Utc>,
+    now: DateTime<Utc>,
+}
+
+impl RuledSection {
+    /// The section as one component, in `state` now.
+    fn summary(self, section: Uuid, state: SectionState) -> PublicGroupSummary {
+        let mut spans = self.history.impacts;
+        spans.extend(self.declared);
+        let uptime_pct = self
+            .seen
+            .map(|seen| uptime_since(seen.max(self.from), &spans, self.now));
+        let strip = day_strip(self.checked, &spans, &self.history.planned, self.now);
+        PublicGroupSummary {
+            id: section,
+            members: self.members,
+            current_status: card_status(state),
+            history: strip.states,
+            downtime: strip.downtime,
+            checked: strip.checked,
+            uptime_pct,
+        }
+    }
+}
+
+/// A section's state in a component's words, for its card.
+fn card_status(state: SectionState) -> PublicComponentStatus {
+    match state.status {
+        OverallState::MajorOutage => PublicComponentStatus::MajorOutage,
+        OverallState::PartialOutage => PublicComponentStatus::PartialOutage,
+        OverallState::MinorDisruption => PublicComponentStatus::Degraded,
+        OverallState::Maintenance => PublicComponentStatus::Maintenance,
+        // Back up, or never yet checked: the heading's own state says which.
+        OverallState::Recovering | OverallState::Operational => match state.automatic {
+            PublicComponentStatus::NoData => PublicComponentStatus::NoData,
+            _ => PublicComponentStatus::Operational,
+        },
+    }
 }
 
 /// The stretches a day's popover can link to, leaving out one of a monitor a
@@ -1047,9 +1416,6 @@ fn popover_windows(
                 .any(|live| !live.departed && live.id == w.id && live.target_id == w.target_id)
     })
 }
-
-/// A stretch of time, start included, end excluded.
-type Stretch = (DateTime<Utc>, DateTime<Utc>);
 
 /// The incident windows with every stretch inside a maintenance window on
 /// the same component cut out. An open incident is cut up to `now`.
@@ -1119,6 +1485,10 @@ struct PageComponentRow {
     public_group: Option<String>,
     section_id: Option<Uuid>,
     section_heading: Option<String>,
+    down_rule: Option<String>,
+    down_count: Option<i32>,
+    member_display: Option<String>,
+    counts: bool,
     share_token_enc: Option<String>,
 }
 
@@ -1133,10 +1503,10 @@ struct MaintenanceRow {
 }
 
 #[derive(FromRow)]
-struct IncidentRow {
-    id: Uuid,
+pub(super) struct IncidentRow {
+    pub(super) id: Uuid,
     target_id: Option<Uuid>,
-    started_at: DateTime<Utc>,
+    pub(super) started_at: DateTime<Utc>,
     ended_at: Option<DateTime<Utc>>,
     severity: String,
     status_at_start: String,
@@ -1159,6 +1529,7 @@ struct MarkerWindowRow {
     target_id: Uuid,
     public_title: Option<String>,
     status_at_start: String,
+    origin: String,
     started_at: DateTime<Utc>,
     ended_at: Option<DateTime<Utc>>,
 }
@@ -1212,6 +1583,16 @@ impl PaintWindowRow {
             &self.status_at_start,
             self.regions_up.as_deref(),
         )
+    }
+
+    /// The stretch it painted, one still open running to `now`.
+    fn span(&self, now: DateTime<Utc>) -> ImpactSpan {
+        (self.started_at, self.ended_at.unwrap_or(now), self.impact())
+    }
+
+    /// Opened by the component's own checks, not declared by an operator.
+    fn automatic(&self) -> bool {
+        self.origin == "monitor"
     }
 }
 

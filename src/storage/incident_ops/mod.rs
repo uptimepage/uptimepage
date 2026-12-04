@@ -25,7 +25,7 @@ use crate::domain::{
     OpsIncident, OrgId, StatusPageId, TransitionError, UserId,
 };
 use crate::error::Result;
-pub use crate::storage::group_incidents::Attach;
+pub use crate::storage::group_incidents::{Attach, BelowRule, GroupChange};
 
 mod memory;
 mod pg;
@@ -322,6 +322,12 @@ pub enum FanOutKind {
     /// since. When every one of them is back up it moves past them and
     /// records no rows.
     MemberDigest,
+    /// The notice a member waiting below its group's rule owes its group's
+    /// channels. Records once, under the member's lock: only while the member
+    /// is open, waiting and still owes it, and nothing of the kind is recorded
+    /// for the episode. It settles what is owed, with no rows when there is
+    /// nobody to tell. No ladder is armed.
+    BelowRule,
 }
 
 /// At most one member-down digest per group incident in this long.
@@ -660,6 +666,34 @@ pub trait IncidentOpsStore: Send + Sync {
     /// A routed member incident's opening: it joins its group's open incident,
     /// or opens one owed its first page.
     async fn attach_member(&self, org: OrgId, member: Uuid) -> Result<Attach>;
+
+    /// Judges a group nothing was opened or closed in, by its rule. `None`
+    /// when the group is gone.
+    async fn judge_group(&self, org: OrgId, group: Uuid) -> Result<Option<GroupChange>>;
+
+    /// Cross-org groups a sweep has to judge: one with a member waiting below
+    /// its rule, or with an open incident under a rule other than the default.
+    /// In a fixed order, starting past `after`.
+    async fn due_group_judgements(
+        &self,
+        after: Option<(OrgId, Uuid)>,
+        limit: usize,
+    ) -> Result<Vec<(OrgId, Uuid)>>;
+
+    /// How member incident `member` stands below its group's rule. `None`
+    /// unless it is open and waiting.
+    async fn below_rule(&self, org: OrgId, member: Uuid) -> Result<Option<BelowRule>>;
+
+    /// Cross-org members whose notice below the rule has waited out its hold,
+    /// plus `grace_secs`, each moved behind the rest as it is listed.
+    async fn due_below_rule_notices(
+        &self,
+        grace_secs: i64,
+        limit: usize,
+    ) -> Result<Vec<(OrgId, Uuid)>>;
+
+    /// The members still down when `group_incident` closed below its rule.
+    async fn still_down_at_close(&self, org: OrgId, group_incident: Uuid) -> Result<Vec<String>>;
     /// Cross-org open group incidents whose member-down digest is due, as
     /// [`FanOutKind::MemberDigest`] judges it. Longest waiting first.
     async fn due_member_digests(&self, limit: usize) -> Result<Vec<DueDigest>>;
@@ -733,8 +767,10 @@ pub trait IncidentOpsStore: Send + Sync {
     ) -> Result<Vec<ClaimedEscalation>>;
     /// Cross-org open incidents whose episode has owed its first page since
     /// `cutoff` or earlier, whatever their age, on a monitor that is watched
-    /// (not paused, not held by its plan) and with paging on. Longest owed
-    /// first.
+    /// (not paused, not held by its plan) and with paging on. A member routed
+    /// to a group waits until a check has shown its failure since it last
+    /// came back, so the group judges it on what is known; the two release
+    /// scans below hold it back the same way. Longest owed first.
     async fn due_for_owed_page(&self, cutoff: DateTime<Utc>, limit: usize)
     -> Result<Vec<OwedPage>>;
     /// Move a page still owed since `seen` to the back of the queue, so one

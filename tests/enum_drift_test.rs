@@ -16,9 +16,9 @@ use uptimepage::domain::{
     SESSION_DAY_CHOICES,
 };
 use uptimepage::domain::{
-    ActorType, AppTheme, ChannelKind, IncidentEventKind, IncidentOrigin, IncidentSeverity,
-    IncidentState, IncidentStatusPhase, IncidentUrgency, IncidentVisibility, Locale,
-    NotificationReason, NotificationStatus, PublicStyle, SubscriberChannel,
+    ActorType, AppTheme, ChannelKind, DownRule, IncidentEventKind, IncidentOrigin,
+    IncidentSeverity, IncidentState, IncidentStatusPhase, IncidentUrgency, IncidentVisibility,
+    Locale, MemberDisplay, NotificationReason, NotificationStatus, PublicStyle, SubscriberChannel,
 };
 use uptimepage::domain::{CredentialAction, CredentialOrigin, OauthProvider};
 
@@ -429,6 +429,26 @@ async fn incident_notifications_status_check_matches_rust_enum() {
     assert_check_matches(
         "incident_notifications_status_check",
         db_strs(NotificationStatus::ALL, NotificationStatus::as_db_str),
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn monitor_groups_down_rule_check_matches_rust_enum() {
+    assert_check_matches(
+        "monitor_groups_down_rule_check",
+        db_strs(DownRule::ALL, DownRule::as_db_str),
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn status_page_sections_member_display_check_matches_rust_enum() {
+    assert_check_matches(
+        "status_page_sections_member_display_check",
+        db_strs(MemberDisplay::ALL, MemberDisplay::as_db_str),
     )
     .await;
 }

@@ -25,16 +25,16 @@ use uptimepage::storage::{
 
 use crate::common::MIGRATOR;
 
-struct Fixture {
-    pool: PgPool,
+pub(crate) struct Fixture {
+    pub(crate) pool: PgPool,
     db: String,
-    org: OrgId,
-    targets: PostgresTargetStore,
+    pub(crate) org: OrgId,
+    pub(crate) targets: PostgresTargetStore,
     groups: PgMonitorGroupStore,
 }
 
 impl Fixture {
-    async fn new(prefix: &str) -> Option<Self> {
+    pub(crate) async fn new(prefix: &str) -> Option<Self> {
         let (url, db) = common::fresh_test_db(prefix).await?;
         let pool = common::open_test_pool(&url).await;
         MIGRATOR.run(&pool).await.unwrap();
@@ -47,12 +47,16 @@ impl Fixture {
         })
     }
 
-    async fn done(self) {
+    pub(crate) async fn done(self) {
         self.pool.close().await;
         common::drop_test_db(&self.db).await;
     }
 
-    async fn monitor(&self, name: &str, group: Option<&str>) -> uptimepage::domain::Target {
+    pub(crate) async fn monitor(
+        &self,
+        name: &str,
+        group: Option<&str>,
+    ) -> uptimepage::domain::Target {
         let new = NewTarget {
             name: name.into(),
             check: CheckSpec::Http(common::default_http_check(
@@ -105,7 +109,7 @@ impl Fixture {
     }
 
     /// A member incident as the writer opens one routed to `group`.
-    async fn routed_incident(&self, target: Uuid, group: Uuid, ago_mins: i32) -> Uuid {
+    pub(crate) async fn routed_incident(&self, target: Uuid, group: Uuid, ago_mins: i32) -> Uuid {
         sqlx::query_scalar(
             "INSERT INTO incidents \
                  (org_id, target_id, started_at, status_at_start, routed_group_id, page_owed_at) \
@@ -120,7 +124,7 @@ impl Fixture {
         .unwrap()
     }
 
-    async fn alerting_group(&self, name: &str) -> Uuid {
+    pub(crate) async fn alerting_group(&self, name: &str) -> Uuid {
         let mut new = NewMonitorGroup::named(name);
         new.alert_as_one = true;
         self.groups

@@ -25,7 +25,7 @@ use crate::email::{BatchResult, EmailAddress, EmailError, EmailSender, MAX_BATCH
 use crate::http_outbound::{OutboundHttpClient, PostAnswer, post_json_for_answer};
 use crate::metric_names;
 use crate::public_status::subscriber_notice::{NoticePayload, PageLinks};
-use crate::public_status::subscriber_planner;
+use crate::public_status::subscriber_planner::{Planner, RuledSections};
 use crate::public_status::subscriber_retry::{self, Next, WEBHOOK_MAX_ATTEMPTS};
 use crate::security::sha256_hex;
 use crate::storage::locks::try_job;
@@ -75,6 +75,7 @@ pub struct SubscriberDispatcher {
     pool: PgPool,
     email: Arc<dyn EmailSender>,
     http: OutboundHttpClient,
+    planner: Planner,
     cfg: SubscriberDispatchConfig,
 }
 
@@ -83,12 +84,14 @@ impl SubscriberDispatcher {
         pool: PgPool,
         email: Arc<dyn EmailSender>,
         http: OutboundHttpClient,
+        pages: Arc<dyn RuledSections>,
         cfg: SubscriberDispatchConfig,
     ) -> Self {
         Self {
             pool,
             email,
             http,
+            planner: Planner::new(cfg.links.clone(), pages),
             cfg,
         }
     }
@@ -147,7 +150,7 @@ impl SubscriberDispatcher {
         subscriber_deliveries::release_expired(&self.pool).await?;
         let mut planned = Ok(());
         try_job(&self.pool, "subscriber_planner", || async {
-            planned = subscriber_planner::plan(&self.pool, &self.cfg.links).await;
+            planned = self.planner.plan(&self.pool).await;
         })
         .await;
         // What is already planned still goes out when this pass failed. A

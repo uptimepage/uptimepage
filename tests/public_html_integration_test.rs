@@ -63,6 +63,7 @@ impl PublicSource for PublishedSource {
         let incident = PublicIncident {
             id: fixed_incident_id(),
             component_id: Some(component.id),
+            monitor: Some(component.id),
             component_name: component.name.clone(),
             title: OPERATOR_TITLE.into(),
             description: None,
@@ -81,6 +82,7 @@ impl PublicSource for PublishedSource {
             recovered: Vec::new(),
             paused: Default::default(),
             recovering: false,
+            automatic: false,
         };
         Ok(Arc::new(PublicStatusPage {
             overall: OverallStatus {
@@ -91,6 +93,8 @@ impl PublicSource for PublishedSource {
             site_name: "uptimepage".into(),
             groups: vec![PublicComponentGroup {
                 status: None,
+                member_display: Default::default(),
+                summary: None,
                 name: Some("Edge".into()),
                 components: vec![component],
             }],
@@ -284,6 +288,8 @@ impl PublicSource for EmptyDataSource {
             site_name: "uptimepage".into(),
             groups: vec![PublicComponentGroup {
                 status: None,
+                member_display: Default::default(),
+                summary: None,
                 name: None,
                 components: vec![component],
             }],
@@ -380,6 +386,8 @@ impl PublicSource for MaintenanceDominatesSource {
             site_name: "uptimepage".into(),
             groups: vec![PublicComponentGroup {
                 status: None,
+                member_display: Default::default(),
+                summary: None,
                 name: None,
                 components: vec![component],
             }],

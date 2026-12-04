@@ -2696,6 +2696,17 @@
     }
     .past-fold__full { @apply mt-1; }
 
+    /* A group's card: its member rows, folded inside it. */
+    .card-members { @apply mt-3; }
+    .card-members > ul {
+        @apply mt-3;
+        border-top: 1px solid var(--theme-line);
+    }
+    .card-members > ul > li {
+        @apply mt-4 pb-1 pl-4 pt-4;
+        border-left: 2px solid var(--theme-line);
+    }
+
     /* History tabs (All / Incidents / Maintenance). Links, so the current one
        is marked by aria-current rather than a class. */
     .history-tabs {

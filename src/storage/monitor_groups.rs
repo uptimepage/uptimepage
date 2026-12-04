@@ -15,9 +15,9 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::domain::{
-    ActorType, GroupChoice, IncidentEventKind, MAX_GROUP_NAME_LEN, MonitorGroup,
-    MonitorGroupUpdate, NewMonitorGroup, OrgId, StatusPageId, TargetAlerts, UserId, WriteSource,
-    group_deleted_message, normalize_group_name,
+    ActorType, DownRule, GroupChoice, GroupRule, IncidentEventKind, MAX_DOWN_COUNT,
+    MAX_GROUP_NAME_LEN, MonitorGroup, MonitorGroupUpdate, NewMonitorGroup, OrgId, StatusPageId,
+    TargetAlerts, UserId, WriteSource, group_deleted_message, normalize_group_name,
 };
 use crate::error::{AppError, Result, codes, validation};
 use crate::storage::accounts;
@@ -26,14 +26,15 @@ use crate::storage::channel_bindings::{
     set_bindings,
 };
 use crate::storage::db;
-use crate::storage::group_incidents::{lock_group, lock_incident};
+use crate::storage::group_incidents::{lock_group, lock_incident, retire_unsent_notices};
 use crate::storage::incident_ops::may_page_predicate;
 use crate::storage::locks::{account_lock_key, advisory_xact_lock, incident_lock_key};
 use crate::storage::orgs::record_audit_tx;
 use crate::storage::page_sections;
 
 const GROUP_COLUMNS: &str = concat!(
-    "g.id, g.name, g.alert_as_one, g.renotify_interval_secs, g.alert_again, g.tags, \
+    "g.id, g.name, g.alert_as_one, g.down_rule, g.down_count, g.below_rule_notice, \
+     g.renotify_interval_secs, g.alert_again, g.tags, \
      g.escalation_policy_id, g.write_source, g.created_at, g.created_by, g.updated_at, \
      g.updated_by, ",
     group_alerts_column!("g")
@@ -44,6 +45,9 @@ struct GroupRow {
     id: Uuid,
     name: String,
     alert_as_one: bool,
+    down_rule: String,
+    down_count: i32,
+    below_rule_notice: bool,
     renotify_interval_secs: i32,
     alert_again: bool,
     tags: Vec<String>,
@@ -64,6 +68,8 @@ impl GroupRow {
             id: self.id,
             name: self.name,
             alert_as_one: self.alert_as_one,
+            rule: decode_rule(&self.down_rule, self.down_count)?,
+            below_rule_notice: self.below_rule_notice,
             alerts,
             renotify_interval_secs: self.renotify_interval_secs.max(0) as u32,
             alert_again: self.alert_again,
@@ -76,6 +82,59 @@ impl GroupRow {
             updated_by: self.updated_by.map(UserId),
         })
     }
+}
+
+/// A rule this build cannot read is an error, never the default: read as
+/// "any member", a group set to wait for all of them would page on the first.
+pub(crate) fn decode_rule(down_rule: &str, down_count: i32) -> Result<GroupRule> {
+    let rule = DownRule::from_db_str(down_rule)
+        .ok_or_else(|| AppError::Other(anyhow!("unknown group rule {down_rule:?}")))?;
+    Ok(GroupRule {
+        rule,
+        count: down_count.max(1) as u32,
+    })
+}
+
+/// Whether the group aliased `group` goes by the default rule.
+pub(crate) fn default_rule_sql(group: &str) -> String {
+    let default = GroupRule::default();
+    format!(
+        "({group}.down_rule = '{}' AND {group}.down_count = {})",
+        default.rule.as_db_str(),
+        default.count
+    )
+}
+
+/// Saves when a group is down and whether it tells its channels about a
+/// member failing below that. False when the group does not exist. Nothing is
+/// judged here: the group is judged by the new rule on the next sweep.
+pub async fn set_rule(
+    pool: &PgPool,
+    org: OrgId,
+    id: Uuid,
+    rule: GroupRule,
+    below_rule_notice: bool,
+) -> Result<bool> {
+    let default = GroupRule::default();
+    let saved = sqlx::query(
+        "UPDATE monitor_groups SET down_rule = $3, down_count = $4, below_rule_notice = $5, \
+             default_rule_since = CASE \
+                 WHEN (down_rule, down_count) IS DISTINCT FROM ($6, $7) AND ($3, $4) = ($6, $7) \
+                 THEN now() ELSE default_rule_since END, \
+             updated_at = now() \
+         WHERE id = $1 AND org_id = $2",
+    )
+    .bind(id)
+    .bind(org.0)
+    .bind(rule.rule.as_db_str())
+    .bind(rule.count.clamp(1, MAX_DOWN_COUNT) as i32)
+    .bind(below_rule_notice)
+    .bind(default.rule.as_db_str())
+    .bind(default.count as i32)
+    .execute(pool)
+    .await
+    .map_err(db("set group rule"))?;
+    Ok(saved.rows_affected() > 0)
 }
 
 /// What deleting a group did.
@@ -565,7 +624,11 @@ impl MonitorGroupStore for PgMonitorGroupStore {
         .await
         .map_err(db("lock group members"))?;
         let (closed_incident, detached) = close_group_incident(&mut tx, org, id, actor).await?;
-        let rows = page_sections::group_rows(&mut tx, org, id).await?;
+        let rows: Vec<page_sections::LeavingRow> = page_sections::group_rows(&mut tx, org, id)
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect();
         let pages = page_sections::remove_rows(&mut tx, org, &rows, actor)
             .await?
             .pages
@@ -604,8 +667,9 @@ impl MonitorGroupStore for PgMonitorGroupStore {
 }
 
 /// Closes the group's open incident for a delete holding the group row, and
-/// detaches its members still down: each becomes a new episode of its own
-/// incident, owed a first page to its own channels.
+/// hands its members still down to their own monitors, with any waiting below
+/// its rule: each becomes a new episode of its own incident, owed a first page
+/// to its own channels. Nothing would judge them again.
 async fn close_group_incident(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     org: OrgId,
@@ -621,35 +685,38 @@ async fn close_group_incident(
     .fetch_optional(&mut **tx)
     .await
     .map_err(db("open group incident"))?;
-    let Some(incident) = open else {
-        return Ok((None, Vec::new()));
+    let open = match open {
+        Some(incident) if lock_incident(tx, org, incident).await? => Some(incident),
+        _ => None,
     };
-    if !lock_incident(tx, org, incident).await? {
-        return Ok((None, Vec::new()));
-    }
 
-    let attached: Vec<Uuid> = sqlx::query_scalar(
+    // Members of the open incident, or the ones waiting for one.
+    let counted: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM incidents \
-         WHERE org_id = $1 AND group_incident_id = $2 AND ended_at IS NULL ORDER BY id",
+         WHERE org_id = $1 AND origin = 'monitor' AND ended_at IS NULL \
+           AND (group_incident_id = $3 \
+                OR (routed_group_id = $2 AND group_incident_id IS NULL \
+                    AND group_waiting_since IS NOT NULL)) \
+         ORDER BY id",
     )
     .bind(org.0)
-    .bind(incident)
+    .bind(group)
+    .bind(open)
     .fetch_all(&mut **tx)
     .await
     .map_err(db("group members down"))?;
-    for member in &attached {
+    for member in &counted {
         advisory_xact_lock(&mut **tx, &incident_lock_key(*member))
             .await
             .map_err(db("member incident lock"))?;
     }
     let down: Vec<(Uuid, Option<String>)> = sqlx::query_as(
         "SELECT id, target_name FROM incidents \
-         WHERE id = ANY($1) AND org_id = $2 AND group_incident_id = $3 AND ended_at IS NULL \
+         WHERE id = ANY($1) AND org_id = $2 AND ended_at IS NULL \
          ORDER BY id FOR UPDATE",
     )
-    .bind(&attached)
+    .bind(&counted)
     .bind(org.0)
-    .bind(incident)
     .fetch_all(&mut **tx)
     .await
     .map_err(db("lock group members down"))?;
@@ -657,9 +724,11 @@ async fn close_group_incident(
     let names: Vec<String> = down.into_iter().filter_map(|(_, n)| n).collect();
     let note = group_deleted_message(&names);
 
+    retire_unsent_notices(tx, org, &detached, "the group was deleted").await?;
     sqlx::query(&format!(
         "UPDATE incidents SET group_incident_id = NULL, routed_group_id = NULL, \
-             group_member_seq = NULL, detached_at = now(), \
+             group_member_seq = NULL, group_waiting_since = NULL, below_rule_owed_at = NULL, \
+             detached_at = now(), \
              page_owed_at = CASE WHEN {} THEN now() END, updated_at = now() \
          WHERE id = ANY($1) AND org_id = $2",
         may_page_predicate!("incidents"),
@@ -682,6 +751,9 @@ async fn close_group_incident(
     .execute(&mut **tx)
     .await
     .map_err(db("log detach"))?;
+    let Some(incident) = open else {
+        return Ok((None, detached));
+    };
 
     sqlx::query(
         "UPDATE incidents SET state = 'resolved', ended_at = now(), \
@@ -804,6 +876,8 @@ impl MonitorGroupStore for InMemoryMonitorGroupStore {
             id: Uuid::now_v7(),
             name,
             alert_as_one: new.alert_as_one,
+            rule: GroupRule::default(),
+            below_rule_notice: true,
             alerts: new.alerts,
             renotify_interval_secs: new.renotify_interval_secs,
             alert_again: new.alert_again,

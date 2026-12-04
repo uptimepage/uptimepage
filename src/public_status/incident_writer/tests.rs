@@ -385,6 +385,7 @@ fn the_breakdown_only_grows_while_open() {
         worst_status: CheckStatus::Down,
         recovering_since: None,
         recovered: Vec::new(),
+        unconfirmed_since: None,
     };
     let down = |offsets: &[i64]| -> Vec<CheckOutcome> {
         offsets
@@ -456,6 +457,7 @@ fn decide_two_good_closes_open_incident() {
         worst_status: CheckStatus::Down,
         recovering_since: None,
         recovered: Vec::new(),
+        unconfirmed_since: None,
     };
     let results = vec![
         result(target, ts(base, 30), CheckStatus::Down),
@@ -487,6 +489,7 @@ fn decide_single_good_does_not_close_open_incident() {
         worst_status: CheckStatus::Down,
         recovering_since: None,
         recovered: Vec::new(),
+        unconfirmed_since: None,
     };
     let results = vec![
         result(target, ts(base, 30), CheckStatus::Down),
@@ -509,6 +512,7 @@ fn decide_recovery_run_before_incident_does_not_close() {
         worst_status: CheckStatus::Down,
         recovering_since: None,
         recovered: Vec::new(),
+        unconfirmed_since: None,
     };
     let results = vec![
         result(target, ts(base, 0), CheckStatus::Up),
@@ -536,6 +540,7 @@ fn decide_isolated_good_blip_does_not_close_then_reopen() {
         worst_status: CheckStatus::Down,
         recovering_since: None,
         recovered: Vec::new(),
+        unconfirmed_since: None,
     };
     let results = vec![
         result(target, ts(base, 30), CheckStatus::Down),
@@ -580,6 +585,7 @@ fn decide_degraded_run_does_not_close_open_incident() {
         worst_status: CheckStatus::Down,
         recovering_since: None,
         recovered: Vec::new(),
+        unconfirmed_since: None,
     };
     let results = vec![
         result(target, ts(base, 30), CheckStatus::Error),
@@ -643,6 +649,7 @@ fn decide_trailing_degraded_does_not_close() {
         worst_status: CheckStatus::Down,
         recovering_since: None,
         recovered: Vec::new(),
+        unconfirmed_since: None,
     };
     let results = vec![
         result(target, ts(base, 30), CheckStatus::Down),
@@ -675,6 +682,7 @@ fn decide_running_twice_with_same_data_is_idempotent_for_open() {
         worst_status: CheckStatus::Down,
         recovering_since: None,
         recovered: Vec::new(),
+        unconfirmed_since: None,
     };
     // Same input, but now we know about the open incident; trailing 'up'
     // run length is 0, so nothing happens.
@@ -733,6 +741,7 @@ fn any_down_stays_open_while_one_region_still_bad() {
         worst_status: CheckStatus::Down,
         recovering_since: None,
         recovered: Vec::new(),
+        unconfirmed_since: None,
     };
     let by_region = vec![
         (
@@ -775,6 +784,7 @@ fn any_down_closes_when_all_regions_recovered() {
         worst_status: CheckStatus::Down,
         recovering_since: None,
         recovered: Vec::new(),
+        unconfirmed_since: None,
     };
     let by_region = vec![
         (
@@ -874,6 +884,7 @@ fn quorum_closes_when_back_below_threshold() {
         worst_status: CheckStatus::Down,
         recovering_since: None,
         recovered: Vec::new(),
+        unconfirmed_since: None,
     };
     let by_region = vec![
         (
@@ -939,6 +950,7 @@ fn open_since(target_id: Uuid, started_at: DateTime<Utc>, regions_down: &[&str])
         worst_status: CheckStatus::Down,
         recovering_since: None,
         recovered: Vec::new(),
+        unconfirmed_since: None,
     }
 }
 
@@ -979,6 +991,112 @@ fn recovering(actions: &[Action]) -> Option<DateTime<Utc>> {
         [since] => *since,
         _ => panic!("expected one Recovering, got {actions:?}"),
     }
+}
+
+#[test]
+fn a_failure_is_confirmed_only_by_checks_since_its_monitor_came_back() {
+    let base = mbase();
+    let t = Uuid::now_v7();
+    let back = ts(base, 600);
+    let open = OpenIncident {
+        unconfirmed_since: Some(back),
+        ..open_since(t, ts(base, 0), &["fra", "us"])
+    };
+    let confirmed = Action::Confirmed {
+        incident_id: open.id,
+        since: back,
+    };
+    let decide = |fra: Vec<CheckOutcome>, us: Vec<CheckOutcome>, quorum| {
+        let by_region = [("fra".to_string(), fra), ("us".to_string(), us)];
+        decide_multi(
+            t,
+            std::slice::from_ref(&open),
+            &by_region,
+            2,
+            quorum,
+            hold_at(ChronoDuration::minutes(3), &by_region),
+        )
+    };
+    let before = || run(t, base, 0, 60, CheckStatus::Down);
+    let since = |status| {
+        let mut results = before();
+        results.extend(run(t, base, 630, 630, status));
+        results
+    };
+
+    assert_eq!(
+        decide(before(), before(), 1),
+        [],
+        "what it failed before the pause shows nothing"
+    );
+    assert_eq!(
+        decide(since(CheckStatus::Down), before(), 1),
+        std::slice::from_ref(&confirmed)
+    );
+    assert_eq!(
+        decide(since(CheckStatus::Down), before(), 2),
+        [],
+        "one region short of the quorum"
+    );
+    assert_eq!(
+        decide(since(CheckStatus::Down), since(CheckStatus::Down), 2),
+        [confirmed]
+    );
+    let back_up = decide(since(CheckStatus::Up), since(CheckStatus::Up), 1);
+    assert!(
+        !back_up
+            .iter()
+            .any(|a| matches!(a, Action::Confirmed { .. })),
+        "{back_up:?}"
+    );
+
+    let settled = open_since(t, ts(base, 0), &["fra", "us"]);
+    assert_eq!(
+        decide_multi(
+            t,
+            &[settled],
+            &[("fra".to_string(), since(CheckStatus::Down))],
+            2,
+            1,
+            Hold::NONE,
+        ),
+        [],
+        "nothing to confirm on an incident never left unconfirmed"
+    );
+}
+
+#[tokio::test]
+async fn a_confirmation_drops_only_the_mark_it_was_decided_on() {
+    let store = InMemoryIncidentStore::new();
+    let org = OrgId(Uuid::now_v7());
+    let t = Uuid::now_v7();
+    let base = mbase();
+    let id = store
+        .insert_open(
+            org,
+            NewOpenIncident {
+                target_id: t,
+                started_at: ts(base, 0),
+                status_at_start: CheckStatus::Down,
+                check_count: 2,
+                error_sample: None,
+                region: None,
+                regions_down: Vec::new(),
+                regions_up: Vec::new(),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    store.mark_unconfirmed(id, ts(base, 900));
+    store.confirm(org, id, ts(base, 600)).await.unwrap();
+    assert_eq!(
+        store.all_for(t)[0].unconfirmed_since,
+        Some(ts(base, 900)),
+        "it came back again after the decision"
+    );
+    store.confirm(org, id, ts(base, 900)).await.unwrap();
+    assert_eq!(store.all_for(t)[0].unconfirmed_since, None);
 }
 
 #[test]
@@ -1916,6 +2034,40 @@ async fn a_window_left_empty_by_a_restore_decides_nothing_on_an_open_incident() 
 }
 
 #[tokio::test]
+async fn a_tick_confirms_a_failure_seen_again_after_its_monitor_came_back() {
+    let target = make_public_target("api");
+    let target_id = target.id;
+    let now = Utc::now();
+    let targets = Arc::new(InMemoryTargetStore::from_vec(vec![target]));
+    let sink = Arc::new(InMemorySink::new());
+    let incidents = Arc::new(InMemoryIncidentStore::new());
+    let at =
+        |secs_ago: i64, status| result(target_id, now - ChronoDuration::seconds(secs_ago), status);
+    let w = writer(targets, sink.clone(), incidents.clone());
+
+    seed_results(
+        &sink,
+        vec![at(600, CheckStatus::Down), at(570, CheckStatus::Down)],
+    )
+    .await;
+    w.tick_once().await.expect("tick opens");
+    let id = incidents.all_for(target_id)[0].id;
+    let back = now - ChronoDuration::seconds(120);
+    incidents.mark_unconfirmed(id, back);
+    w.tick_once().await.expect("tick");
+    assert_eq!(
+        incidents.all_for(target_id)[0].unconfirmed_since,
+        Some(back),
+        "nothing checked it since"
+    );
+
+    seed_results(&sink, vec![at(60, CheckStatus::Down)]).await;
+    w.tick_once().await.expect("tick");
+    assert_eq!(incidents.all_for(target_id)[0].unconfirmed_since, None);
+    assert_eq!(incidents.insert_count(), 1);
+}
+
+#[tokio::test]
 async fn tick_holds_the_close_for_the_recovery_period() {
     let mut target = make_public_target("api");
     target.recovery_period_secs = 300;
@@ -2417,6 +2569,7 @@ fn open_at(target_id: Uuid, started_at: DateTime<Utc>, worst: CheckStatus) -> Op
         worst_status: worst,
         recovering_since: None,
         recovered: Vec::new(),
+        unconfirmed_since: None,
     }
 }
 

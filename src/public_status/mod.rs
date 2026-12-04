@@ -16,6 +16,8 @@ pub mod logo_storage;
 pub mod outages;
 pub mod overall_status;
 pub mod publishing;
+pub mod roster;
+mod section_card;
 pub mod source;
 pub mod subscriber_dispatch;
 pub mod subscriber_notice;

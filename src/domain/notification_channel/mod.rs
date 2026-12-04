@@ -194,6 +194,13 @@ impl ChannelKind {
             .collect()
     }
 
+    /// Whether a message to this kind pages a person: it opens an incident of
+    /// its own at the provider, or rings a phone. Such a channel is never sent
+    /// a notice nobody has to act on.
+    pub const fn pages_a_person(self) -> bool {
+        matches!(self, Self::PagerDuty | Self::Sms)
+    }
+
     /// Whether a `retry_after` in a failed send's reply is the provider
     /// throttling us: only the host-pinned transports that send one. A generic
     /// webhook body echoing it is tenant-controlled and must not mute a

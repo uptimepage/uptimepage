@@ -486,7 +486,7 @@ pub async fn pending_update_notices(
                         WHERE m.status_page_id = sp.id AND m.incident_id = i.id
                           AND m.org_id = i.org_id
                           AND NOT (m.closed_at IS NOT NULL AND m.ended_at IS NULL)) AS via_outage,
-                COALESCE(NULLIF(c.public_name, ''), t.name,
+                COALESCE({public_name},
                          (SELECT isp.component_name FROM incident_status_pages isp
                           WHERE isp.incident_id = i.id AND isp.org_id = i.org_id
                             AND isp.status_page_id = sp.id), '') AS component_name
@@ -520,6 +520,7 @@ pub async fn pending_update_notices(
          ORDER BY u.posted_at
          LIMIT $1",
         page = page_row_columns(),
+        public_name = crate::storage::status_pages::public_name_sql("c", "t"),
     );
     let rows = sqlx::query_as::<_, UpdateNoticeRow>(&sql)
         .bind(limit)

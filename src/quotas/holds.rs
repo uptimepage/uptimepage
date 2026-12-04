@@ -207,14 +207,34 @@ async fn reconcile_targets(
            RETURNING t.id, t.org_id, w.name, w.hold AS held"#,
         orgs = live_orgs("$1"),
     );
-    sqlx::query_as(&sql)
+    let moved: Vec<Moved> = sqlx::query_as(&sql)
         .bind(account.0)
         .bind(i64::from(plan.max_flow_checks))
         .bind(i64::from(plan.max_targets))
         .fetch_all(&mut **tx)
         .await
-        .context("reconcile_account: targets")
-        .map_err(AppError::from)
+        .context("reconcile_account: targets")?;
+    let (orgs, released): (Vec<Uuid>, Vec<Uuid>) = moved
+        .iter()
+        .filter(|m| !m.held)
+        .map(|m| (m.org_id, m.id))
+        .unzip();
+    if !released.is_empty() {
+        // Nothing checked a held monitor, so a failure still open on one that
+        // is released may be over. LOCK ORDER: `targets`, then `incidents`.
+        sqlx::query(
+            "UPDATE incidents i SET unconfirmed_since = clock_timestamp() \
+             FROM unnest($1::uuid[], $2::uuid[]) AS back(org_id, target_id) \
+             WHERE i.org_id = back.org_id AND i.target_id = back.target_id \
+               AND i.origin = 'monitor' AND i.ended_at IS NULL",
+        )
+        .bind(&orgs)
+        .bind(&released)
+        .execute(&mut **tx)
+        .await
+        .context("reconcile_account: released incidents")?;
+    }
+    Ok(moved)
 }
 
 async fn reconcile_status_pages(

@@ -225,24 +225,60 @@ pub(super) fn resolvable_channels(rows: &[crate::domain::IncidentNotification]) 
     out
 }
 
+/// Channels told that a member failed below its group's rule and not yet
+/// told that it ended, in any episode: a group delete starts a new one, and
+/// the notice sits in the one before. A channel whose notice never arrived is
+/// owed no all-clear.
+pub(super) fn noticed_channels(rows: &[crate::domain::IncidentNotification]) -> Vec<Uuid> {
+    let mut out: Vec<Uuid> = Vec::new();
+    let told = |n: &&crate::domain::IncidentNotification| {
+        n.reason == NotificationReason::BelowRule && n.status == NotificationStatus::Sent
+    };
+    for cid in rows.iter().filter(told).filter_map(|n| n.channel_id) {
+        if out.contains(&cid) {
+            continue;
+        }
+        let last = rows
+            .iter()
+            .filter(told)
+            .filter(|n| n.channel_id == Some(cid))
+            .map(|n| n.created_at)
+            .max();
+        let ended_after = rows.iter().any(|n| {
+            n.channel_id == Some(cid)
+                && n.reason.closes_incident()
+                && last.is_some_and(|at| n.created_at >= at)
+        });
+        if !ended_after {
+            out.push(cid);
+        }
+    }
+    out
+}
+
 /// Where an incident stands when a queued page is about to go out late.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Standing {
     pub(super) state: IncidentState,
     /// Back up and waiting out its recovery period.
     pub(super) recovering: bool,
+    /// Waiting below its group's rule.
+    pub(super) waiting: bool,
 }
 
 /// A queued page becomes stale if the incident moved past the state it
 /// describes before delivery succeeded: an outage notice once the incident is
 /// resolved, or a recovery notice once it has reopened. A page that would only
-/// raise the alarm further is stale while the monitor is back up.
+/// raise the alarm further is stale while the monitor is back up. A notice
+/// below the rule is stale once its member no longer waits: its group, or its
+/// own monitor, has paged for it since.
 pub(super) fn reason_is_stale(reason: NotificationReason, now: Standing) -> bool {
     let state = now.state;
     match reason {
         NotificationReason::Opened
         | NotificationReason::Reopened
         | NotificationReason::MemberDown => state == IncidentState::Resolved,
+        NotificationReason::BelowRule => state == IncidentState::Resolved || !now.waiting,
         NotificationReason::Escalated => state == IncidentState::Resolved || now.recovering,
         // A reminder only says "still unacknowledged", which an ack ends.
         NotificationReason::Reminder => state != IncidentState::Triggered || now.recovering,
@@ -318,6 +354,7 @@ mod tests {
         Standing {
             state,
             recovering: false,
+            waiting: false,
         }
     }
 
@@ -349,10 +386,73 @@ mod tests {
         let recovering = Standing {
             state: IncidentState::Triggered,
             recovering: true,
+            waiting: false,
         };
         assert!(reason_is_stale(NotificationReason::Reminder, recovering));
         assert!(reason_is_stale(NotificationReason::Escalated, recovering));
         // The outage did happen; its closing notice will follow this one.
         assert!(!reason_is_stale(NotificationReason::Opened, recovering));
+    }
+
+    #[test]
+    fn a_queued_notice_below_the_rule_is_dropped_once_its_member_stops_waiting() {
+        let waiting = Standing {
+            waiting: true,
+            ..standing(IncidentState::Triggered)
+        };
+        assert!(!reason_is_stale(NotificationReason::BelowRule, waiting));
+        assert!(reason_is_stale(
+            NotificationReason::BelowRule,
+            standing(IncidentState::Triggered)
+        ));
+        assert!(reason_is_stale(
+            NotificationReason::BelowRule,
+            standing(IncidentState::Resolved)
+        ));
+    }
+
+    fn row(
+        channel: Uuid,
+        reason: NotificationReason,
+        status: NotificationStatus,
+        minute: i64,
+    ) -> crate::domain::IncidentNotification {
+        crate::domain::IncidentNotification {
+            id: Uuid::now_v7(),
+            incident_id: Uuid::nil(),
+            escalation_level: None,
+            target_user_id: None,
+            channel_id: Some(channel),
+            transport: "webhook".into(),
+            reason,
+            status,
+            attempt: 1,
+            error: None,
+            episode: 0,
+            created_at: chrono::DateTime::UNIX_EPOCH + chrono::Duration::minutes(minute),
+            sent_at: None,
+            next_attempt_at: None,
+            provider_receipt: None,
+            acked_at: None,
+        }
+    }
+
+    #[test]
+    fn a_recovery_is_owed_only_where_the_last_notice_arrived_and_was_not_closed() {
+        use NotificationReason::{BelowRule, Opened, Resolved};
+        use NotificationStatus::{Failed, Sent, Suppressed};
+        let [told, failed, retired, closed, again, paged] = [(); 6].map(|()| Uuid::now_v7());
+        let rows = [
+            row(told, BelowRule, Sent, 0),
+            row(failed, BelowRule, Failed, 0),
+            row(retired, BelowRule, Suppressed, 0),
+            row(closed, BelowRule, Sent, 0),
+            row(closed, Resolved, Sent, 5),
+            row(again, BelowRule, Sent, 0),
+            row(again, Resolved, Sent, 5),
+            row(again, BelowRule, Sent, 9),
+            row(paged, Opened, Sent, 0),
+        ];
+        assert_eq!(noticed_channels(&rows), [told, again]);
     }
 }

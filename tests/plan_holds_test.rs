@@ -218,6 +218,17 @@ async fn a_plan_growing_back_releases_the_oldest_holds_first() {
         .await
         .expect("hold");
     assert_eq!(held_ids(&pool, org).await.len(), 3);
+    for id in &ids {
+        sqlx::query(
+            "INSERT INTO incidents (org_id, target_id, started_at, status_at_start) \
+             VALUES ($1, $2, now() - interval '1 hour', 'down')",
+        )
+        .bind(org.0)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("open incident");
+    }
 
     let bigger = Plan {
         max_targets: 4,
@@ -228,6 +239,20 @@ async fn a_plan_growing_back_releases_the_oldest_holds_first() {
         .expect("release");
     assert_eq!(r.released, 2);
     assert_eq!(r.held, 0);
+    let unconfirmed: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT target_id FROM incidents WHERE org_id = $1 AND unconfirmed_since IS NOT NULL \
+         ORDER BY target_id",
+    )
+    .bind(org.0)
+    .fetch_all(&pool)
+    .await
+    .expect("unconfirmed");
+    let mut released = vec![ids[2], ids[3]];
+    released.sort();
+    assert_eq!(
+        unconfirmed, released,
+        "a failure open on a monitor nothing checked may be over"
+    );
     assert_eq!(
         held_ids(&pool, org).await,
         vec![ids[4]],

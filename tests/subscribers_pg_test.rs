@@ -21,21 +21,23 @@ use uptimepage::email::{
     BatchFailure, BatchResult, EmailError, EmailResult, EmailSender, EmailTemplate,
     InMemoryEmailSender, MessageId, PreparedBatch, SendClass, TransactionalEmail,
 };
+use uptimepage::public_status::NoopPublicSource;
 use uptimepage::public_status::subscriber_dispatch::{
     SubscriberDispatchConfig, SubscriberDispatcher,
 };
 use uptimepage::public_status::subscriber_notice::PageLinks;
+use uptimepage::public_status::subscriber_planner::Planner;
 use uptimepage::storage::subscriber_deliveries::{self, Outcome};
 use uptimepage::storage::subscribers::{self, ConfirmMint};
 
 use common::{drop_test_db, fresh_test_db, open_test_pool, pg_pool_from_env, unique_slug};
 
-async fn isolated(tag: &str) -> Option<(PgPool, String)> {
+pub(crate) async fn isolated(tag: &str) -> Option<(PgPool, String)> {
     let (url, name) = fresh_test_db(tag).await?;
     Some((open_test_pool(&url).await, name))
 }
 
-async fn done(pool: PgPool, name: &str) {
+pub(crate) async fn done(pool: PgPool, name: &str) {
     pool.close().await;
     drop_test_db(name).await;
 }
@@ -143,7 +145,12 @@ async fn add_resolved_update(pool: &PgPool, org: Uuid, incident: Uuid) -> Uuid {
     .unwrap()
 }
 
-async fn confirmed_subscriber(pool: &PgPool, org: Uuid, page: Uuid, email: &str) -> Uuid {
+pub(crate) async fn confirmed_subscriber(
+    pool: &PgPool,
+    org: Uuid,
+    page: Uuid,
+    email: &str,
+) -> Uuid {
     let sub = subscribers::subscribe(
         pool,
         &NewSubscriber {
@@ -170,7 +177,7 @@ async fn confirmed_subscriber(pool: &PgPool, org: Uuid, page: Uuid, email: &str)
     sub.id
 }
 
-fn config() -> SubscriberDispatchConfig {
+pub(crate) fn config() -> SubscriberDispatchConfig {
     let mut cfg = SubscriberDispatchConfig::new(
         PageLinks {
             base_domain: "example.com".into(),
@@ -188,9 +195,14 @@ fn config() -> SubscriberDispatchConfig {
     cfg
 }
 
+/// Plans without fanning out or sending.
+fn planner() -> Planner {
+    Planner::new(config().links, Arc::new(NoopPublicSource))
+}
+
 fn dispatcher(pool: PgPool, email: Arc<dyn EmailSender>) -> SubscriberDispatcher {
     let (http, _) = common::build_test_outbound_and_email();
-    SubscriberDispatcher::new(pool, email, http, config())
+    SubscriberDispatcher::new(pool, email, http, Arc::new(NoopPublicSource), config())
 }
 
 /// What a subscriber has waiting: (notice kind, source, phase), oldest first.
@@ -218,7 +230,7 @@ fn sources(owed: &[(String, Uuid, String)], kind: &str) -> Vec<Uuid> {
         .collect()
 }
 
-fn mails_to(mem: &InMemoryEmailSender, to: &str) -> Vec<TransactionalEmail> {
+pub(crate) fn mails_to(mem: &InMemoryEmailSender, to: &str) -> Vec<TransactionalEmail> {
     mem.sent()
         .into_iter()
         .filter(|e| e.to.address == to)
@@ -1242,16 +1254,15 @@ async fn an_outage_that_opened_and_closed_between_two_passes_sends_one_summary()
 #[tokio::test]
 #[ignore = "needs live Postgres (DATABASE_URL)"]
 async fn a_started_notice_held_back_until_its_outage_ended_is_never_sent() {
-    use uptimepage::public_status::subscriber_planner;
     let Some((pool, name)) = isolated("subheld").await else {
         return;
     };
     let outage = five_down(&pool, 2).await;
     let sub = confirmed_subscriber(&pool, outage.org, outage.page, "held@example.com").await;
-    let links = config().links;
-    subscriber_planner::plan(&pool, &links).await.unwrap();
+    let planner = planner();
+    planner.plan(&pool).await.unwrap();
     close_all(&pool, &outage, 7, 6).await;
-    subscriber_planner::plan(&pool, &links).await.unwrap();
+    planner.plan(&pool).await.unwrap();
 
     let mem = Arc::new(InMemoryEmailSender::new());
     dispatcher(pool.clone(), mem.clone())
@@ -1268,7 +1279,6 @@ async fn a_started_notice_held_back_until_its_outage_ended_is_never_sent() {
 #[tokio::test]
 #[ignore = "needs live Postgres (DATABASE_URL)"]
 async fn a_started_delivery_still_queued_when_the_outage_ends_is_skipped() {
-    use uptimepage::public_status::subscriber_planner;
     let Some((pool, name)) = isolated("subskip").await else {
         return;
     };
@@ -1278,9 +1288,7 @@ async fn a_started_delivery_still_queued_when_the_outage_ends_is_skipped() {
     let disp = dispatcher(pool.clone(), mem.clone());
     disp.plan_once().await.unwrap();
     close_all(&pool, &outage, 7, 6).await;
-    subscriber_planner::plan(&pool, &config().links)
-        .await
-        .unwrap();
+    planner().plan(&pool).await.unwrap();
     let skipped: Vec<String> = sqlx::query_scalar(
         "SELECT d.status FROM status_page_subscriber_deliveries d
          JOIN status_page_notices n ON n.id = d.notice_id WHERE n.kind = 'outage_started'",
@@ -1378,7 +1386,7 @@ fn slow_dispatcher(pool: PgPool, email: Arc<dyn EmailSender>) -> SubscriberDispa
     let mut cfg = config();
     cfg.lease = Duration::from_millis(800);
     cfg.renew_every = Duration::from_millis(200);
-    SubscriberDispatcher::new(pool, email, http, cfg)
+    SubscriberDispatcher::new(pool, email, http, Arc::new(NoopPublicSource), cfg)
 }
 
 #[tokio::test]

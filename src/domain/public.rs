@@ -234,16 +234,86 @@ pub struct PublicComponent {
     pub detail_url: Option<String>,
 }
 
+/// How a monitor group's section shows its members on one page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberDisplay {
+    /// Every member as a row of its own under the heading.
+    #[default]
+    Shown,
+    /// One card for the group, which a reader can open to see the members.
+    Collapsed,
+    /// One card for the group. The members are not on the page.
+    Hidden,
+}
+
+impl MemberDisplay {
+    pub const ALL: &'static [Self] = &[Self::Shown, Self::Collapsed, Self::Hidden];
+
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Shown => "shown",
+            Self::Collapsed => "collapsed",
+            Self::Hidden => "hidden",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|d| d.as_db_str() == s)
+    }
+
+    pub fn is_shown(&self) -> bool {
+        *self == Self::Shown
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct PublicComponentGroup {
     #[schema(nullable = true, example = "API")]
     pub name: Option<String>,
+    /// Empty when the section hides its members.
     pub components: Vec<PublicComponent>,
     /// A monitor group's section only: its members' combined state, by the
-    /// rule the page's own banner uses. Absent on a hand-made heading.
+    /// group's rule for when it is down. Absent on a hand-made heading.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(nullable = true)]
     pub status: Option<OverallState>,
+    /// Absent when every member shows as a row of its own.
+    #[serde(default, skip_serializing_if = "MemberDisplay::is_shown")]
+    pub member_display: MemberDisplay,
+    /// The group as one component, when `member_display` is not `shown`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = true)]
+    pub summary: Option<PublicGroupSummary>,
+}
+
+/// A monitor group's section as one component: its state, day strip and
+/// uptime, worked out from its members' history by the group's rule.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PublicGroupSummary {
+    /// The section's id, which keys the card on the page; not part of the
+    /// wire shape.
+    #[serde(skip)]
+    pub id: Uuid,
+    /// The members the card stands for; not part of the wire shape.
+    #[serde(skip)]
+    pub members: Vec<Uuid>,
+    pub current_status: PublicComponentStatus,
+    /// Daily history, oldest first.
+    pub history: Vec<DayState>,
+    /// Time in each outage state per day, aligned with `history`; not part of
+    /// the wire shape.
+    #[serde(skip)]
+    pub downtime: Vec<Downtime>,
+    /// Whether any member was checked each day, aligned with `history`; not
+    /// part of the wire shape.
+    #[serde(skip)]
+    pub checked: Vec<bool>,
+    /// Downtime by the rule over the time any member was probed within the
+    /// history span, as a percentage; `null` until one is probed.
+    #[serde(default)]
+    #[schema(nullable = true)]
+    pub uptime_pct: Option<f64>,
 }
 
 /// What an incident did to its component, in the page's own words: measured
@@ -428,9 +498,13 @@ pub struct PublicIncidentUpdate {
 pub struct PublicIncident {
     pub id: Uuid,
     /// `null` for an incident posted to the page itself rather than raised by
-    /// one of its components; `component_name` is then empty.
+    /// one of its components, where `component_name` is empty, and for one on
+    /// a monitor its section hides, where `component_name` is the heading.
     #[schema(nullable = true)]
     pub component_id: Option<Uuid>,
+    /// The monitor it is on, one a section hides included. Kept off the wire.
+    #[serde(skip)]
+    pub monitor: Option<Uuid>,
     pub component_name: String,
     /// `public_title` if set; otherwise auto-generated like `"API major outage"`.
     pub title: String,
@@ -460,6 +534,10 @@ pub struct PublicIncident {
     /// says Monitoring. Kept off the wire.
     #[serde(skip)]
     pub recovering: bool,
+    /// Opened by its component's own checks, not declared by an operator.
+    /// Kept off the wire.
+    #[serde(skip)]
+    pub automatic: bool,
     /// Present only once an operator publishes a postmortem; never set on list
     /// views.
     #[serde(default)]

@@ -80,6 +80,7 @@ impl PublicSource for FakePublicSource {
         let incident = PublicIncident {
             id: public_incident_id(),
             component_id: Some(public_component_id()),
+            monitor: Some(public_component_id()),
             component_name: PUBLIC_COMPONENT_NAME.into(),
             title: PUBLIC_INCIDENT_TITLE.into(),
             description: None,
@@ -98,6 +99,7 @@ impl PublicSource for FakePublicSource {
             recovered: Vec::new(),
             paused: Default::default(),
             recovering: false,
+            automatic: false,
         };
         let maintenance = PublicMaintenance {
             updates: Vec::new(),
@@ -117,6 +119,8 @@ impl PublicSource for FakePublicSource {
             site_name: "uptimepage".into(),
             groups: vec![PublicComponentGroup {
                 status: None,
+                member_display: Default::default(),
+                summary: None,
                 name: Some("API".into()),
                 components: vec![component],
             }],
@@ -155,6 +159,7 @@ impl PublicSource for FakePublicSource {
         let item = PublicIncident {
             id: public_incident_id(),
             component_id: Some(public_component_id()),
+            monitor: Some(public_component_id()),
             component_name: PUBLIC_COMPONENT_NAME.into(),
             title: PUBLIC_INCIDENT_TITLE.into(),
             description: None,
@@ -168,6 +173,7 @@ impl PublicSource for FakePublicSource {
             recovered: Vec::new(),
             paused: Default::default(),
             recovering: false,
+            automatic: false,
         };
         Ok(CursorPage::new(vec![item], None))
     }
@@ -183,6 +189,7 @@ impl PublicSource for FakePublicSource {
         Ok(PublicIncident {
             id,
             component_id: Some(public_component_id()),
+            monitor: Some(public_component_id()),
             component_name: PUBLIC_COMPONENT_NAME.into(),
             title: PUBLIC_INCIDENT_TITLE.into(),
             description: None,
@@ -196,6 +203,7 @@ impl PublicSource for FakePublicSource {
             recovered: Vec::new(),
             paused: Default::default(),
             recovering: false,
+            automatic: false,
         })
     }
 

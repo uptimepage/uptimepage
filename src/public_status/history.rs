@@ -1,7 +1,7 @@
 //! A page's history: the maintenance windows it has seen start, and the
 //! merge that lists them with its incidents newest first.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -12,6 +12,8 @@ use crate::domain::{OrgId, PublicIncident, PublicMaintenance, PublicMaintenanceU
 use crate::pagination::cursor::HistoryCursor;
 use crate::pagination::page::CursorPage;
 use crate::storage::maintenance::started_sql;
+
+use super::roster::PageRoster;
 
 /// Which started windows to read, newest start first.
 #[derive(Debug, Clone, Copy)]
@@ -49,8 +51,7 @@ pub(crate) async fn page_windows(
     pg: &PgPool,
     org: OrgId,
     page: Uuid,
-    components: &[Uuid],
-    names: &HashMap<Uuid, String>,
+    roster: &PageRoster,
     q: WindowQuery,
 ) -> Result<Vec<PublicMaintenance>> {
     let (cursor_ts, cursor_id) = q
@@ -97,7 +98,7 @@ pub(crate) async fn page_windows(
         started = started_sql("mw.", "$3"),
     ))
     .bind(org.0)
-    .bind(components)
+    .bind(roster.ids())
     .bind(q.now)
     .bind(q.since)
     .bind(q.ended_only)
@@ -115,7 +116,7 @@ pub(crate) async fn page_windows(
     Ok(rows
         .into_iter()
         .map(|r| {
-            let mut affected = names_on_page(components, &r.component_ids, names);
+            let mut affected = roster.names_of(&r.component_ids);
             affected.extend(
                 r.kept_targets
                     .iter()
@@ -154,21 +155,6 @@ pub(crate) async fn public_updates(
         .collect())
 }
 
-/// The public names of the `touched` components that sit on the page, in the
-/// page's order, so a window reads the same while it runs and once it ended.
-pub(crate) fn names_on_page(
-    components: &[Uuid],
-    touched: &[Uuid],
-    names: &HashMap<Uuid, String>,
-) -> Vec<String> {
-    let touched: HashSet<&Uuid> = touched.iter().collect();
-    components
-        .iter()
-        .filter(|id| touched.contains(id))
-        .filter_map(|id| names.get(id).cloned())
-        .collect()
-}
-
 impl From<&PublicIncident> for HistoryCursor {
     fn from(i: &PublicIncident) -> Self {
         Self {
@@ -190,8 +176,14 @@ impl From<&PublicMaintenance> for HistoryCursor {
 /// One row of a history list.
 #[derive(Debug, Clone)]
 pub enum HistoryEntry {
-    Incident(PublicIncident),
+    Incident(Box<PublicIncident>),
     Maintenance(PublicMaintenance),
+}
+
+impl From<PublicIncident> for HistoryEntry {
+    fn from(incident: PublicIncident) -> Self {
+        Self::Incident(Box::new(incident))
+    }
 }
 
 impl HistoryEntry {
@@ -201,7 +193,7 @@ impl HistoryEntry {
 
     fn position(&self) -> HistoryCursor {
         match self {
-            Self::Incident(i) => i.into(),
+            Self::Incident(i) => i.as_ref().into(),
             Self::Maintenance(m) => m.into(),
         }
     }
@@ -227,7 +219,7 @@ pub fn merge(
     let mut entries: Vec<HistoryEntry> = incidents
         .items
         .into_iter()
-        .map(HistoryEntry::Incident)
+        .map(HistoryEntry::from)
         .chain(maintenance.items.into_iter().map(HistoryEntry::Maintenance))
         .collect();
     entries.sort_by_key(|e| std::cmp::Reverse(e.position()));
@@ -257,6 +249,7 @@ mod tests {
         PublicIncident {
             id: Uuid::from_u128(id),
             component_id: None,
+            monitor: None,
             component_name: String::new(),
             title: format!("incident {id}"),
             description: None,
@@ -270,6 +263,7 @@ mod tests {
             recovered: Vec::new(),
             paused: Default::default(),
             recovering: false,
+            automatic: false,
         }
     }
 

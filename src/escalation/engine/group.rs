@@ -1,8 +1,11 @@
 use uuid::Uuid;
 
-use crate::domain::{IncidentOrigin, NotificationReason, OpsIncident, OrgId, Subject};
+use crate::domain::{
+    IncidentEventKind, IncidentOrigin, NotificationReason, OpsIncident, OrgId, Subject,
+};
 use crate::error::Result;
-use crate::storage::{DueDigest, FanOutKind};
+use crate::storage::notification_channels::paging_channel_ids;
+use crate::storage::{Actor, DueDigest, FanOutKind, GroupChange};
 use futures::stream::{FuturesUnordered, StreamExt};
 use tokio::time::Instant;
 
@@ -63,6 +66,177 @@ impl Worker {
 }
 
 impl Worker {
+    /// Judge every group whose rule may have started or stopped holding with
+    /// no incident to say so: a pause, a maintenance window, an edit of the
+    /// rule, a member joining or leaving. One whose incident opened is paged,
+    /// one whose incident closed sends its notice. Groups past this tick's
+    /// share are taken up from where it stopped.
+    pub(super) async fn judge_groups(&self) {
+        let limit = (self.cfg.max_pages_per_tick.max(1) as usize)
+            .min(crate::storage::group_incidents::MAX_DUE_GROUPS);
+        let after = *self.judged_up_to.lock();
+        let due = match self.ops.due_group_judgements(after, limit).await {
+            Ok(d) => d,
+            Err(err) => {
+                tracing::warn!(error = %err, "group judgement scan failed");
+                return;
+            }
+        };
+        let full = due.len() >= limit;
+        let budget = self.sweep_budget();
+        let start = Instant::now();
+        let mut it = due.into_iter();
+        let mut reached = None;
+        let mut futs = FuturesUnordered::new();
+        for (org, group) in it.by_ref().take(SWEEP_CONCURRENCY) {
+            reached = Some((org, group));
+            futs.push(self.judge_one_logged(org, group));
+        }
+        while futs.next().await.is_some() {
+            if start.elapsed() < budget
+                && let Some((org, group)) = it.next()
+            {
+                reached = Some((org, group));
+                futs.push(self.judge_one_logged(org, group));
+            }
+        }
+        let unfinished = full || it.next().is_some();
+        *self.judged_up_to.lock() = reached.filter(|_| unfinished);
+    }
+
+    async fn judge_one_logged(&self, org: OrgId, group: Uuid) {
+        if let Err(err) = self.judge_one(org, group).await {
+            tracing::warn!(group_id = %group, error = %err, "group judgement failed");
+        }
+    }
+
+    async fn judge_one(&self, org: OrgId, group: Uuid) -> Result<()> {
+        match self.ops.judge_group(org, group).await? {
+            Some(GroupChange::Opened(incident)) => {
+                self.page(org, incident, NotificationReason::Opened).await
+            }
+            Some(GroupChange::Closed(incident)) => {
+                self.page(org, incident, NotificationReason::Resolved).await
+            }
+            Some(GroupChange::None) | None => Ok(()),
+        }
+    }
+
+    /// Send every notice below the rule whose hold has passed. Only the sweep
+    /// sends them, so members failing a check apart get the group's page and
+    /// no notice before it.
+    pub(super) async fn tell_below_rule_due(&self) {
+        let limit = self.cfg.max_pages_per_tick.max(1) as usize;
+        let grace = self.cfg.tick_interval_secs.max(1) as i64
+            + crate::public_status::incident_writer::SCAN_INTERVAL.as_secs() as i64;
+        let due = match self.ops.due_below_rule_notices(grace, limit).await {
+            Ok(d) => d,
+            Err(err) => {
+                tracing::warn!(error = %err, "below-rule notice scan failed");
+                return;
+            }
+        };
+        let budget = self.sweep_budget();
+        let start = Instant::now();
+        let mut it = due.into_iter();
+        let mut futs = FuturesUnordered::new();
+        for (org, member) in it.by_ref().take(SWEEP_CONCURRENCY) {
+            futs.push(self.tell_below_rule_logged(org, member));
+        }
+        while futs.next().await.is_some() {
+            if start.elapsed() < budget
+                && let Some((org, member)) = it.next()
+            {
+                futs.push(self.tell_below_rule_logged(org, member));
+            }
+        }
+    }
+
+    async fn tell_below_rule_logged(&self, org: OrgId, member: Uuid) {
+        if let Err(err) = self.tell_below_rule_owed(org, member).await {
+            tracing::warn!(incident_id = %member, error = %err, "below-rule notice failed");
+        }
+    }
+
+    async fn tell_below_rule_owed(&self, org: OrgId, member: Uuid) -> Result<()> {
+        let _guard = self.page_lock(member).lock().await;
+        let Some(incident) = self.ops.get(org, member).await? else {
+            return Ok(());
+        };
+        let name = match incident.target_id {
+            Some(id) => self.targets.get(org, id).await?.map(|t| t.name),
+            None => None,
+        };
+        let Some(name) = name.or_else(|| incident.target_name.clone()) else {
+            return Ok(());
+        };
+        self.tell_below_rule(org, &incident, &name).await
+    }
+
+    /// Tell the group's channels that `incident`'s monitor failed while the
+    /// group's rule does not hold, if that is owed and due. Under the
+    /// incident's page lock. A notice, not a page: it goes to the group's
+    /// bound channels and tag rules, never through its policy, and never to a
+    /// channel that pages a person. Recording it settles what is owed even
+    /// with nobody to tell, so it is tried once.
+    async fn tell_below_rule(
+        &self,
+        org: OrgId,
+        incident: &OpsIncident,
+        monitor_name: &str,
+    ) -> Result<()> {
+        let reason = NotificationReason::BelowRule;
+        let Some(below) = self
+            .ops
+            .below_rule(org, incident.id)
+            .await?
+            .filter(|b| b.due)
+        else {
+            return Ok(());
+        };
+        let Some(episode) = self.ops.generation(org, incident.id).await? else {
+            return Ok(());
+        };
+        // Switched off since the member started waiting: nobody is told.
+        let channels = match self.groups.get(org, below.group).await? {
+            Some(group) if group.below_rule_notice => {
+                paging_channel_ids(self.channels.as_ref(), org, &group.alerts, &group.tags).await?
+            }
+            _ => Vec::new(),
+        };
+        let mut planned = self
+            .plan_channels(
+                org,
+                incident.id,
+                reason,
+                0,
+                &channel_targets(channels),
+                episode,
+            )
+            .await?;
+        planned.retain_channels(|c| !c.kind.pages_a_person());
+        let notice = self.below_rule_notice(incident, monitor_name.to_string(), &below);
+        let told = self
+            .send_fan_out(planned, Vec::new(), FanOutKind::BelowRule, &notice)
+            .await?
+            .unwrap_or(0);
+        if told == 0 {
+            return Ok(());
+        }
+        self.ops
+            .append_event(
+                org,
+                incident.id,
+                IncidentEventKind::Notified,
+                Actor::System,
+                Some(format!(
+                    "told {told} channel(s) of {}: {}",
+                    below.group_name, below.standing
+                )),
+            )
+            .await
+    }
+
     /// Send every member-down digest that has come due.
     pub(super) async fn send_digests(&self) {
         let limit = self.cfg.max_pages_per_tick.max(1) as usize;

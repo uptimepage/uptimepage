@@ -129,7 +129,8 @@ impl PagerDutyNotifier {
             | NotificationReason::Escalated
             | NotificationReason::Reminder
             | NotificationReason::MemberDown
-            | NotificationReason::NoData => false,
+            | NotificationReason::NoData
+            | NotificationReason::BelowRule => false,
         }
     }
 

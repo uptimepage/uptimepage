@@ -19,10 +19,11 @@ use crate::domain::{
 use crate::error::Result;
 
 use super::{
-    Acknowledged, Actor, Attach, ClaimedEscalation, ClosingNotice, DueClosingNotices, DueIncident,
-    EmergencyAck, FanOut, FanOutKind, INCIDENT_DETAIL_ROW_CAP, IncidentOpsFilter, IncidentOpsStore,
-    IncidentSort, IncidentStateCounts, LifecycleOutcome, OwedPage, PendingNotification,
-    QUEUED_TAKEOVER_SECS, notify_needs_monitor, pages_with_monitor, status_page_required,
+    Acknowledged, Actor, Attach, BelowRule, ClaimedEscalation, ClosingNotice, DueClosingNotices,
+    DueIncident, EmergencyAck, FanOut, FanOutKind, GroupChange, INCIDENT_DETAIL_ROW_CAP,
+    IncidentOpsFilter, IncidentOpsStore, IncidentSort, IncidentStateCounts, LifecycleOutcome,
+    OwedPage, PendingNotification, QUEUED_TAKEOVER_SECS, notify_needs_monitor, pages_with_monitor,
+    status_page_required,
 };
 
 #[derive(Default)]
@@ -1144,6 +1145,8 @@ impl IncidentOpsStore for InMemoryIncidentOpsStore {
                     return Ok(None);
                 }
             }
+            // No member waits here, so no notice is ever owed.
+            FanOutKind::BelowRule => return Ok(None),
         }
         let ids: Vec<Uuid> = f
             .rows
@@ -1172,6 +1175,36 @@ impl IncidentOpsStore for InMemoryIncidentOpsStore {
             .filter_map(|m| g.incidents.iter().find(|i| i.id == *m))
             .filter_map(|i| i.target_name.clone())
             .collect())
+    }
+
+    // Every group here is down on any member failing, so none is ever below
+    // its rule: nothing waits, and no sweep has anything to judge.
+    async fn judge_group(&self, _org: OrgId, _group: Uuid) -> Result<Option<GroupChange>> {
+        Ok(Some(GroupChange::None))
+    }
+
+    async fn due_group_judgements(
+        &self,
+        _after: Option<(OrgId, Uuid)>,
+        _limit: usize,
+    ) -> Result<Vec<(OrgId, Uuid)>> {
+        Ok(Vec::new())
+    }
+
+    async fn below_rule(&self, _org: OrgId, _member: Uuid) -> Result<Option<BelowRule>> {
+        Ok(None)
+    }
+
+    async fn due_below_rule_notices(
+        &self,
+        _grace_secs: i64,
+        _limit: usize,
+    ) -> Result<Vec<(OrgId, Uuid)>> {
+        Ok(Vec::new())
+    }
+
+    async fn still_down_at_close(&self, _org: OrgId, _group_incident: Uuid) -> Result<Vec<String>> {
+        Ok(Vec::new())
     }
 
     async fn attach_member(&self, _org: OrgId, member: Uuid) -> Result<Attach> {

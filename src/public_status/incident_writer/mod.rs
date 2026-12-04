@@ -112,13 +112,16 @@ pub trait IncidentStore: Send + Sync {
     /// Keep a stretch a still-open incident was back up in, once however often
     /// it is sent, and drop the recovering mark that stretch began.
     async fn relapse(&self, org: OrgId, incident_id: Uuid, recovered: Recovered) -> Result<()>;
+    /// Drop the mark a still-open incident got when its monitor came back at
+    /// `since`: a check has shown the failure again. A mark set since stays.
+    async fn confirm(&self, org: OrgId, incident_id: Uuid, since: DateTime<Utc>) -> Result<()>;
 }
 
 /// A close that landed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Closed {
-    /// The group incident this member's close closed with it, its last member
-    /// down.
+    /// The group incident this member's close closed with it: its group's
+    /// rule no longer holds.
     pub group_incident: Option<Uuid>,
 }
 
@@ -137,6 +140,9 @@ pub struct OpenIncident {
     pub recovering_since: Option<DateTime<Utc>>,
     /// Stretches already kept as back up, so a scan does not keep one twice.
     pub recovered: Vec<Recovered>,
+    /// When its monitor came back from a pause or a plan hold; `None` once a
+    /// check has shown the failure since.
+    pub unconfirmed_since: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone)]
@@ -153,6 +159,10 @@ pub struct NewOpenIncident {
     pub regions_down: Vec<String>,
     pub regions_up: Vec<String>,
 }
+
+/// How often the writer scans check results: a failure confirmed just after a
+/// scan opens its incident up to this much later.
+pub const SCAN_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub struct IncidentWriterConfig {
@@ -186,7 +196,7 @@ pub struct IncidentWriterConfig {
 impl Default for IncidentWriterConfig {
     fn default() -> Self {
         Self {
-            tick_interval: Duration::from_secs(30),
+            tick_interval: SCAN_INTERVAL,
             lookback: ChronoDuration::minutes(10),
             flap_threshold: 2,
             max_results_per_tick: 1_000,
@@ -490,6 +500,9 @@ impl IncidentWriter {
                     self.incident_store
                         .set_recovering(org, incident_id, since)
                         .await?;
+                }
+                Action::Confirmed { incident_id, since } => {
+                    self.incident_store.confirm(org, incident_id, since).await?;
                 }
                 Action::Relapsed {
                     incident_id,

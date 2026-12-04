@@ -140,6 +140,12 @@ legend-partial-note = A cor conta uma interrupção parcial a 30% da sua duraç�
 group-other = Outros
 component-uptime-history = histórico de disponibilidade
 component-uptime-history-sr = de { $name }, abre num novo separador
+card-components =
+    { $count ->
+        [one] { $count } componente
+       *[other] { $count } componentes
+    }
+card-show-components = mostrar componentes
 day-strip-label = Histórico diário de estado de { $name }, últimos 90 dias. As teclas de seta mudam de dia.
 day-ago =
     { $days ->

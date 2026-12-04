@@ -454,6 +454,9 @@ pub enum IncidentEventKind {
     GroupDeleted,
     /// A group delete handed this member back to its own channels: a new episode.
     Detached,
+    /// On a member: it failed, or is still down, while its group's rule does
+    /// not hold.
+    GroupWaiting,
 }
 
 impl IncidentEventKind {
@@ -479,6 +482,7 @@ impl IncidentEventKind {
         Self::MemberUp,
         Self::GroupDeleted,
         Self::Detached,
+        Self::GroupWaiting,
     ];
     pub fn as_db_str(self) -> &'static str {
         match self {
@@ -503,6 +507,7 @@ impl IncidentEventKind {
             Self::MemberUp => "member_up",
             Self::GroupDeleted => "group_deleted",
             Self::Detached => "detached",
+            Self::GroupWaiting => "group_waiting",
         }
     }
 
@@ -535,6 +540,7 @@ impl IncidentEventKind {
             "member_up" => Self::MemberUp,
             "group_deleted" => Self::GroupDeleted,
             "detached" => Self::Detached,
+            "group_waiting" => Self::GroupWaiting,
             _ => Self::Note,
         }
     }
@@ -592,6 +598,10 @@ pub enum NotificationReason {
     MemberDown,
     /// The group was deleted and its incident closed with it; not a recovery.
     GroupDeleted,
+    /// A member failed while its group's rule does not hold. A notice, not a
+    /// page: nobody is asked to act.
+    #[serde(rename = "below_rule")]
+    BelowRule,
 }
 
 /// What responders and status page readers are told when a monitor's deletion
@@ -613,6 +623,7 @@ impl NotificationReason {
         Self::MonitorDeleted,
         Self::MemberDown,
         Self::GroupDeleted,
+        Self::BelowRule,
     ];
     pub fn as_db_str(self) -> &'static str {
         match self {
@@ -626,6 +637,7 @@ impl NotificationReason {
             Self::MonitorDeleted => "monitor_deleted",
             Self::MemberDown => "member_down",
             Self::GroupDeleted => "group_deleted",
+            Self::BelowRule => "below_rule",
         }
     }
     /// An incident still running that nobody has been told to stop chasing,
@@ -856,6 +868,11 @@ pub struct IncidentGroupLink {
     /// so it counts toward neither MTTR nor who resolved what.
     #[serde(default)]
     pub closed_by_group_delete: bool,
+    /// When a member incident last started waiting for its group's rule. It
+    /// waits while it is open and part of no group incident; the time stays
+    /// once it closes.
+    #[serde(skip)]
+    pub group_waiting_since: Option<DateTime<Utc>>,
 }
 
 /// The group a group incident is about, as it last was once deleted.
@@ -874,6 +891,11 @@ impl IncidentGroupLink {
 
     pub fn group_name(&self) -> Option<String> {
         self.group.as_ref().map(|g| g.name.clone())
+    }
+
+    /// A member incident, while open, waits below its group's rule.
+    pub fn waits(&self) -> bool {
+        self.group_waiting_since.is_some() && self.group_incident_id.is_none()
     }
 }
 

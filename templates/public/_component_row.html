@@ -1,0 +1,44 @@
+{# One row of the components list: a component, or a monitor group's card,
+   which is drawn as one. Shared so a member reads the same under its
+   heading and folded inside its group's card. #}
+{% macro component_row(c) %}
+                    <div class="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                        <p class="flex min-w-0 items-center gap-2">
+                            <span aria-hidden="true" class="shrink-0 {{ c.status_class }}">{{ c.status_icon }}</span>
+                            <span class="min-w-0 break-words font-medium text-body">{{ c.name }}</span>{% if let Some(note) = c.note %}
+                            <span class="shrink-0 text-xs text-quiet">{{ note }}</span>{% endif %}
+                            {% if let Some(url) = c.detail_url %}
+                            <a href="{{ url }}" target="_blank" rel="noopener" class="public-cmp-link">
+                                <svg class="public-cmp-link__icon h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                                    <path stroke-linecap="round" stroke-linejoin="round" d="M4 12h3l2.5 5 3-10 2.5 5h5"/>
+                                </svg>
+                                {{ tr.t("component-uptime-history") }}
+                                <span class="sr-only">{{ c.detail_label }}</span>
+                            </a>
+                            {% endif %}
+                        </p>
+                        <span class="shrink-0 whitespace-nowrap text-sm font-medium {{ c.status_class }}">{{ c.status_label }}</span>
+                    </div>
+                    {% match c.description %}
+                        {% when Some with (d) %}<p class="mt-0.5 text-pretty text-xs text-quiet">{{ d }}</p>{% when None %}
+                    {% endmatch %}
+                    <div class="day-strip mt-4"
+                         role="group"
+                         aria-label="{{ c.history_label }}">
+                        {% for day in c.history %}
+                        <button type="button"
+                                class="day-cell {{ day.class }}"
+                                data-day-trigger
+                                data-comp="{{ c.id }}"
+                                data-day="{{ day.day_index }}"
+                                aria-haspopup="dialog"
+                                aria-expanded="false"
+                                aria-label="{{ day.aria_label }}"
+                                tabindex="{% if day.day_index == 0 %}0{% else %}-1{% endif %}"></button>
+                        {% endfor %}
+                    </div>
+                    <div class="mt-2 flex items-baseline justify-between gap-x-3 text-[11px] text-quiet">
+                        <span class="shrink-0">{{ tr.t("strip-start") }}</span>
+                        <span class="min-w-0 text-balance text-center"><span class="font-mono text-muted">{{ c.uptime_label }}</span> {{ tr.t("strip-uptime") }} · {{ c.history_summary }}</span>
+                        <span class="shrink-0">{{ tr.t("strip-today") }}</span>
+                    </div>{% endmacro %}

@@ -1071,3 +1071,100 @@ async fn a_group_section_round_trips_over_the_api() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(code(&err), "SECTION_NOT_FOUND");
 }
+
+/// Nothing saves a rule, a notice setting or a way to show members yet, so
+/// none of them is read back and none is taken.
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_rule_a_notice_and_a_display_are_neither_shown_nor_taken() {
+    let Some(api) = Api::new(|_| {}).await else {
+        return;
+    };
+    let group = api.group(json!({ "name": "DNS" })).await;
+    let gid = id(&group);
+    let (_, listed) = api.send("GET", "/api/v1/groups", None).await;
+    let unsaved = [
+        "down_rule",
+        "down_count",
+        "below_rule_notice",
+        "failing_count",
+        "member_display",
+    ];
+    for field in unsaved {
+        assert!(group.get(field).is_none(), "{field} in {group}");
+        assert!(!listed.to_string().contains(field), "{field} in {listed}");
+    }
+    let settings = [
+        json!({ "down_rule": "all" }),
+        json!({ "down_count": 2 }),
+        json!({ "below_rule_notice": false }),
+    ];
+    for setting in settings {
+        let (status, body) = api
+            .send(
+                "PATCH",
+                &format!("/api/v1/groups/{gid}"),
+                Some(setting.clone()),
+            )
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{setting} -> {body}"
+        );
+        let mut new = setting.clone();
+        new["name"] = json!("Other");
+        let (status, body) = api.send("POST", "/api/v1/groups", Some(new)).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{setting} -> {body}"
+        );
+    }
+
+    let slug = common::unique_slug("secinert");
+    let (status, page) = api
+        .send(
+            "POST",
+            "/api/v1/status-pages",
+            Some(json!({ "slug": slug, "name": "Status" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{page}");
+    api.monitor(json!({ "group_id": gid })).await;
+    let path = format!("/api/v1/status-pages/{}/sections", id(&page));
+    let hidden = json!({ "group_id": gid, "member_display": "hidden" });
+    let (status, body) = api.send("POST", &path, Some(hidden)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, section) = api
+        .send("POST", &path, Some(json!({ "group_id": gid })))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{section}");
+    let (status, body) = api
+        .send(
+            "PATCH",
+            &format!("{path}/{}", id(&section)),
+            Some(json!({ "member_display": "collapsed" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (_, sections) = api.send("GET", &path, None).await;
+    for field in unsaved {
+        assert!(
+            !sections.to_string().contains(field),
+            "{field} in {sections}"
+        );
+    }
+
+    let stored: (String, i32, bool, Option<chrono::DateTime<Utc>>, String) = sqlx::query_as(
+        "SELECT g.down_rule, g.down_count, g.below_rule_notice, g.default_rule_since, \
+                s.member_display \
+         FROM monitor_groups g JOIN status_page_sections s ON s.group_id = g.id \
+         WHERE g.id = $1",
+    )
+    .bind(Uuid::parse_str(&gid).unwrap())
+    .fetch_one(&api.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, ("count".into(), 1, true, None, "shown".into()));
+}

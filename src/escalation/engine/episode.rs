@@ -12,8 +12,8 @@ use crate::storage::{Actor, Arming, Attach, ClosingNotice, DueIncident, FanOutKi
 
 use super::rules::{
     DAMPED_TRANSPORT, Damper, FlapState, MAINTENANCE_TRANSPORT, RELEASED_TRANSPORT,
-    UNREACHABLE_TRANSPORT, channel_targets, flap_state, open_episode_active, opening_reason,
-    resolvable_channels,
+    UNREACHABLE_TRANSPORT, channel_targets, flap_state, noticed_channels, open_episode_active,
+    opening_reason, resolvable_channels,
 };
 use super::sweep::{Planned, empty_rung_event};
 
@@ -31,7 +31,9 @@ impl Worker {
     /// escalations and retry failed pages. Runs on a detached task off the rx
     /// loop.
     pub(super) async fn sweep(&self) {
+        self.judge_groups().await;
         self.page_owed().await;
+        self.tell_below_rule_due().await;
         self.send_digests().await;
         self.reconcile_closed().await;
         self.release_held().await;
@@ -349,10 +351,12 @@ impl Worker {
             | NotificationReason::MonitorDeleted
             | NotificationReason::GroupDeleted => Ok(None),
             // Escalation and reminder pages originate from the sweep, never an
-            // inbound signal; a member-down notice from a group's attach.
+            // inbound signal; a member-down notice from a group's attach, and
+            // a notice below the rule from a member that started waiting.
             NotificationReason::Escalated
             | NotificationReason::Reminder
-            | NotificationReason::MemberDown => Ok(None),
+            | NotificationReason::MemberDown
+            | NotificationReason::BelowRule => Ok(None),
             // Silence has no incident row; the silence sweep delivers it.
             NotificationReason::NoData | NotificationReason::DataResumed => Ok(None),
         }
@@ -453,6 +457,16 @@ impl Worker {
                         true => Joined::Opened(group_incident),
                         false => Joined::Into(group_incident),
                     }));
+                }
+                // Below its group's rule: nobody is paged for it, and the
+                // sweep sends its notice once the hold has passed.
+                Attach::Waiting => {
+                    for (kind, message) in events {
+                        self.ops
+                            .append_event(org, incident.id, kind, Actor::System, Some(message))
+                            .await?;
+                    }
+                    return Ok(None);
                 }
                 Attach::Settled => return Ok(None),
                 // Its group was deleted since: it pages on its own.
@@ -909,7 +923,7 @@ impl Worker {
     }
 
     /// Tell every channel paged this episode, and not yet told, that the
-    /// incident ended: `Resolved` for a recovery or a person's resolve,
+    /// incident ended, with any that heard it fail below its group's rule: `Resolved` for a recovery or a person's resolve,
     /// `MonitorDeleted` when its monitor's deletion closed it. `send` false
     /// (a recovery opt-out) still stops a repeating emergency page: an ended
     /// incident must go quiet either way. Each channel is told under `claim`,
@@ -928,14 +942,20 @@ impl Worker {
             return Ok(());
         }
         let rows = self.ops.notifications_for(org, incident.id).await?;
-        let channels: Vec<Uuid> = resolvable_channels(&rows);
+        let mut channels: Vec<Uuid> = resolvable_channels(&rows);
+        for told in noticed_channels(&rows) {
+            if !channels.contains(&told) {
+                channels.push(told);
+            }
+        }
         if channels.is_empty() {
             return Ok(());
         }
         let Some(episode) = self.ops.generation(org, incident.id).await? else {
             return Ok(());
         };
-        let notice = self.notice(incident, monitor_name, reason, None);
+        let note = self.closing_note(org, incident, reason).await?;
+        let notice = self.notice(incident, monitor_name, reason, note);
         let planned = self
             .plan_channels(
                 org,

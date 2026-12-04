@@ -67,6 +67,15 @@ impl IncidentNotice {
             .map(|end| (end - self.started_at).num_minutes().max(0))
     }
 
+    /// How a member below its group's rule is doing. The notice says which,
+    /// because nobody is asked to look.
+    pub fn member_state(&self) -> &'static str {
+        match self.severity {
+            IncidentSeverity::Minor => "degraded",
+            IncidentSeverity::Major | IncidentSeverity::Critical => "down",
+        }
+    }
+
     pub fn open_state(&self) -> &'static str {
         match self.reason {
             NotificationReason::Reopened => "REOPENED",
@@ -158,6 +167,16 @@ impl IncidentNotice {
             NotificationReason::DataResumed => format!(
                 "{label} — monitoring RESUMED, receiving check results again",
                 label = self.label()
+            ),
+            NotificationReason::BelowRule => format!(
+                "{label} is {state}{err}",
+                label = self.label(),
+                state = self.member_state(),
+                err = self
+                    .error_sample
+                    .as_deref()
+                    .map(|e| format!(": {}", truncate_chars(e, MAX_ERROR_CHARS)))
+                    .unwrap_or_default(),
             ),
         }
     }

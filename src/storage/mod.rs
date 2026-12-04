@@ -80,8 +80,8 @@ pub use heartbeats::{
     HeartbeatMonitor, HeartbeatStore, InMemoryHeartbeatStore, PgHeartbeatStore, PingAccepted,
 };
 pub use incident_ops::{
-    Acknowledged, Actor, AppPress, Arming, Attach, ClaimedEscalation, ClosingNotice,
-    DueClosingNotices, DueDigest, DueIncident, EmergencyAck, FanOut, FanOutKind,
+    Acknowledged, Actor, AppPress, Arming, Attach, BelowRule, ClaimedEscalation, ClosingNotice,
+    DueClosingNotices, DueDigest, DueIncident, EmergencyAck, FanOut, FanOutKind, GroupChange,
     InMemoryIncidentOpsStore, IncidentOpsFilter, IncidentOpsStore, IncidentSort, LifecycleOutcome,
     MEMBER_NOTICE_WINDOW_SECS, OwedPage, PendingNotification, PgIncidentOpsStore,
     QUEUED_TAKEOVER_SECS, auto_resolve_in_tx,

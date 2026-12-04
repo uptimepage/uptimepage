@@ -5,12 +5,13 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use crate::domain::{
-    EscalationPolicy, EscalationTargetType, NotificationReason, NotificationStatus, OpsIncident,
-    OrgId, UserId,
+    EscalationPolicy, EscalationTargetType, IncidentSeverity, IncidentUrgency, NotificationReason,
+    NotificationStatus, OpsIncident, OrgId, UserId, members_note, still_down_note,
 };
 use crate::error::Result;
 use crate::notifier::event::IncidentNotice;
 use crate::notifier::{EmailAlert, build_notifier, notify_following_moves};
+use crate::storage::BelowRule;
 
 use super::Worker;
 use super::rules::{PageTarget, Standing, log_error_snippet, push_target, retry_after_hint};
@@ -67,6 +68,7 @@ fn standing(incident: &crate::domain::OpsIncident) -> Standing {
     Standing {
         state: incident.state,
         recovering: incident.recovering_since.is_some(),
+        waiting: incident.ended_at.is_none() && incident.group.waits(),
     }
 }
 
@@ -109,12 +111,11 @@ impl Worker {
                 return Ok(Rebuilt::Gone);
             };
             let members = self.ops.notice_members(org, notification_id).await?;
-            let notice = self.notice(
-                &incident,
-                incident.group.group_name(),
-                reason,
-                crate::domain::members_note(reason, &members),
-            );
+            let note = match members_note(reason, &members) {
+                Some(note) => Some(note),
+                None => self.closing_note(org, &incident, reason).await?,
+            };
+            let notice = self.notice(&incident, incident.group.group_name(), reason, note);
             return Ok(Rebuilt::Ready(Box::new((
                 notice,
                 channel,
@@ -161,12 +162,59 @@ impl Worker {
         let Some(channel) = self.channels.get(org, channel_id).await? else {
             return Ok(Rebuilt::Gone);
         };
-        let notice = self.notice(&incident, Some(target.name.clone()), reason, None);
+        // One that no longer waits is dropped as stale, whatever it says.
+        let below = match reason {
+            NotificationReason::BelowRule => self.ops.below_rule(org, incident_id).await?,
+            _ => None,
+        };
+        let notice = match below {
+            Some(below) => self.below_rule_notice(&incident, target.name.clone(), &below),
+            None => self.notice(&incident, Some(target.name.clone()), reason, None),
+        };
         Ok(Rebuilt::Ready(Box::new((
             notice,
             channel,
             standing(&incident),
         ))))
+    }
+
+    /// What the notice of an ended incident adds: for a group incident whose
+    /// rule stopped holding, the members still down.
+    pub(super) async fn closing_note(
+        &self,
+        org: OrgId,
+        incident: &OpsIncident,
+        reason: NotificationReason,
+    ) -> Result<Option<String>> {
+        if incident.origin != crate::domain::IncidentOrigin::Group
+            || reason != NotificationReason::Resolved
+        {
+            return Ok(None);
+        }
+        let still_down = self.ops.still_down_at_close(org, incident.id).await?;
+        Ok(still_down_note(&still_down))
+    }
+
+    /// What a member failing below its group's rule tells the group's
+    /// channels: its own state, how the group stands, and nothing to act on.
+    pub(super) fn below_rule_notice(
+        &self,
+        incident: &OpsIncident,
+        monitor_name: String,
+        below: &BelowRule,
+    ) -> IncidentNotice {
+        let note = format!("{} holds: {}.", below.group_name, below.standing);
+        let mut notice = self.notice(
+            incident,
+            Some(monitor_name),
+            NotificationReason::BelowRule,
+            Some(note),
+        );
+        notice.urgency = IncidentUrgency::Low;
+        if below.degraded {
+            notice.severity = IncidentSeverity::Minor;
+        }
+        notice
     }
 
     pub(super) async fn deliver(

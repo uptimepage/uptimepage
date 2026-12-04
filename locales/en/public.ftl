@@ -140,6 +140,12 @@ legend-partial-note = Colour counts a partial outage at 30% of its length, and d
 group-other = Other
 component-uptime-history = uptime history
 component-uptime-history-sr = for { $name }, opens in a new tab
+card-components =
+    { $count ->
+        [one] { $count } component
+       *[other] { $count } components
+    }
+card-show-components = show components
 day-strip-label = Daily status history for { $name }, last 90 days. Arrow keys navigate days.
 day-ago = { $days } days ago
 strip-start = 90 days ago

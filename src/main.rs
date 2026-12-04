@@ -409,11 +409,12 @@ async fn main() -> Result<()> {
         cipher.clone(),
     ));
     let public_cache = PageCache::new(&cfg.public_status);
-    let public_source: Arc<dyn PublicSource> = Arc::new(OrgPublicSource::new(
+    let page_source = Arc::new(OrgPublicSource::new(
         aggregator,
         public_cache,
         pg_pool.clone(),
     ));
+    let public_source: Arc<dyn PublicSource> = page_source.clone();
 
     let pg_pool_for_stores = pg_pool.clone();
     // Governed like the scheduler: the writer sizes its lookback from the
@@ -748,6 +749,7 @@ async fn main() -> Result<()> {
             pg_pool_for_stores.clone(),
             email_sender.clone(),
             outbound_http.clone(),
+            page_source,
             SubscriberDispatchConfig::new(
                 uptimepage::public_status::subscriber_notice::PageLinks {
                     base_domain: cfg.public_status.base_domain.clone(),

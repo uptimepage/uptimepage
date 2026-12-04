@@ -5,7 +5,6 @@
 //! ClickHouse, and so the handler code never reaches across into private
 //! storage types.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -15,21 +14,21 @@ use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
 use crate::domain::{
-    ComponentHistoryResponse, IncidentSeverity, IncidentStatusPhase, Locale, OrgId, PageRef,
-    Paused, PublicIncident, PublicIncidentUpdate, PublicMaintenance, PublicMaintenanceList,
-    PublicStatusPage, Recovered,
+    ComponentHistoryResponse, IncidentStatusPhase, Locale, OrgId, PageRef, PublicIncident,
+    PublicMaintenance, PublicMaintenanceList, PublicStatusPage,
 };
 use crate::error::public::PublicAppError;
 use crate::i18n::Tr;
 use crate::pagination::cursor::HistoryCursor;
 use crate::pagination::page::CursorPage;
 
-use super::aggregator::{OrgAggregator, kept_component_name, on_page};
+use super::aggregator::{IncidentRow, OrgAggregator, kept_component_name, on_page};
 use super::cache::{HistoryMarker, PageCache, PageCacheError, PageData};
 use super::history::{WindowQuery, page_windows};
+use super::roster::{PageRoster, RuleState};
+use super::subscriber_planner::RuledSections;
 use super::urls::PagePaths;
 use super::xml::xml_escape;
-use crate::domain::stored_incident_impact;
 
 #[derive(Debug, Clone, Copy)]
 pub struct IncidentListQuery {
@@ -222,8 +221,6 @@ impl PublicSource for OrgPublicSource {
         id: Uuid,
     ) -> Result<PublicIncident, PublicAppError> {
         let data = self.cached(page).await?;
-        let names = data.component_names.clone();
-        let component_ids: Vec<Uuid> = names.keys().copied().collect();
         let row: Option<IncidentRow> = sqlx::query_as::<_, IncidentRow>(&format!(
             r#"SELECT i.id, i.target_id,
                       i.started_at, i.ended_at, i.severity, i.status_at_start,
@@ -241,7 +238,7 @@ impl PublicSource for OrgPublicSource {
         ))
         .bind(id)
         .bind(page.org.0)
-        .bind(&component_ids)
+        .bind(data.roster.ids())
         .bind(page.page.0)
         .fetch_optional(&self.pg)
         .await
@@ -250,7 +247,13 @@ impl PublicSource for OrgPublicSource {
 
         let row = row.ok_or(PublicAppError::NotFound)?;
         let tr = Tr::new(data.settings.locale);
-        let mut hydrated = self.hydrate(page.org, vec![row], &names, tr).await?;
+        let older = self
+            .aggregator
+            .roster_back_to(page.org, &data.roster, &row)
+            .await
+            .map_err(internal)?;
+        let roster = older.as_ref().unwrap_or(&data.roster);
+        let mut hydrated = self.hydrate(page.org, vec![row], roster, tr).await?;
         let mut incident = hydrated.pop().ok_or(PublicAppError::NotFound)?;
         incident.postmortem = self.published_postmortem(page.org, id).await?;
         Ok(incident)
@@ -270,21 +273,13 @@ impl PublicSource for OrgPublicSource {
         q: MaintenanceListQuery,
     ) -> Result<CursorPage<PublicMaintenance>, PublicAppError> {
         let data = self.cached(page).await?;
-        let components: Vec<Uuid> = data
-            .page
-            .groups
-            .iter()
-            .flat_map(|g| &g.components)
-            .map(|c| c.id)
-            .collect();
         let now = Utc::now();
         let limit = q.limit.clamp(1, 100) as usize;
         let mut windows = page_windows(
             &self.pg,
             page.org,
             page.page.0,
-            &components,
-            &data.component_names,
+            &data.roster,
             WindowQuery {
                 now,
                 since: now - ChronoDuration::days(self.rss_lookback_days as i64),
@@ -338,9 +333,6 @@ impl OrgPublicSource {
         page: PageRef,
         q: IncidentListQuery,
     ) -> Result<CursorPage<PublicIncident>, PublicAppError> {
-        let names = data.component_names.clone();
-        let component_ids: Vec<Uuid> = names.keys().copied().collect();
-
         let since = Utc::now() - ChronoDuration::days(self.rss_lookback_days as i64);
         let limit = q.limit.clamp(1, 100) as i64;
         let ongoing_only = q.ongoing_only;
@@ -378,7 +370,7 @@ impl OrgPublicSource {
         .bind(cursor_id)
         .bind(page.org.0)
         .bind(fetch)
-        .bind(&component_ids)
+        .bind(data.roster.ids())
         .bind(page.page.0)
         .fetch_all(&self.pg)
         .await
@@ -403,7 +395,7 @@ impl OrgPublicSource {
         };
 
         let tr = Tr::new(data.settings.locale);
-        let incidents = self.hydrate(page.org, kept, &names, tr).await?;
+        let incidents = self.hydrate(page.org, kept, &data.roster, tr).await?;
         Ok(CursorPage::new(incidents, next_cursor))
     }
 
@@ -411,80 +403,15 @@ impl OrgPublicSource {
         &self,
         org: OrgId,
         rows: Vec<IncidentRow>,
-        names: &HashMap<Uuid, String>,
+        roster: &PageRoster,
         tr: Tr,
     ) -> Result<Vec<PublicIncident>, PublicAppError> {
-        if rows.is_empty() {
-            return Ok(Vec::new());
-        }
-        let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
-        let updates: Vec<UpdateRow> = sqlx::query_as::<_, UpdateRow>(
-            r#"SELECT incident_id, posted_at, phase, message, generated
-               FROM incident_updates
-               WHERE incident_id = ANY($1) AND org_id = $2
-               ORDER BY incident_id, posted_at ASC"#,
-        )
-        .bind(&ids)
-        .bind(org.0)
-        .fetch_all(&self.pg)
-        .await
-        .context("public list incident updates")
-        .map_err(PublicAppError::Internal)?;
-
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                let component_name = r
-                    .target_id
-                    .and_then(|t| names.get(&t).cloned())
-                    .or_else(|| r.kept_component_name.clone())
-                    .unwrap_or_default();
-                let mut my_updates: Vec<PublicIncidentUpdate> = updates
-                    .iter()
-                    .filter(|u| u.incident_id == r.id)
-                    .map(|u| PublicIncidentUpdate {
-                        posted_at: u.posted_at,
-                        phase: IncidentStatusPhase::from_db_str(&u.phase),
-                        message: tr.update_message(&u.message, u.generated),
-                        generated: u.generated,
-                    })
-                    .collect();
-                my_updates.sort_by_key(|u| u.posted_at);
-                let status_phase = my_updates
-                    .last()
-                    .map(|u| u.phase)
-                    .unwrap_or(IncidentStatusPhase::Investigating);
-                let title = r
-                    .public_title
-                    .clone()
-                    .unwrap_or_else(|| tr.auto_incident_title(&component_name, &r.status_at_start));
-                let severity = IncidentSeverity::from_db_str(&r.severity);
-                let recovering = r.ended_at.is_none() && r.recovering_since.is_some();
-                PublicIncident {
-                    id: r.id,
-                    // A monitor that left the page is not one of its components.
-                    component_id: r.target_id.filter(|t| names.contains_key(t)),
-                    component_name,
-                    title,
-                    description: PublicIncident::stored_description(r.public_description),
-                    started_at: r.started_at,
-                    ended_at: r.ended_at,
-                    severity,
-                    impact: stored_incident_impact(
-                        &r.origin,
-                        severity,
-                        &r.status_at_start,
-                        r.regions_up.as_deref(),
-                    ),
-                    status_phase: status_phase.shown(recovering),
-                    updates: my_updates,
-                    recovered: Recovered::paired(r.recovered_from, r.recovered_until),
-                    paused: Paused::stored(r.paused_from, r.paused_until, r.paused_since),
-                    recovering,
-                    postmortem: None,
-                }
-            })
-            .collect())
+        let loaded = self
+            .aggregator
+            .with_updates(org, rows)
+            .await
+            .map_err(internal)?;
+        Ok(loaded.read_on(roster, tr, Utc::now()))
     }
 
     /// Published postmortem for one incident, if the operator has published it.
@@ -540,34 +467,8 @@ struct PostmortemRow {
     published_at: DateTime<Utc>,
 }
 
-#[derive(FromRow)]
-struct IncidentRow {
-    id: Uuid,
-    target_id: Option<Uuid>,
-    started_at: DateTime<Utc>,
-    ended_at: Option<DateTime<Utc>>,
-    severity: String,
-    status_at_start: String,
-    origin: String,
-    regions_up: Option<Vec<String>>,
-    recovered_from: Vec<DateTime<Utc>>,
-    recovered_until: Vec<DateTime<Utc>>,
-    paused_from: Vec<DateTime<Utc>>,
-    paused_until: Vec<DateTime<Utc>>,
-    paused_since: Option<DateTime<Utc>>,
-    recovering_since: Option<DateTime<Utc>>,
-    public_title: Option<String>,
-    public_description: Option<String>,
-    kept_component_name: Option<String>,
-}
-
-#[derive(FromRow)]
-struct UpdateRow {
-    incident_id: Uuid,
-    posted_at: DateTime<Utc>,
-    phase: String,
-    message: String,
-    generated: bool,
+fn internal(e: crate::error::AppError) -> PublicAppError {
+    PublicAppError::Internal(e.into())
 }
 
 /// Where a feed's links point. The channel link is the page a reader lands on
@@ -654,6 +555,22 @@ fn phase_id(p: IncidentStatusPhase) -> &'static str {
 pub struct NoopPublicSource;
 
 #[async_trait]
+impl RuledSections for OrgPublicSource {
+    async fn rule_states(&self, page: PageRef) -> anyhow::Result<(DateTime<Utc>, Vec<RuleState>)> {
+        let data = self.cached(page).await?;
+        Ok((data.page.generated_at, data.roster.rule_states().to_vec()))
+    }
+}
+
+/// No page has a section to read.
+#[async_trait]
+impl RuledSections for NoopPublicSource {
+    async fn rule_states(&self, _page: PageRef) -> anyhow::Result<(DateTime<Utc>, Vec<RuleState>)> {
+        Ok((Utc::now(), Vec::new()))
+    }
+}
+
+#[async_trait]
 impl PublicSource for NoopPublicSource {
     async fn page(&self, _page: PageRef) -> Result<Arc<PublicStatusPage>, PublicAppError> {
         Ok(Arc::new(PublicStatusPage {
@@ -726,6 +643,7 @@ impl PublicSource for NoopPublicSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::PublicIncidentUpdate;
 
     /// A tenant host serves the page at its root, so both links share an origin.
     fn links(origin: &str) -> FeedLinks<'_> {
@@ -763,6 +681,7 @@ mod tests {
         PublicIncident {
             id: Uuid::from_u128(id),
             component_id: Some(Uuid::nil()),
+            monitor: Some(Uuid::nil()),
             component_name: "Edge".into(),
             title: "Edge proxy 5xx".into(),
             description: None,
@@ -776,6 +695,7 @@ mod tests {
             recovered: Vec::new(),
             paused: Default::default(),
             recovering: false,
+            automatic: false,
         }
     }
 

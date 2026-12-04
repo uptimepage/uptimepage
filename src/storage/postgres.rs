@@ -395,7 +395,8 @@ async fn mark_incident_pauses(
 ) -> Result<()> {
     let sql = if enabled {
         "UPDATE incidents SET paused_from = array_append(paused_from, paused_since), \
-                paused_until = array_append(paused_until, clock_timestamp()), paused_since = NULL \
+                paused_until = array_append(paused_until, clock_timestamp()), paused_since = NULL, \
+                unconfirmed_since = CASE WHEN ended_at IS NULL THEN clock_timestamp() END \
          WHERE org_id = $1 AND target_id = ANY($2) AND paused_since IS NOT NULL"
     } else {
         "UPDATE incidents SET paused_since = clock_timestamp() \
@@ -485,7 +486,8 @@ async fn lock_account_for_delete(
 /// its absence. A reopen that already holds its incident commits before the
 /// close below reads it, so the close sees it open and closes it. A member of a
 /// group incident leaves it with the delete, owing no notice of its own; the
-/// last one down closes the group incident as deleted, not recovered.
+/// one whose leaving takes the group below its rule closes the group incident
+/// as deleted, not recovered.
 async fn close_incidents_of_deleted_targets(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     org: OrgId,
@@ -511,17 +513,17 @@ async fn close_incidents_of_deleted_targets(
         .execute(&mut **tx)
         .await
         .context("delete target: lock")?;
-    let members: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT id, group_incident_id FROM incidents \
+    let members: Vec<(Uuid, Uuid, Option<Uuid>)> = sqlx::query_as(
+        "SELECT id, routed_group_id, group_incident_id FROM incidents \
          WHERE org_id = $2 AND target_id = ANY($1) AND ended_at IS NULL \
-           AND group_incident_id IS NOT NULL ORDER BY group_incident_id, id",
+           AND routed_group_id IS NOT NULL ORDER BY group_incident_id, id",
     )
     .bind(ids)
     .bind(org.0)
     .fetch_all(&mut **tx)
     .await
-    .context("delete target: attached members")?;
-    let mut group_incidents: Vec<Uuid> = members.iter().map(|(_, g)| *g).collect();
+    .context("delete target: routed members")?;
+    let mut group_incidents: Vec<Uuid> = members.iter().filter_map(|(_, _, g)| *g).collect();
     group_incidents.dedup();
     for group_incident in &group_incidents {
         advisory_xact_lock(
@@ -578,6 +580,7 @@ async fn close_incidents_of_deleted_targets(
                    next_escalation_at = NULL,
                    closed_by_monitor_delete = true,
                    closing_notice_at = CASE WHEN group_incident_id IS NULL THEN now() END,
+                   below_rule_owed_at = NULL,
                    resolved_at = now(),
                    updated_at = now()
                WHERE org_id = $2 AND ended_at IS NULL
@@ -606,7 +609,7 @@ async fn close_incidents_of_deleted_targets(
                WHERE {ever_public}
            ), pinned AS (
                INSERT INTO incident_status_pages (org_id, incident_id, status_page_id, component_name)
-               SELECT $2, s.id, c.status_page_id, COALESCE(NULLIF(c.public_name, ''), t.name)
+               SELECT $2, s.id, c.status_page_id, {public_name}
                FROM shown s
                JOIN status_page_components c ON c.org_id = $2 AND c.target_id = s.target_id
                JOIN targets t ON t.id = s.target_id AND t.org_id = $2
@@ -614,8 +617,7 @@ async fn close_incidents_of_deleted_targets(
            ), leaving AS (
                -- The windows lose this monitor when it is deleted; the pages
                -- that showed a started one keep it in their history.
-               SELECT c.status_page_id, c.target_id,
-                      COALESCE(NULLIF(c.public_name, ''), t.name) AS name
+               SELECT c.status_page_id, c.target_id, {public_name} AS name
                FROM status_page_components c
                JOIN targets t ON t.id = c.target_id AND t.org_id = $2
                WHERE c.org_id = $2 AND c.target_id = ANY($1)
@@ -634,6 +636,7 @@ async fn close_incidents_of_deleted_targets(
            SELECT count(*) FROM closed"#,
         ever_public = crate::storage::incidents::ever_public_sql("o", "$2"),
         keep_windows = crate::storage::maintenance::keep_started_windows_sql("leaving", "$2", None),
+        public_name = crate::storage::status_pages::public_name_sql("c", "t"),
     ))
     .bind(ids)
     .bind(org.0)
@@ -643,13 +646,14 @@ async fn close_incidents_of_deleted_targets(
     .fetch_one(&mut **tx)
     .await
     .context("delete target: close incidents")?;
-    for (member, group_incident) in members {
+    for (member, group, _) in members {
         crate::storage::group_incidents::member_closed(
             tx,
             org,
-            group_incident,
+            group,
             member,
             crate::storage::group_incidents::MemberLeft::Deleted(actor),
+            ids,
         )
         .await?;
     }

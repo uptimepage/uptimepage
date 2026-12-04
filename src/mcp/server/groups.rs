@@ -238,6 +238,8 @@ mod tests {
             id: Uuid::now_v7(),
             name: "DNS".into(),
             alert_as_one: false,
+            rule: Default::default(),
+            below_rule_notice: true,
             alerts: TargetAlerts::default(),
             renotify_interval_secs: 3600,
             alert_again: true,
@@ -277,6 +279,17 @@ mod tests {
             changes.iter().map(|c| c.field.as_str()).collect::<Vec<_>>(),
             ["alert_as_one"]
         );
+    }
+
+    #[test]
+    fn a_rule_and_its_notice_are_not_arguments() {
+        for field in ["down_rule", "down_count", "below_rule_notice"] {
+            let args = serde_json::json!({ "id": Uuid::nil().to_string(), field: 1 });
+            assert!(
+                serde_json::from_value::<UpdateMonitorGroupArgs>(args).is_err(),
+                "{field}"
+            );
+        }
     }
 
     #[test]

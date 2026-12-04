@@ -6,6 +6,7 @@
    top-level node of the response and removes only the target. -#}
 {%- import "public/_incident_chips.html" as chips -%}
 {%- import "public/_past_incidents.html" as past -%}
+{%- import "public/_component_row.html" as row -%}
 <div id="status-region"
      hx-get="{{ view.poll_url }}"
      hx-trigger="every 30s, sm:poll-resume from:body"
@@ -153,6 +154,25 @@
         </ul>
 
         {% for group in view.groups %}
+        {%- if let Some(card) = group.card %}
+        <section aria-label="{{ group.heading }}" class="space-y-3">
+            <ul class="public-callout public-callout--neutral divide-y divide-[color:var(--theme-line)] overflow-hidden p-0">
+                <li class="p-5">{% call row::component_row(card) %}{% endcall %}
+                    {% if !group.components.is_empty() %}
+                    <details class="past-earlier card-members" id="members-{{ card.id }}" data-keep-open>
+                        <summary class="past-earlier__summary">{{ tr.t("card-show-components") }}</summary>
+                        <ul>
+                            {% for c in group.components %}
+                            <li>{% call row::component_row(c) %}{% endcall %}
+                            </li>
+                            {% endfor %}
+                        </ul>
+                    </details>
+                    {% endif %}
+                </li>
+            </ul>
+        </section>
+        {%- else %}
         <section aria-labelledby="group-{{ loop.index }}-heading" class="space-y-3">
             {% if let Some((label, class)) = group.status %}
             <div class="flex flex-wrap items-baseline justify-between gap-3">
@@ -166,50 +186,12 @@
             {% endif %}
             <ul class="public-callout public-callout--neutral divide-y divide-[color:var(--theme-line)] overflow-hidden p-0">
                 {% for c in group.components %}
-                <li class="p-5">
-                    <div class="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-                        <p class="flex min-w-0 items-center gap-2">
-                            <span aria-hidden="true" class="shrink-0 {{ c.status_class }}">{{ c.status_icon }}</span>
-                            <span class="min-w-0 break-words font-medium text-body">{{ c.name }}</span>
-                            {% if let Some(url) = c.detail_url %}
-                            <a href="{{ url }}" target="_blank" rel="noopener" class="public-cmp-link">
-                                <svg class="public-cmp-link__icon h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
-                                    <path stroke-linecap="round" stroke-linejoin="round" d="M4 12h3l2.5 5 3-10 2.5 5h5"/>
-                                </svg>
-                                {{ tr.t("component-uptime-history") }}
-                                <span class="sr-only">{{ c.detail_label }}</span>
-                            </a>
-                            {% endif %}
-                        </p>
-                        <span class="shrink-0 whitespace-nowrap text-sm font-medium {{ c.status_class }}">{{ c.status_label }}</span>
-                    </div>
-                    {% match c.description %}
-                        {% when Some with (d) %}<p class="mt-0.5 text-pretty text-xs text-quiet">{{ d }}</p>{% when None %}
-                    {% endmatch %}
-                    <div class="day-strip mt-4"
-                         role="group"
-                         aria-label="{{ c.history_label }}">
-                        {% for day in c.history %}
-                        <button type="button"
-                                class="day-cell {{ day.class }}"
-                                data-day-trigger
-                                data-comp="{{ c.id }}"
-                                data-day="{{ day.day_index }}"
-                                aria-haspopup="dialog"
-                                aria-expanded="false"
-                                aria-label="{{ day.aria_label }}"
-                                tabindex="{% if day.day_index == 0 %}0{% else %}-1{% endif %}"></button>
-                        {% endfor %}
-                    </div>
-                    <div class="mt-2 flex items-baseline justify-between gap-x-3 text-[11px] text-quiet">
-                        <span class="shrink-0">{{ tr.t("strip-start") }}</span>
-                        <span class="min-w-0 text-balance text-center"><span class="font-mono text-muted">{{ c.uptime_label }}</span> {{ tr.t("strip-uptime") }} · {{ c.history_summary }}</span>
-                        <span class="shrink-0">{{ tr.t("strip-today") }}</span>
-                    </div>
+                <li class="p-5">{% call row::component_row(c) %}{% endcall %}
                 </li>
                 {% endfor %}
             </ul>
         </section>
+        {%- endif %}
         {% endfor %}
     {% else %}
         <section class="public-callout public-callout--neutral p-8 text-center text-sm text-quiet">

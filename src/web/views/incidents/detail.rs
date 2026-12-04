@@ -227,6 +227,7 @@ fn event_kind_label(e: &IncidentEvent) -> &'static str {
         MemberUp => "member up",
         GroupDeleted => "group deleted",
         Detached => "left the group",
+        GroupWaiting => "below the group's rule",
     }
 }
 

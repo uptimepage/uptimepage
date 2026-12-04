@@ -142,8 +142,8 @@ pub trait StatusPageStore: Send + Sync {
     async fn published_target_ids(&self, org: OrgId) -> Result<HashSet<Uuid>>;
 
     /// The live page that shows `share` as a component's detail link: ticked,
-    /// on an enabled page the plan still covers. `None` for a link minted from
-    /// the monitor itself.
+    /// on an enabled page the plan still covers, in no section that hides its
+    /// members. `None` for a link minted from the monitor itself.
     async fn page_for_share(&self, org: OrgId, share: MonitorShareId)
     -> Result<Option<StatusPage>>;
 }
@@ -221,6 +221,40 @@ const PAGE_COLUMNS: &str = "id, org_id, slug::text AS slug, name, enabled, \
 pub(crate) const SECTION_JOIN: &str = "LEFT JOIN status_page_sections sec \
      ON sec.status_page_id = spc.status_page_id AND sec.org_id = spc.org_id \
      AND sec.group_id = t.group_id";
+
+/// The name a page gives a monitor in public, for a query that aliases the
+/// page row `row` and its monitor `target`: the row's own, or its section's
+/// heading when the section hides its members. NULL when either is missing.
+pub(crate) fn public_name_sql(row: &str, target: &str) -> String {
+    public_name_under_sql(row, target, &format!("{target}.group_id"))
+}
+
+/// [`public_name_sql`] for a monitor shown under `group`, an expression, which
+/// a monitor that has just left its group is no longer in.
+pub(crate) fn public_name_under_sql(row: &str, target: &str, group: &str) -> String {
+    format!(
+        "COALESCE((SELECT COALESCE(hs.heading, hg.name) \
+                   FROM status_page_sections hs \
+                   JOIN monitor_groups hg ON hg.id = hs.group_id AND hg.org_id = hs.org_id \
+                   WHERE hs.status_page_id = {row}.status_page_id \
+                     AND hs.org_id = {target}.org_id AND hs.group_id = {group} \
+                     AND hs.member_display = 'hidden'), \
+                  NULLIF({row}.public_name, ''), {target}.name)"
+    )
+}
+
+/// Whether the page row `row` is in a section that hides its members, which
+/// takes it off the page as a component of its own.
+pub(crate) fn hidden_row_sql(row: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM targets ht \
+                 JOIN status_page_sections hs \
+                   ON hs.group_id = ht.group_id AND hs.org_id = ht.org_id \
+                 WHERE ht.id = {row}.target_id AND ht.org_id = {row}.org_id \
+                   AND hs.status_page_id = {row}.status_page_id \
+                   AND hs.member_display = 'hidden')"
+    )
+}
 
 /// Groups render contiguously, placed by their earliest component. A row is
 /// grouped by its section, else by its heading text, so two groups that share
@@ -647,9 +681,13 @@ impl StatusPageStore for PgStatusPageStore {
                  or remove the section",
             ));
         }
-        let removed =
-            crate::storage::page_sections::delete_rows(&mut tx, org, &[(page.0, target_id)], actor)
-                .await?;
+        let removed = crate::storage::page_sections::delete_rows(
+            &mut tx,
+            org,
+            &[(page.0, target_id).into()],
+            actor,
+        )
+        .await?;
         if !removed.is_empty() {
             crate::storage::orgs::record_audit_tx(
                 &mut tx,
@@ -776,8 +814,10 @@ impl StatusPageStore for PgStatusPageStore {
              WHERE org_id = $1 AND enabled AND plan_hold_at IS NULL \
                AND EXISTS (SELECT 1 FROM status_page_components spc \
                            WHERE spc.status_page_id = status_pages.id AND spc.org_id = $1 \
-                             AND spc.share_id = $2 AND spc.detail_link_enabled) \
-             LIMIT 1"
+                             AND spc.share_id = $2 AND spc.detail_link_enabled \
+                             AND NOT {hidden}) \
+             LIMIT 1",
+            hidden = hidden_row_sql("spc"),
         ))
         .bind(org.0)
         .bind(share.0)

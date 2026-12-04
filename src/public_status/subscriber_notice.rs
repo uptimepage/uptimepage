@@ -93,7 +93,10 @@ pub struct PageSnapshot {
 pub struct ComponentSnapshot {
     pub name: String,
     pub title: String,
-    pub incident_id: Uuid,
+    /// `None` for a section told as one component: it has no incident of its
+    /// own, and its mail links the page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incident_id: Option<Uuid>,
     pub degraded: bool,
     pub started_at: DateTime<Utc>,
     pub ended_at: Option<DateTime<Utc>>,
@@ -209,7 +212,9 @@ impl NoticePayload {
                     .map(|c| OutageComponent {
                         name: c.name.clone(),
                         title: c.title.clone(),
-                        incident_url: self.incident_url(c.incident_id),
+                        incident_url: c
+                            .incident_id
+                            .map_or_else(|| self.page.url.clone(), |id| self.incident_url(id)),
                         degraded: c.degraded,
                         started_at: c.started_at,
                         ended_at: c.ended_at,
@@ -362,7 +367,7 @@ mod tests {
                 components: vec![ComponentSnapshot {
                     name: "API".into(),
                     title: "API down".into(),
-                    incident_id: Uuid::nil(),
+                    incident_id: Some(Uuid::nil()),
                     degraded: false,
                     started_at: Utc::now(),
                     ended_at: None,
@@ -373,6 +378,50 @@ mod tests {
         assert_eq!(json["type"], "outage");
         let back: NoticePayload = serde_json::from_value(json).unwrap();
         assert_eq!(back, payload);
+    }
+
+    #[test]
+    fn a_section_told_as_one_component_links_the_page() {
+        let component = |incident_id| ComponentSnapshot {
+            name: "DNS".into(),
+            title: "DNS down".into(),
+            incident_id,
+            degraded: false,
+            started_at: Utc::now(),
+            ended_at: None,
+        };
+        let payload = NoticePayload {
+            page: page(),
+            body: NoticeBody::Outage {
+                resolved: false,
+                components: vec![component(None), component(Some(Uuid::nil()))],
+            },
+        };
+        let json = serde_json::to_value(&payload).unwrap();
+        assert!(json["components"][0].get("incident_id").is_none());
+        assert_eq!(
+            json["components"][1]["incident_id"],
+            Uuid::nil().to_string()
+        );
+        let stored: NoticePayload = serde_json::from_value(json).unwrap();
+        assert_eq!(stored, payload, "a retry reads the notice it stored");
+
+        let mail = stored.email(
+            EmailAddress::new("status@example.com", "Status"),
+            "a@example.com",
+            "https://u".into(),
+        );
+        let EmailTemplate::SubscriberOutage(outage) = mail.template else {
+            panic!("an outage mail");
+        };
+        assert_eq!(
+            outage.components[0].incident_url,
+            "https://acme.example.com"
+        );
+        assert_eq!(
+            outage.components[1].incident_url,
+            format!("https://acme.example.com/status/incidents/{}", Uuid::nil())
+        );
     }
 
     #[test]
@@ -431,7 +480,7 @@ mod tests {
                 components: vec![ComponentSnapshot {
                     name: "API".into(),
                     title: "API errors".into(),
-                    incident_id,
+                    incident_id: Some(incident_id),
                     degraded: false,
                     started_at: now,
                     ended_at: None,

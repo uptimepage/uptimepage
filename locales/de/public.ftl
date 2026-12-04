@@ -140,6 +140,12 @@ legend-partial-note = Die Farbe zählt einen Teilausfall mit 30 % seiner Dauer u
 group-other = Sonstige
 component-uptime-history = Verfügbarkeitsverlauf
 component-uptime-history-sr = für { $name }, öffnet in neuem Tab
+card-components =
+    { $count ->
+        [one] { $count } Komponente
+       *[other] { $count } Komponenten
+    }
+card-show-components = Komponenten anzeigen
 day-strip-label = Täglicher Statusverlauf für { $name }, letzte 90 Tage. Mit den Pfeiltasten zwischen den Tagen wechseln.
 day-ago =
     { $days ->

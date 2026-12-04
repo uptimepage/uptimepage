@@ -137,6 +137,9 @@ struct Worker {
     /// True while a sweep task is in flight, so overlapping ticks skip rather
     /// than stack a second sweep on top of a slow one.
     sweeping: AtomicBool,
+    /// The last group the judgement sweep reached when more were due than one
+    /// tick takes; the next tick goes on from it.
+    judged_up_to: parking_lot::Mutex<Option<(OrgId, Uuid)>>,
     /// Sharded per-incident locks; `page()` holds one for the incident it
     /// touches so concurrent signal + sweep tasks serialise per incident.
     page_locks: Vec<Mutex<()>>,
@@ -199,6 +202,7 @@ impl EscalationEngine {
                 central_whatsapp,
                 email,
                 sweeping: AtomicBool::new(false),
+                judged_up_to: parking_lot::Mutex::new(None),
                 page_locks: (0..PAGE_LOCK_SHARDS).map(|_| Mutex::new(())).collect(),
                 on_call_cache: Cache::builder()
                     .max_capacity(10_000)

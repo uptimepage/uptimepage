@@ -152,6 +152,15 @@ impl SlackNotifier {
                 format!("*{label}* — NO DATA: monitoring interrupted{link}")
             }
             NotificationReason::DataResumed => format!("*{label}* — monitoring RESUMED{link}"),
+            NotificationReason::BelowRule => format!(
+                "*{label}* is {state}, below its group's alert rule{err}{link}",
+                state = n.member_state(),
+                err = card
+                    .error
+                    .as_deref()
+                    .map(|e| format!(": {}", escape(e)))
+                    .unwrap_or_default(),
+            ),
         }
     }
 }

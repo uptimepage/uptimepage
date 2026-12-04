@@ -21,7 +21,9 @@ use crate::domain::{
 };
 use crate::error::Result;
 use crate::storage::admin::NOT_HELD_PREDICATE;
-use crate::storage::group_incidents::{GroupLock, lock_group_of};
+use crate::storage::group_incidents::{
+    self, BelowRule, GroupChange, GroupLock, MemberLeft, lock_group_of, lock_route_of,
+};
 use crate::storage::locks::{advisory_xact_lock, alert_source_lock_key, incident_lock_key};
 
 use super::{
@@ -51,7 +53,7 @@ const OPS_COLS: &str = "id, target_id, target_ref, target_name, target_kind, clo
      escalation_round, next_escalation_at, recovering_since, \
      check_count, error_sample, regions_down, regions_up, created_at, updated_at, \
      group_id, group_name, routed_group_id, group_incident_id, closed_by_group_delete, \
-     alert_source_id, alert_source_name, dedup_key, closed_by_source_delete";
+     group_waiting_since, alert_source_id, alert_source_name, dedup_key, closed_by_source_delete";
 
 /// Point a monitor-less incident at exactly `pages`. A page outside `org`
 /// is refused as unknown, so the answer never confirms another tenant's id.
@@ -189,6 +191,7 @@ struct OpsIncidentRow {
     routed_group_id: Option<Uuid>,
     group_incident_id: Option<Uuid>,
     closed_by_group_delete: bool,
+    group_waiting_since: Option<DateTime<Utc>>,
     alert_source_id: Option<Uuid>,
     alert_source_name: Option<String>,
     dedup_key: Option<String>,
@@ -245,6 +248,7 @@ fn row_to_ops(r: OpsIncidentRow) -> OpsIncident {
             routed_group_id: r.routed_group_id,
             group_incident_id: r.group_incident_id,
             closed_by_group_delete: r.closed_by_group_delete,
+            group_waiting_since: r.group_waiting_since,
         },
         alert: IncidentAlertLink {
             alert_source: r.alert_source_name.map(|name| IncidentAlertSourceRef {
@@ -384,18 +388,92 @@ async fn arm_escalation_tx(
 }
 
 /// A group incident is watched while one of its members still down is: on,
-/// held by no plan and in no window that holds alerts. With all of them paused
-/// or held, its pages wait as a paused monitor's do. For the incidents row the
-/// query names `i`.
+/// held by no plan, in no window that holds alerts, and seen failing since it
+/// last came back from a pause or a hold. With none of them so, its pages wait
+/// as a paused monitor's do. For the incidents row the query names `i`.
 fn group_watched_sql(i: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM incidents m \
                  JOIN targets mt ON mt.id = m.target_id AND mt.org_id = m.org_id \
                  WHERE m.group_incident_id = {i}.id AND m.org_id = {i}.org_id \
-                   AND m.ended_at IS NULL AND mt.enabled AND mt.plan_hold_at IS NULL \
-                   AND NOT {window})",
+                   AND m.ended_at IS NULL AND m.unconfirmed_since IS NULL \
+                   AND mt.enabled AND mt.plan_hold_at IS NULL AND NOT {window})",
         window = crate::storage::suppressing_window_sql("mt.id", "mt.org_id"),
     )
+}
+
+/// Incident `i` is one its group may judge: routed to none, or shown failing
+/// by a check since its monitor last came back from a pause or a hold. Until
+/// then it keeps what it is owed.
+const ROUTE_STEP_DUE: &str = "(i.routed_group_id IS NULL OR i.unconfirmed_since IS NULL)";
+
+/// Incident `i` pages on its own: it is neither a member of a group incident
+/// nor waiting below its group's rule.
+const UNGROUPED: &str = "i.group_incident_id IS NULL AND i.group_waiting_since IS NULL";
+
+/// An incident that counts as an outage of its own in the metrics: not a
+/// member of a group incident, and not one that waited below its group's rule.
+const OWN_OUTAGE: &str = "group_incident_id IS NULL AND group_waiting_since IS NULL";
+
+/// Records the notice a waiting member owes, under the member's lock, and
+/// settles it. `None` when nothing is owed any more: the member closed, was
+/// attached or handed to its own monitor, or its episode was already told.
+async fn record_below_rule(pool: &PgPool, f: FanOut) -> Result<Option<Vec<Uuid>>> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| anyhow::anyhow!("begin: {e}"))?;
+    advisory_xact_lock(&mut *tx, &incident_lock_key(f.incident_id))
+        .await
+        .map_err(|e| anyhow::anyhow!("incident lock: {e}"))?;
+    let owed = sqlx::query(
+        "UPDATE incidents SET below_rule_owed_at = NULL, updated_at = now() \
+         WHERE id = $1 AND org_id = $2 AND origin = 'monitor' AND ended_at IS NULL \
+           AND group_incident_id IS NULL AND group_waiting_since IS NOT NULL \
+           AND below_rule_owed_at IS NOT NULL",
+    )
+    .bind(f.incident_id)
+    .bind(f.org.0)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| anyhow::anyhow!("settle notice below the rule: {e}"))?
+    .rows_affected()
+        > 0;
+    if !owed || reopen_count_tx(&mut tx, f.org, f.incident_id).await? != f.episode {
+        return Ok(None);
+    }
+    let told: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM incident_notifications \
+         WHERE incident_id = $1 AND org_id = $2 AND episode = $3 AND reason = $4)",
+    )
+    .bind(f.incident_id)
+    .bind(f.org.0)
+    .bind(f.episode)
+    .bind(NotificationReason::BelowRule.as_db_str())
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| anyhow::anyhow!("episode already told: {e}"))?;
+    let mut ids = Vec::with_capacity(f.rows.len());
+    if !told {
+        for n in f.rows {
+            ids.push(insert_notification(&mut *tx, n).await?);
+        }
+        for (kind, message) in &f.events {
+            insert_event_tx(
+                &mut tx,
+                f.org,
+                f.incident_id,
+                *kind,
+                Actor::System,
+                Some(message),
+            )
+            .await?;
+        }
+    }
+    tx.commit()
+        .await
+        .map_err(|e| anyhow::anyhow!("commit: {e}"))?;
+    Ok((!told).then_some(ids))
 }
 
 /// A digest is due on group incident `i` of group `g`: it is open and alerts
@@ -740,6 +818,8 @@ async fn transition_tx(
     }
     // Resolving a group incident resolves its members.
     lock_group_of(tx, org, id).await?;
+    // A routed member counts for its group's rule, or may come to.
+    let route = lock_route_of(tx, org, id).await?;
     advisory_xact_lock(&mut **tx, &incident_lock_key(id))
         .await
         .map_err(|e| anyhow::anyhow!("incident lock: {e}"))?;
@@ -853,6 +933,11 @@ async fn transition_tx(
         if is_group && to == IncidentState::Resolved && !unchanged {
             resolve_members_tx(tx, org, id, actor).await?;
         }
+        // Its closing notice, if this closes the group's incident, is the
+        // sweep's: nothing signals from here.
+        if let Some(group) = route.filter(|_| to == IncidentState::Resolved && !unchanged) {
+            group_incidents::member_closed(tx, org, group, id, MemberLeft::Recovered, &[]).await?;
+        }
         record_incident_audit_tx(
             tx,
             org,
@@ -902,7 +987,8 @@ fn resolve_sql() -> String {
              duration_secs = COALESCE(duration_secs, GREATEST(0, EXTRACT(EPOCH FROM \
                  (COALESCE(ended_at, recovering_since, now()) - started_at))::int)), \
              resolved_by = $3, next_escalation_at = NULL, recovering_since = NULL, \
-             closing_notice_at = now(), resolved_at = now(), updated_at = now() \
+             closing_notice_at = now(), below_rule_owed_at = NULL, resolved_at = now(), \
+             updated_at = now() \
          WHERE id = $1 AND org_id = $2 RETURNING {OPS_COLS}"
     )
 }
@@ -1191,9 +1277,10 @@ impl IncidentOpsStore for PgIncidentOpsStore {
             human_resolved: i64,
             closed_with_monitor: i64,
         }
-        // A group incident counts once for its members, which are left out. A
-        // member a group delete detached counts, but its time to that point
-        // was the group's outage.
+        // A group incident counts once for its members, which are left out,
+        // as is one that waited below its group's rule. A member a group
+        // delete detached counts, but its time to that point was the group's
+        // outage.
         let s: Scalars = sqlx::query_as(&format!(
             "SELECT count(*) AS total, \
                  (avg(extract(epoch FROM (acknowledged_at - started_at))) \
@@ -1207,7 +1294,7 @@ impl IncidentOpsStore for PgIncidentOpsStore {
                      AND NOT {deleted}) AS human_resolved, \
                  count(*) FILTER (WHERE {deleted}) AS closed_with_monitor \
              FROM incidents \
-             WHERE org_id = $1 AND started_at >= $2 AND group_incident_id IS NULL",
+             WHERE org_id = $1 AND started_at >= $2 AND {OWN_OUTAGE}",
             deleted = CLOSED_BY_DELETE,
         ))
         .bind(org.0)
@@ -1231,17 +1318,17 @@ impl IncidentOpsStore for PgIncidentOpsStore {
                 ))
             }
         };
-        let by_severity = bucket(
+        let by_severity = bucket(&format!(
             "SELECT severity, count(*) FROM incidents \
-             WHERE org_id = $1 AND started_at >= $2 AND group_incident_id IS NULL \
-             GROUP BY severity",
-        )
+             WHERE org_id = $1 AND started_at >= $2 AND {OWN_OUTAGE} \
+             GROUP BY severity"
+        ))
         .await?;
-        let by_state = bucket(
+        let by_state = bucket(&format!(
             "SELECT state, count(*) FROM incidents \
-             WHERE org_id = $1 AND started_at >= $2 AND group_incident_id IS NULL \
-             GROUP BY state",
-        )
+             WHERE org_id = $1 AND started_at >= $2 AND {OWN_OUTAGE} \
+             GROUP BY state"
+        ))
         .await?;
         // A group incident stores no error of its own; the first-started of
         // its members that reached `down` stands for it, or of all its members
@@ -1262,6 +1349,7 @@ impl IncidentOpsStore for PgIncidentOpsStore {
                          LIMIT 1) END AS error \
                      FROM incidents i \
                      WHERE i.org_id = $1 AND i.started_at >= $2 AND i.group_incident_id IS NULL \
+                       AND i.group_waiting_since IS NULL \
                        AND i.origin IN ('monitor', 'group') \
                  ) causes WHERE error IS NOT NULL GROUP BY error",
             )
@@ -1491,7 +1579,8 @@ impl IncidentOpsStore for PgIncidentOpsStore {
         // the predicate references $3 as a deliberate no-op to keep the bound
         // parameter count in step with the statement. An incident running again
         // no longer owes the notice that it ended, and owes its first page
-        // anew if it may page. One reopened on a monitor
+        // anew if it may page. One that waited below its group's rule is
+        // judged again by its route step. One reopened on a monitor
         // paused since it closed is paused from that close: the checks had
         // cleared it, then nothing checked it.
         let sql = format!(
@@ -1500,6 +1589,7 @@ impl IncidentOpsStore for PgIncidentOpsStore {
                  acknowledged_at = NULL, acknowledged_by = NULL, \
                  escalation_level = 0, escalation_round = 0, renotify_count = 0, \
                  closing_notice_at = NULL, resolved_at = NULL, recovering_since = NULL, \
+                 group_waiting_since = NULL, below_rule_owed_at = NULL, unconfirmed_since = NULL, \
                  page_owed_at = CASE WHEN {may_page} THEN now() END, \
                  paused_since = CASE WHEN paused_since IS NULL AND origin = 'monitor' AND EXISTS ( \
                      SELECT 1 FROM targets t \
@@ -1943,6 +2033,9 @@ impl IncidentOpsStore for PgIncidentOpsStore {
     }
 
     async fn record_fan_out(&self, f: FanOut) -> Result<Option<Vec<Uuid>>> {
+        if matches!(f.kind, FanOutKind::BelowRule) {
+            return record_below_rule(&self.pool, f).await;
+        }
         let mut tx = self
             .pool
             .begin()
@@ -2050,6 +2143,8 @@ impl IncidentOpsStore for PgIncidentOpsStore {
                     .rows_affected()
                         > 0
                 }
+                // Recorded above, by its own rules.
+                FanOutKind::BelowRule => false,
                 FanOutKind::MemberDigest => {
                     if group.is_none() {
                         return Ok(None);
@@ -2146,7 +2241,35 @@ impl IncidentOpsStore for PgIncidentOpsStore {
     }
 
     async fn attach_member(&self, org: OrgId, member: Uuid) -> Result<super::Attach> {
-        crate::storage::group_incidents::attach_member(&self.pool, org, member).await
+        group_incidents::attach_member(&self.pool, org, member).await
+    }
+
+    async fn judge_group(&self, org: OrgId, group: Uuid) -> Result<Option<GroupChange>> {
+        group_incidents::judge_group(&self.pool, org, group).await
+    }
+
+    async fn due_group_judgements(
+        &self,
+        after: Option<(OrgId, Uuid)>,
+        limit: usize,
+    ) -> Result<Vec<(OrgId, Uuid)>> {
+        group_incidents::due_group_judgements(&self.pool, after, limit).await
+    }
+
+    async fn below_rule(&self, org: OrgId, member: Uuid) -> Result<Option<BelowRule>> {
+        group_incidents::below_rule(&self.pool, org, member).await
+    }
+
+    async fn due_below_rule_notices(
+        &self,
+        grace_secs: i64,
+        limit: usize,
+    ) -> Result<Vec<(OrgId, Uuid)>> {
+        group_incidents::due_below_rule_notices(&self.pool, grace_secs, limit).await
+    }
+
+    async fn still_down_at_close(&self, org: OrgId, group_incident: Uuid) -> Result<Vec<String>> {
+        group_incidents::still_down_at_close(&self.pool, org, group_incident).await
     }
 
     async fn member_digest_due(&self, org: OrgId, group_incident: Uuid) -> Result<bool> {
@@ -2268,7 +2391,8 @@ impl IncidentOpsStore for PgIncidentOpsStore {
                SET status = $3, attempt = GREATEST(attempt, $4), error = $5, sent_at = $6,
                    next_attempt_at = $7, provider_receipt = COALESCE($8, provider_receipt)
                WHERE id = $1 AND org_id = $2
-                 AND ($3 = 'sent' OR (status <> 'sent' AND attempt <= $4))"#,
+                 AND ($3 = 'sent' OR (status <> 'sent' AND attempt <= $4))
+                 AND NOT ($3 = 'failed' AND status = 'suppressed')"#,
         )
         .bind(id)
         .bind(org.0)
@@ -2506,7 +2630,7 @@ impl IncidentOpsStore for PgIncidentOpsStore {
                  AND i.ended_at IS NULL AND {may_page} \
                  AND CASE WHEN i.origin = 'group' THEN {group_watched} \
                           WHEN i.origin = 'alert' THEN {source_watched} \
-                          ELSE t.enabled AND {NOT_HELD_PREDICATE} END \
+                          ELSE t.enabled AND {NOT_HELD_PREDICATE} AND {ROUTE_STEP_DUE} END \
              ORDER BY i.page_owed_at ASC LIMIT $2",
             may_page = may_page_predicate!("i"),
             group_watched = group_watched_sql("i"),
@@ -2714,7 +2838,7 @@ impl IncidentOpsStore for PgIncidentOpsStore {
                  AND i.recovering_since IS NULL \
                  AND i.next_escalation_at IS NULL \
                  AND i.page_owed_at IS NULL \
-                 AND i.group_incident_id IS NULL \
+                 AND {UNGROUPED} \
                  AND r.secs > 0 \
                  AND CASE WHEN g.id IS NOT NULL THEN {group_watched} \
                           WHEN s.id IS NOT NULL THEN {source_watched} \
@@ -2791,8 +2915,8 @@ impl IncidentOpsStore for PgIncidentOpsStore {
                ) \
                AND i.state = 'triggered' AND i.ended_at IS NULL \
                AND i.recovering_since IS NULL \
-               AND i.group_incident_id IS NULL \
-               AND t.enabled AND {not_held} \
+               AND {UNGROUPED} \
+               AND t.enabled AND {not_held} AND {ROUTE_STEP_DUE} \
                AND held.held_at IS NOT NULL \
                AND NOT EXISTS ( \
                    SELECT 1 FROM incident_notifications n \
@@ -2855,9 +2979,9 @@ impl IncidentOpsStore for PgIncidentOpsStore {
                    AND h.channel_id IS NULL AND h.transport = 'damped' \
              ) held ON TRUE \
              WHERE i.state = 'triggered' AND i.recovering_since IS NULL \
-               AND i.group_incident_id IS NULL \
+               AND {UNGROUPED} \
                AND CASE WHEN i.origin = 'alert' THEN {source_watched} \
-                        ELSE t.enabled AND {not_held} END \
+                        ELSE t.enabled AND {not_held} AND {ROUTE_STEP_DUE} END \
                AND held.held_at IS NOT NULL \
                AND held.held_at <= $1 \
                AND NOT EXISTS ( \

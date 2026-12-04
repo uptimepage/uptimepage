@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::domain::{ActorType, CheckStatus, GeneratedUpdate, IncidentEventKind, OrgId, Recovered};
 use crate::error::Result;
-use crate::storage::group_incidents::{self, MemberClose, MemberLeft};
+use crate::storage::group_incidents::{self, GroupChange, MemberClose, MemberLeft};
 
 use super::{Closed, IncidentStore, NewOpenIncident, OpenIncident};
 
@@ -25,7 +25,8 @@ impl PgIncidentStore {
     }
 
     /// A member routed to a group closes under its group's locks, so it cannot
-    /// slip past an attach, and the group incident closes with its last member.
+    /// slip past an attach, and its group is judged again in the same
+    /// transaction: the group incident closes once its rule no longer holds.
     async fn close_routed(
         &self,
         org: OrgId,
@@ -59,7 +60,7 @@ impl PgIncidentStore {
             }
             None => false,
         };
-        let closed: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(CLOSE_SQL)
+        let closed: Option<Uuid> = sqlx::query_scalar(CLOSE_SQL)
             .bind(incident_id)
             .bind(ended_at)
             .bind(org.0)
@@ -68,17 +69,18 @@ impl PgIncidentStore {
             .fetch_optional(&mut *tx)
             .await
             .context("incident close: routed")?;
-        let Some((_, group_incident)) = closed else {
+        if closed.is_none() {
             return Ok(None);
-        };
+        }
         let mut closed = Closed::default();
-        if let Some(group_incident) = group_incident
-            && group_incidents::member_closed(
+        if let (true, Some(group)) = (routed, route)
+            && let GroupChange::Closed(group_incident) = group_incidents::member_closed(
                 &mut tx,
                 org,
-                group_incident,
+                group,
                 incident_id,
                 MemberLeft::Recovered,
+                &[],
             )
             .await?
         {
@@ -106,18 +108,19 @@ const CLOSE_SQL: &str = r#"WITH closed AS (
               next_escalation_at = NULL,
               recovering_since = NULL,
               closing_notice_at = CASE WHEN group_incident_id IS NULL THEN now() END,
+              below_rule_owed_at = NULL,
               resolved_at = now(),
               updated_at = now()
         WHERE id = $1 AND org_id = $3 AND ended_at IS NULL
           AND (routed_group_id IS NOT NULL) = $5
-       RETURNING id, org_id, visibility, group_incident_id
+       RETURNING id, org_id, visibility
    ),
    ins AS (
        INSERT INTO incident_updates (org_id, incident_id, phase, message, author, generated)
        SELECT org_id, id, 'resolved', $4, 'system', true
        FROM closed WHERE visibility = 'public'
    )
-   SELECT id, group_incident_id FROM closed"#;
+   SELECT id FROM closed"#;
 
 #[derive(FromRow)]
 struct OpenIncidentRow {
@@ -130,6 +133,7 @@ struct OpenIncidentRow {
     recovering_since: Option<DateTime<Utc>>,
     recovered_from: Vec<DateTime<Utc>>,
     recovered_until: Vec<DateTime<Utc>>,
+    unconfirmed_since: Option<DateTime<Utc>>,
 }
 
 impl OpenIncidentRow {
@@ -145,6 +149,7 @@ impl OpenIncidentRow {
                 .unwrap_or(CheckStatus::Down),
             recovering_since: self.recovering_since,
             recovered: Recovered::paired(self.recovered_from, self.recovered_until),
+            unconfirmed_since: self.unconfirmed_since,
         }
     }
 }
@@ -154,7 +159,7 @@ impl IncidentStore for PgIncidentStore {
     async fn open_for_target(&self, org: OrgId, target_id: Uuid) -> Result<Option<OpenIncident>> {
         let row: Option<OpenIncidentRow> = sqlx::query_as::<_, OpenIncidentRow>(
             r#"SELECT id, target_id, started_at, region, regions_down, status_at_start,
-                      recovering_since, recovered_from, recovered_until
+                      recovering_since, recovered_from, recovered_until, unconfirmed_since
                FROM incidents
                WHERE target_id = $1 AND org_id = $2 AND ended_at IS NULL
                  AND origin = 'monitor'
@@ -189,7 +194,8 @@ impl IncidentStore for PgIncidentStore {
         }
         let rows: Vec<Row> = sqlx::query_as::<_, Row>(
             r#"SELECT i.org_id, i.id, i.target_id, i.started_at, i.region, i.regions_down,
-                      i.status_at_start, i.recovering_since, i.recovered_from, i.recovered_until
+                      i.status_at_start, i.recovering_since, i.recovered_from, i.recovered_until,
+                      i.unconfirmed_since
                FROM incidents i
                JOIN unnest($1::uuid[], $2::uuid[]) AS pairs(org_id, target_id)
                  ON i.org_id = pairs.org_id AND i.target_id = pairs.target_id
@@ -366,7 +372,7 @@ impl IncidentStore for PgIncidentStore {
         incident_id: Uuid,
         ended_at: DateTime<Utc>,
     ) -> Result<Option<Closed>> {
-        let closed: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(CLOSE_SQL)
+        let closed: Option<Uuid> = sqlx::query_scalar(CLOSE_SQL)
             .bind(incident_id)
             .bind(ended_at)
             .bind(org.0)
@@ -482,9 +488,26 @@ impl IncidentStore for PgIncidentStore {
         // has committed by now; this sees that join.
         raise_group(&self.pool, org, incident_id).await
     }
+
+    async fn confirm(&self, org: OrgId, incident_id: Uuid, since: DateTime<Utc>) -> Result<()> {
+        sqlx::query(
+            "UPDATE incidents SET unconfirmed_since = NULL, updated_at = now() \
+             WHERE id = $1 AND org_id = $2 AND ended_at IS NULL AND unconfirmed_since = $3",
+        )
+        .bind(incident_id)
+        .bind(org.0)
+        .bind(since)
+        .execute(&self.pool)
+        .await
+        .context("incident confirm")?;
+        Ok(())
+    }
 }
 
-/// Raises the group incident `member` belongs to, if it is still below down.
+/// Raises the group incident `member` belongs to, if it is still below down
+/// and its group is down on any member failing. Under any other rule one
+/// member down is not the group down: the next judgement raises it by the
+/// rule's own test.
 async fn raise_group<'e, E>(db: E, org: OrgId, member: Uuid) -> Result<()>
 where
     E: sqlx::PgExecutor<'e>,
@@ -492,10 +515,12 @@ where
     sqlx::query(
         "WITH raised AS ( \
              UPDATE incidents g SET status_at_start = 'down', updated_at = now() \
-             FROM incidents m \
+             FROM incidents m, monitor_groups r \
              WHERE m.id = $1 AND m.org_id = $2 AND m.ended_at IS NULL \
                AND g.id = m.group_incident_id AND g.org_id = m.org_id \
                AND g.ended_at IS NULL AND g.status_at_start <> 'down' \
+               AND r.id = g.group_id AND r.org_id = g.org_id \
+               AND r.down_rule = 'count' AND r.down_count = 1 \
              RETURNING g.id, g.org_id) \
          INSERT INTO incident_events (org_id, incident_id, kind, actor_type, message) \
          SELECT org_id, id, $3, $4, $5 FROM raised",

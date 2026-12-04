@@ -102,8 +102,9 @@ pub use maintenance::{
 pub use manual::{MAX_MANUAL_NOTE_CHARS, ManualState, ManualStatus};
 pub use membership::{Membership, Role};
 pub use monitor_group::{
-    MAX_GROUP_NAME_LEN, MonitorGroup, MonitorGroupUpdate, NewMonitorGroup, Subject,
-    group_deleted_message, member_list, members_note,
+    DownRule, GroupRule, MAX_DOWN_COUNT, MAX_GROUP_NAME_LEN, MemberCounts, MonitorGroup,
+    MonitorGroupUpdate, NewMonitorGroup, Subject, below_rule_closed_message, group_deleted_message,
+    member_list, members_note, still_down_note,
 };
 pub use monitor_share::{
     CreatedShare, MonitorShare, MonitorShareId, NewMonitorShare, ResolvedShare, SharePageUse,
@@ -138,10 +139,11 @@ pub use page_timezone::PageTimezone;
 pub use preferences::{DisplayPrefs, TimeFormat};
 pub use public::{
     ComponentHistoryResponse, DayState, Downtime, ImpactSpan, IncidentImpact, IncidentSeverity,
-    IncidentStatusPhase, OverallState, OverallStatus, Paused, PublicActionItem, PublicComponent,
-    PublicComponentGroup, PublicComponentStatus, PublicIncident, PublicIncidentUpdate,
-    PublicMaintenance, PublicMaintenanceList, PublicMaintenanceUpdate, PublicPostmortem,
-    PublicStatusPage, Recovered, incident_impact, outage_parts, stored_incident_impact,
+    IncidentStatusPhase, MemberDisplay, OverallState, OverallStatus, Paused, PublicActionItem,
+    PublicComponent, PublicComponentGroup, PublicComponentStatus, PublicGroupSummary,
+    PublicIncident, PublicIncidentUpdate, PublicMaintenance, PublicMaintenanceList,
+    PublicMaintenanceUpdate, PublicPostmortem, PublicStatusPage, Recovered, incident_impact,
+    outage_parts, stored_incident_impact,
 };
 pub use quota::{Plan, PlanLimits, QuotaEvent, WriteCaps};
 pub use reserved_slugs::is_reserved;

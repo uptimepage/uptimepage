@@ -42,6 +42,12 @@ pub enum Action {
         incident_id: Uuid,
         recovered: Recovered,
     },
+    /// The failure has been seen again since the monitor came back from a
+    /// pause or a plan hold at `since`.
+    Confirmed {
+        incident_id: Uuid,
+        since: DateTime<Utc>,
+    },
 }
 
 /// How long a recovery must hold before its incident closes, and the clock it
@@ -206,6 +212,18 @@ pub fn decide_multi(
                     });
                 }
                 return actions;
+            }
+            if let Some(since) = inc.unconfirmed_since
+                && bad
+                    .iter()
+                    .filter(|v| v.bad.last().is_some_and(|seen| seen.timestamp > since))
+                    .count()
+                    >= quorum
+            {
+                actions.push(Action::Confirmed {
+                    incident_id: inc.id,
+                    since,
+                });
             }
             // The breakdown only grows: a region one check behind the quorum
             // joins once it confirms, silence adds nothing, and a recovery is

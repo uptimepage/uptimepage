@@ -31,19 +31,19 @@ use uptimepage::storage::{
 
 use crate::common::MIGRATOR;
 
-struct Fixture {
-    pool: PgPool,
+pub(crate) struct Fixture {
+    pub(crate) pool: PgPool,
     db: String,
-    org: OrgId,
-    targets: PostgresTargetStore,
-    groups: PgMonitorGroupStore,
-    ops: PgIncidentOpsStore,
-    writer: PgIncidentStore,
-    engine: EscalationEngine,
+    pub(crate) org: OrgId,
+    pub(crate) targets: PostgresTargetStore,
+    pub(crate) groups: PgMonitorGroupStore,
+    pub(crate) ops: PgIncidentOpsStore,
+    pub(crate) writer: PgIncidentStore,
+    pub(crate) engine: EscalationEngine,
 }
 
 impl Fixture {
-    async fn new(prefix: &str) -> Option<Self> {
+    pub(crate) async fn new(prefix: &str) -> Option<Self> {
         let (url, db) = common::fresh_test_db(prefix).await?;
         let pool = common::open_test_pool(&url).await;
         MIGRATOR.run(&pool).await.unwrap();
@@ -66,12 +66,12 @@ impl Fixture {
         })
     }
 
-    async fn done(self) {
+    pub(crate) async fn done(self) {
         self.pool.close().await;
         common::drop_test_db(&self.db).await;
     }
 
-    async fn channel(&self, name: &str) -> Uuid {
+    pub(crate) async fn channel(&self, name: &str) -> Uuid {
         PgNotificationChannelStore::new(self.pool.clone(), None)
             .create(
                 self.org,
@@ -96,7 +96,7 @@ impl Fixture {
             .id
     }
 
-    async fn group(&self, name: &str, alert_as_one: bool, channel: Uuid) -> Uuid {
+    pub(crate) async fn group(&self, name: &str, alert_as_one: bool, channel: Uuid) -> Uuid {
         let mut new = NewMonitorGroup::named(name);
         new.alert_as_one = alert_as_one;
         new.alerts = TargetAlerts(vec![AlertBinding {
@@ -109,7 +109,7 @@ impl Fixture {
             .id
     }
 
-    async fn monitor(&self, name: &str, group: &str, own: Option<Uuid>) -> Uuid {
+    pub(crate) async fn monitor(&self, name: &str, group: &str, own: Option<Uuid>) -> Uuid {
         let new = NewTarget {
             name: name.into(),
             check: CheckSpec::Http(common::default_http_check(
@@ -148,11 +148,11 @@ impl Fixture {
     }
 
     /// Opens the monitor's incident as the writer does.
-    async fn down(&self, target: Uuid) -> Uuid {
+    pub(crate) async fn down(&self, target: Uuid) -> Uuid {
         self.open(target, CheckStatus::Down).await
     }
 
-    async fn open(&self, target: Uuid, status: CheckStatus) -> Uuid {
+    pub(crate) async fn open(&self, target: Uuid, status: CheckStatus) -> Uuid {
         self.writer
             .insert_open(
                 self.org,
@@ -172,7 +172,7 @@ impl Fixture {
             .expect("opened")
     }
 
-    async fn signal(&self, incident: Uuid, reason: NotificationReason) {
+    pub(crate) async fn signal(&self, incident: Uuid, reason: NotificationReason) {
         self.engine
             .handle(IncidentSignal {
                 org: self.org,
@@ -183,8 +183,18 @@ impl Fixture {
             .unwrap();
     }
 
+    /// As the writer leaves it once a check has shown the failure again
+    /// after its monitor came back from a pause or a plan hold.
+    pub(crate) async fn fails_again(&self, incident: Uuid) {
+        let since: chrono::DateTime<Utc> = self.column(incident, "unconfirmed_since").await;
+        self.writer
+            .confirm(self.org, incident, since)
+            .await
+            .unwrap();
+    }
+
     /// As a dropped signal leaves it: owed long enough for the sweep.
-    async fn lose_signal(&self, incident: Uuid) {
+    pub(crate) async fn lose_signal(&self, incident: Uuid) {
         sqlx::query(
             "UPDATE incidents SET page_owed_at = now() - interval '1 hour' \
              WHERE id = $1 AND page_owed_at IS NOT NULL",
@@ -195,7 +205,7 @@ impl Fixture {
         .unwrap();
     }
 
-    async fn open_group_incident(&self, group: Uuid) -> Option<Uuid> {
+    pub(crate) async fn open_group_incident(&self, group: Uuid) -> Option<Uuid> {
         sqlx::query_scalar(
             "SELECT id FROM incidents WHERE org_id = $1 AND group_id = $2 \
              AND origin = 'group' AND ended_at IS NULL",
@@ -208,7 +218,7 @@ impl Fixture {
     }
 
     /// `(reason, channel, member_to_seq)` of each row with a channel.
-    async fn pages(&self, incident: Uuid) -> Vec<(String, Uuid, Option<i32>)> {
+    pub(crate) async fn pages(&self, incident: Uuid) -> Vec<(String, Uuid, Option<i32>)> {
         sqlx::query_as(
             "SELECT reason, channel_id, member_to_seq FROM incident_notifications \
              WHERE incident_id = $1 AND channel_id IS NOT NULL ORDER BY created_at, id",
@@ -219,7 +229,7 @@ impl Fixture {
         .unwrap()
     }
 
-    async fn first_page(&self, incident: Uuid) -> Uuid {
+    pub(crate) async fn first_page(&self, incident: Uuid) -> Uuid {
         sqlx::query_scalar(
             "SELECT id FROM incident_notifications \
              WHERE incident_id = $1 AND channel_id IS NOT NULL ORDER BY created_at, id LIMIT 1",
@@ -230,7 +240,7 @@ impl Fixture {
         .unwrap()
     }
 
-    async fn column<T>(&self, incident: Uuid, column: &str) -> T
+    pub(crate) async fn column<T>(&self, incident: Uuid, column: &str) -> T
     where
         T: for<'r> sqlx::Decode<'r, sqlx::Postgres> + sqlx::Type<sqlx::Postgres> + Send + Unpin,
     {
@@ -465,7 +475,7 @@ async fn ack_resolve_and_reopen_follow_the_group_incident() {
 
 #[tokio::test]
 #[ignore = "requires DATABASE_URL"]
-async fn a_group_waits_while_every_member_down_is_paused() {
+async fn a_group_whose_every_member_down_is_paused_pages_once_one_runs_again() {
     let Some(f) = Fixture::new("gp_park").await else {
         return;
     };
@@ -483,13 +493,31 @@ async fn a_group_waits_while_every_member_down_is_paused() {
     f.engine.sweep_once().await;
     f.signal(incident, NotificationReason::Opened).await;
     assert!(f.pages(incident).await.is_empty());
+    assert_eq!(
+        f.open_group_incident(group).await,
+        None,
+        "a paused member is not counted"
+    );
 
     f.targets
         .set_enabled(f.org, &[ns], true, None)
         .await
         .unwrap();
     f.engine.sweep_once().await;
-    assert_eq!(f.pages(incident).await.len(), 1);
+    assert_eq!(
+        f.open_group_incident(group).await,
+        None,
+        "no check has shown it failing since it came back"
+    );
+    f.fails_again(ns_down).await;
+    f.engine.sweep_once().await;
+    let again = f
+        .open_group_incident(group)
+        .await
+        .expect("still down when it runs again");
+    assert_ne!(again, incident);
+    assert_eq!(f.pages(again).await.len(), 1);
+    assert!(f.pages(incident).await.is_empty());
     f.done().await;
 }
 
@@ -799,7 +827,7 @@ async fn resolving_a_group_incident_while_members_attach_never_deadlocks() {
 
 impl Fixture {
     /// As if the group's last word about members went out a minute ago.
-    async fn wait_out_the_minute(&self, incident: Uuid) {
+    pub(crate) async fn wait_out_the_minute(&self, incident: Uuid) {
         sqlx::query(
             "UPDATE incidents SET last_member_notice_at = last_member_notice_at - interval '61 seconds' \
              WHERE id = $1",
@@ -810,7 +838,7 @@ impl Fixture {
         .unwrap();
     }
 
-    async fn digests(&self, incident: Uuid) -> Vec<(Uuid, Option<i32>, Option<i32>)> {
+    pub(crate) async fn digests(&self, incident: Uuid) -> Vec<(Uuid, Option<i32>, Option<i32>)> {
         sqlx::query_as(
             "SELECT id, member_from_seq, member_to_seq FROM incident_notifications \
              WHERE incident_id = $1 AND reason = 'member_down' ORDER BY created_at, id",
@@ -1054,7 +1082,7 @@ async fn after_an_empty_first_rung_the_first_page_that_reaches_anyone_names_the_
 
 #[tokio::test]
 #[ignore = "requires DATABASE_URL"]
-async fn a_digest_waits_while_every_member_down_is_paused() {
+async fn no_digest_tells_of_members_paused_before_it_was_due() {
     let Some(f) = Fixture::new("gp_dpark").await else {
         return;
     };
@@ -1074,13 +1102,20 @@ async fn a_digest_waits_while_every_member_down_is_paused() {
     f.wait_out_the_minute(incident).await;
     f.engine.sweep_once().await;
     assert!(f.digests(incident).await.is_empty());
+    assert_eq!(f.open_group_incident(group).await, None);
 
     f.targets
         .set_enabled(f.org, &[a], true, None)
         .await
         .unwrap();
+    f.fails_again(a_down).await;
     f.engine.sweep_once().await;
-    assert_eq!(f.digests(incident).await.len(), 1);
+    let again = f
+        .open_group_incident(group)
+        .await
+        .expect("one member runs again, still down");
+    assert_eq!(f.pages(again).await.len(), 1);
+    assert!(f.digests(incident).await.is_empty());
     f.done().await;
 }
 
@@ -1246,6 +1281,26 @@ async fn a_group_incident_a_degraded_member_opened_turns_down_with_its_members()
     assert_eq!(
         f.column::<String>(incident, "status_at_start").await,
         "down"
+    );
+    f.done().await;
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn a_group_incident_an_errored_member_opened_is_an_error() {
+    let Some(f) = Fixture::new("gp_error").await else {
+        return;
+    };
+    let ops = f.channel("ops").await;
+    let group = f.group("DNS", true, ops).await;
+    let a = f.monitor("a", "DNS", None).await;
+
+    let a_inc = f.open(a, CheckStatus::Error).await;
+    f.signal(a_inc, NotificationReason::Opened).await;
+    let incident = f.open_group_incident(group).await.expect("group incident");
+    assert_eq!(
+        f.column::<String>(incident, "status_at_start").await,
+        "error"
     );
     f.done().await;
 }

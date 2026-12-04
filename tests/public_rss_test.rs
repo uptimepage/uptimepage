@@ -67,6 +67,7 @@ impl PublicSource for TwoIncidentSource {
             PublicIncident {
                 id: incident_id(),
                 component_id: Some(Uuid::nil()),
+                monitor: Some(Uuid::nil()),
                 component_name: "Edge".into(),
                 title: INCIDENT_TITLE.into(),
                 description: None,
@@ -85,10 +86,12 @@ impl PublicSource for TwoIncidentSource {
                 recovered: Vec::new(),
                 paused: Default::default(),
                 recovering: false,
+                automatic: false,
             },
             PublicIncident {
                 id: Uuid::parse_str("00000000-0000-0000-0000-000000000c02").unwrap(),
                 component_id: Some(Uuid::nil()),
+                monitor: Some(Uuid::nil()),
                 component_name: "Edge".into(),
                 title: "Origin TLS renewal".into(),
                 description: None,
@@ -102,6 +105,7 @@ impl PublicSource for TwoIncidentSource {
                 recovered: Vec::new(),
                 paused: Default::default(),
                 recovering: false,
+                automatic: false,
             },
         ];
         Ok(CursorPage::new(items, None))

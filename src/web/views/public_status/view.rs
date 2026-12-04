@@ -7,7 +7,7 @@ use uuid::Uuid;
 use crate::domain::elapsed_at;
 use crate::domain::{
     DayState, Downtime, OverallState, PublicComponent, PublicComponentGroup, PublicComponentStatus,
-    PublicIncident, PublicIncidentUpdate, PublicMaintenance, PublicStatusPage,
+    PublicGroupSummary, PublicIncident, PublicIncidentUpdate, PublicMaintenance, PublicStatusPage,
 };
 use crate::i18n::Tr;
 use crate::pagination::HistoryCursor;
@@ -51,6 +51,9 @@ pub struct GroupView {
     pub components: Vec<ComponentView>,
     /// A monitor group's section: its combined state as (label, class).
     pub status: Option<(String, &'static str)>,
+    /// The group as one row, which stands in for the heading and folds the
+    /// member rows inside it.
+    pub card: Option<ComponentView>,
 }
 
 pub struct ComponentView {
@@ -67,6 +70,8 @@ pub struct ComponentView {
     pub history_summary: String,
     pub detail_url: Option<String>,
     pub detail_label: String,
+    /// Beside the name of a group's card: how many components it stands for.
+    pub note: Option<String>,
 }
 
 pub struct DayCell {
@@ -199,8 +204,8 @@ pub(super) fn build_view(
     let days = page
         .groups
         .iter()
-        .flat_map(|g| &g.components)
-        .map(|c| c.history.len())
+        .flat_map(rows)
+        .map(|row| row.history.len())
         .max()
         .unwrap_or(0);
     let text = DayText::new(tr, now, days);
@@ -210,7 +215,9 @@ pub(super) fn build_view(
         .iter()
         .map(|g| build_group(g, silenced, &text))
         .collect::<Vec<_>>();
-    let has_components = groups.iter().any(|g| !g.components.is_empty());
+    let has_components = groups
+        .iter()
+        .any(|g| g.card.is_some() || !g.components.is_empty());
 
     let day_strip_json = build_day_strip_json(page, history_markers, paths, now, &text);
 
@@ -397,7 +404,64 @@ pub(super) fn build_group(
             .iter()
             .map(|c| build_component(c, silenced, text))
             .collect(),
+        card: g
+            .summary
+            .as_ref()
+            .map(|card| build_card(g, card, silenced, text)),
     }
+}
+
+/// What one row of the components list is drawn from: a component, or a
+/// group standing for its members.
+#[derive(Clone, Copy)]
+pub(super) struct Row<'a> {
+    id: Uuid,
+    name: &'a str,
+    status: PublicComponentStatus,
+    history: &'a [DayState],
+    downtime: &'a [Downtime],
+    checked: &'a [bool],
+    uptime_pct: Option<f64>,
+    /// The components whose incidents and planned work it links to.
+    members: &'a [Uuid],
+}
+
+impl<'a> Row<'a> {
+    fn of(c: &'a PublicComponent) -> Self {
+        Self {
+            id: c.id,
+            name: &c.name,
+            status: c.current_status,
+            history: &c.history,
+            downtime: &c.downtime,
+            checked: &c.checked,
+            uptime_pct: c.uptime_pct,
+            members: std::slice::from_ref(&c.id),
+        }
+    }
+
+    fn card(group: &'a PublicComponentGroup, card: &'a PublicGroupSummary) -> Self {
+        Self {
+            id: card.id,
+            name: group.name.as_deref().unwrap_or_default(),
+            status: card.current_status,
+            history: &card.history,
+            downtime: &card.downtime,
+            checked: &card.checked,
+            uptime_pct: card.uptime_pct,
+            members: &card.members,
+        }
+    }
+
+    fn downtime_at(&self, idx: usize) -> Downtime {
+        self.downtime.get(idx).copied().unwrap_or_default()
+    }
+}
+
+/// Every row a group puts on the page: its card, then its components.
+fn rows(group: &PublicComponentGroup) -> impl Iterator<Item = Row<'_>> {
+    let card = group.summary.as_ref().map(|card| Row::card(group, card));
+    card.into_iter().chain(group.components.iter().map(Row::of))
 }
 
 pub(super) fn build_component(
@@ -405,47 +469,73 @@ pub(super) fn build_component(
     silenced: &std::collections::HashSet<Uuid>,
     text: &DayText,
 ) -> ComponentView {
-    let tr = text.tr;
-    // No live probe overrides the rolled-up status with a grey "no data" badge,
-    // consistent with the history strip's NoData days.
-    let (status_id, status_class, status_icon) = if silenced.contains(&c.id) {
-        component_classes(PublicComponentStatus::NoData)
-    } else {
-        component_classes(c.current_status)
-    };
-    let uptime_label = c
-        .uptime_pct
-        .map_or_else(|| tr.t("uptime-none"), |pct| tr.percent(pct));
     ComponentView {
-        id: c.id.to_string(),
-        name: c.name.clone(),
         description: c.description.clone().filter(|s| !s.is_empty()),
-        status_label: tr.t(status_id),
-        status_class,
-        status_icon,
-        history: build_history(c, text),
-        history_label: tr.t_args("day-strip-label", [("name", c.name.as_str().into())]),
-        uptime_label,
-        history_summary: history_summary(&c.history, &c.checked, tr),
         detail_url: c.detail_url.clone(),
-        detail_label: tr.t_args(
-            "component-uptime-history-sr",
-            [("name", c.name.as_str().into())],
-        ),
+        ..build_row(Row::of(c), silenced, text)
     }
 }
 
-/// One cell per day, coloured by how long the component was down rather than
-/// only the worst state it touched; the label says both.
-pub(super) fn build_history(component: &PublicComponent, text: &DayText) -> Vec<DayCell> {
-    let states = &component.history;
+fn build_card(
+    group: &PublicComponentGroup,
+    card: &PublicGroupSummary,
+    silenced: &std::collections::HashSet<Uuid>,
+    text: &DayText,
+) -> ComponentView {
+    ComponentView {
+        note: Some(
+            text.tr
+                .t_args("card-components", [("count", card.members.len().into())]),
+        ),
+        ..build_row(Row::card(group, card), silenced, text)
+    }
+}
+
+fn build_row(
+    row: Row<'_>,
+    silenced: &std::collections::HashSet<Uuid>,
+    text: &DayText,
+) -> ComponentView {
+    let tr = text.tr;
+    // No live probe overrides the rolled-up status with a grey "no data" badge,
+    // consistent with the history strip's NoData days.
+    let silent = !row.members.is_empty() && row.members.iter().all(|id| silenced.contains(id));
+    let (status_id, status_class, status_icon) = if silent {
+        component_classes(PublicComponentStatus::NoData)
+    } else {
+        component_classes(row.status)
+    };
+    let uptime_label = row
+        .uptime_pct
+        .map_or_else(|| tr.t("uptime-none"), |pct| tr.percent(pct));
+    ComponentView {
+        id: row.id.to_string(),
+        name: row.name.to_owned(),
+        description: None,
+        status_label: tr.t(status_id),
+        status_class,
+        status_icon,
+        history: build_history(row, text),
+        history_label: tr.t_args("day-strip-label", [("name", row.name.into())]),
+        uptime_label,
+        history_summary: history_summary(row.history, row.checked, tr),
+        detail_url: None,
+        detail_label: tr.t_args("component-uptime-history-sr", [("name", row.name.into())]),
+        note: None,
+    }
+}
+
+/// One cell per day, coloured by how long the row was down rather than only
+/// the worst state it touched; the label says both.
+fn build_history(row: Row<'_>, text: &DayText) -> Vec<DayCell> {
+    let states = row.history;
     let total = states.len().max(1);
     states
         .iter()
         .enumerate()
         .map(|(idx, s)| {
             let days_ago = total - 1 - idx;
-            let downtime = downtime_at(component, idx);
+            let downtime = row.downtime_at(idx);
             let spans = text.spans(*s, downtime);
             let said = if spans.is_empty() {
                 text.state(*s).to_owned()
@@ -463,14 +553,10 @@ pub(super) fn build_history(component: &PublicComponent, text: &DayText) -> Vec<
             DayCell {
                 class: day_classes(day_tone(*s, downtime)).0,
                 day_index: idx,
-                aria_label: format!("{} ({}) — {said}", component.name, text.ago(days_ago)),
+                aria_label: format!("{} ({}) — {said}", row.name, text.ago(days_ago)),
             }
         })
         .collect()
-}
-
-fn downtime_at(component: &PublicComponent, idx: usize) -> Downtime {
-    component.downtime.get(idx).copied().unwrap_or_default()
 }
 
 /// Build the inline popover blob. UTC day boundary matches the
@@ -490,33 +576,36 @@ pub(super) fn build_day_strip_json(
     for m in history_markers {
         by_comp.entry(m.component_id).or_default().push(m);
     }
-    let empty: Vec<&HistoryMarker> = Vec::new();
     let mut blob: std::collections::BTreeMap<String, DayStripComponent> =
         std::collections::BTreeMap::new();
-    for group in &page.groups {
-        for c in &group.components {
-            let total = c.history.len().max(1);
-            let markers = by_comp.get(&c.id).unwrap_or(&empty);
-            let days = (0..c.history.len())
-                .map(|idx| {
-                    let days_ago = total - 1 - idx;
-                    let day_start = today_start - ChronoDuration::days(days_ago as i64);
-                    let day_end = day_start + ChronoDuration::days(1);
-                    DayPopoverEntry {
-                        date: text.date(days_ago).to_owned(),
-                        spans: text.spans(c.history[idx], downtime_at(c, idx)),
-                        related: day_related(markers, paths, day_start, day_end, now),
-                    }
-                })
-                .collect();
-            blob.insert(
-                c.id.to_string(),
-                DayStripComponent {
-                    name: c.name.clone(),
-                    days,
-                },
-            );
-        }
+    for row in page.groups.iter().flat_map(rows) {
+        let total = row.history.len().max(1);
+        let markers: Vec<&HistoryMarker> = row
+            .members
+            .iter()
+            .filter_map(|id| by_comp.get(id))
+            .flatten()
+            .copied()
+            .collect();
+        let days = (0..row.history.len())
+            .map(|idx| {
+                let days_ago = total - 1 - idx;
+                let day_start = today_start - ChronoDuration::days(days_ago as i64);
+                let day_end = day_start + ChronoDuration::days(1);
+                DayPopoverEntry {
+                    date: text.date(days_ago).to_owned(),
+                    spans: text.spans(row.history[idx], row.downtime_at(idx)),
+                    related: day_related(&markers, paths, day_start, day_end, now),
+                }
+            })
+            .collect();
+        blob.insert(
+            row.id.to_string(),
+            DayStripComponent {
+                name: row.name.to_owned(),
+                days,
+            },
+        );
     }
     // Escape every `<`, `>`, `&` to JSON `\uXXXX` so a malicious incident
     // title can't terminate the inline <script> with `</script>`, slip into

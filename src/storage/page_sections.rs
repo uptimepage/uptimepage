@@ -16,7 +16,7 @@ use sqlx::PgPool;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::domain::{OrgId, UserId};
+use crate::domain::{MemberDisplay, OrgId, UserId};
 use crate::error::{AppError, Result, codes};
 use crate::storage::accounts::{self, live_orgs};
 use crate::storage::db;
@@ -60,6 +60,26 @@ pub struct PageRowChange {
     pub left_off: usize,
 }
 
+/// A monitor's row on a page, to take off it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LeavingRow {
+    pub page: Uuid,
+    pub target: Uuid,
+    /// The group whose section showed it, for a monitor already out of that
+    /// group. `None` reads the group it is in.
+    pub left: Option<Uuid>,
+}
+
+impl From<(Uuid, Uuid)> for LeavingRow {
+    fn from((page, target): (Uuid, Uuid)) -> Self {
+        Self {
+            page,
+            target,
+            left: None,
+        }
+    }
+}
+
 /// The rows the monitors in `moves` gain and lose on pages with a section for
 /// the group they join or leave.
 pub(crate) async fn follow_moves(
@@ -78,13 +98,13 @@ pub(crate) async fn follow_moves(
     let to: Vec<Option<Uuid>> = moved.iter().map(|m| m.to).collect();
     let pairs = |column: &'static str| {
         format!(
-            "SELECT s.status_page_id, m.target FROM status_page_sections s \
+            "SELECT s.status_page_id, m.target, s.group_id FROM status_page_sections s \
              JOIN unnest($2::uuid[], $3::uuid[], $4::uuid[]) AS m(target, from_g, to_g) \
                ON s.group_id = m.{column} \
              WHERE s.org_id = $1 ORDER BY s.status_page_id, m.target"
         )
     };
-    let leaving: Vec<(Uuid, Uuid)> = sqlx::query_as(&pairs("from_g"))
+    let leaving: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(&pairs("from_g"))
         .bind(org.0)
         .bind(&targets)
         .bind(&from)
@@ -92,7 +112,7 @@ pub(crate) async fn follow_moves(
         .fetch_all(&mut **tx)
         .await
         .map_err(db("sections left"))?;
-    let joining: Vec<(Uuid, Uuid)> = sqlx::query_as(&pairs("to_g"))
+    let joining: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(&pairs("to_g"))
         .bind(org.0)
         .bind(&targets)
         .bind(&from)
@@ -100,6 +120,15 @@ pub(crate) async fn follow_moves(
         .fetch_all(&mut **tx)
         .await
         .map_err(db("sections joined"))?;
+    let leaving: Vec<LeavingRow> = leaving
+        .into_iter()
+        .map(|(page, target, group)| LeavingRow {
+            page,
+            target,
+            left: Some(group),
+        })
+        .collect();
+    let joining: Vec<(Uuid, Uuid)> = joining.into_iter().map(|(p, t, _)| (p, t)).collect();
     let mut change = remove_rows(tx, org, &leaving, actor).await?;
     let added = add_rows(tx, org, &joining, max_public_components, actor).await?;
     change.pages.extend(added.pages);
@@ -241,10 +270,10 @@ pub(crate) async fn add_rows(
 pub(crate) async fn remove_rows(
     tx: &mut Tx<'_>,
     org: OrgId,
-    pairs: &[(Uuid, Uuid)],
+    rows: &[LeavingRow],
     actor: Option<UserId>,
 ) -> Result<PageRowChange> {
-    let removed = delete_rows(tx, org, pairs, actor).await?;
+    let removed = delete_rows(tx, org, rows, actor).await?;
     let mut by_page: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
     for (page, target) in removed {
         by_page.entry(page).or_default().push(target);
@@ -269,24 +298,25 @@ pub(crate) async fn remove_rows(
 pub(crate) async fn delete_rows(
     tx: &mut Tx<'_>,
     org: OrgId,
-    pairs: &[(Uuid, Uuid)],
+    leaving: &[LeavingRow],
     actor: Option<UserId>,
 ) -> Result<Vec<(Uuid, Uuid)>> {
-    if pairs.is_empty() {
+    if leaving.is_empty() {
         return Ok(Vec::new());
     }
-    let pages: Vec<Uuid> = pairs.iter().map(|p| p.0).collect();
-    let targets: Vec<Uuid> = pairs.iter().map(|p| p.1).collect();
+    let pages: Vec<Uuid> = leaving.iter().map(|r| r.page).collect();
+    let targets: Vec<Uuid> = leaving.iter().map(|r| r.target).collect();
+    let left: Vec<Option<Uuid>> = leaving.iter().map(|r| r.left).collect();
     let rows: Vec<(Uuid, Uuid, Option<Uuid>)> = sqlx::query_as(&format!(
         r#"WITH removed AS (
                DELETE FROM status_page_components spc
-               USING unnest($1::uuid[], $2::uuid[]) AS r(page, target)
+               USING unnest($1::uuid[], $2::uuid[], $4::uuid[]) AS r(page, target, left_group)
                WHERE spc.status_page_id = r.page AND spc.target_id = r.target
                  AND spc.org_id = $3
-               RETURNING spc.status_page_id, spc.target_id, spc.public_name, spc.share_id
+               RETURNING spc.status_page_id, spc.target_id, spc.public_name, spc.share_id,
+                         r.left_group
            ), leaving AS (
-               SELECT r.status_page_id, r.target_id,
-                      COALESCE(NULLIF(r.public_name, ''), t.name) AS name
+               SELECT r.status_page_id, r.target_id, {public_name} AS name
                FROM removed r
                JOIN targets t ON t.id = r.target_id AND t.org_id = $3
            ), windows AS (
@@ -313,10 +343,16 @@ pub(crate) async fn delete_rows(
         keep_windows = crate::storage::maintenance::keep_started_windows_sql("leaving", "$3", None),
         ever_public = crate::storage::incidents::ever_public_sql("i", "$3"),
         kept_days = crate::storage::maintenance::PAGE_HISTORY_DAYS,
+        public_name = crate::storage::status_pages::public_name_under_sql(
+            "r",
+            "t",
+            "COALESCE(r.left_group, t.group_id)"
+        ),
     ))
     .bind(&pages)
     .bind(&targets)
     .bind(org.0)
+    .bind(&left)
     .fetch_all(&mut **tx)
     .await
     .map_err(db("remove page rows"))?;
@@ -528,6 +564,48 @@ pub async fn update(
     tx.commit().await.map_err(db("update section: commit"))
 }
 
+/// Saves how the section shows its members. False when it is not on the page.
+pub async fn set_member_display(
+    pool: &PgPool,
+    org: OrgId,
+    page: Uuid,
+    section: Uuid,
+    display: MemberDisplay,
+    actor: Option<UserId>,
+) -> Result<bool> {
+    let mut tx = pool.begin().await.map_err(db("section display: begin"))?;
+    let changed: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE status_page_sections \
+         SET member_display = $4, updated_by = $5, updated_at = now() \
+         WHERE id = $1 AND status_page_id = $2 AND org_id = $3 RETURNING id",
+    )
+    .bind(section)
+    .bind(page)
+    .bind(org.0)
+    .bind(display.as_db_str())
+    .bind(actor.map(|u| u.0))
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db("section display"))?;
+    if changed.is_none() {
+        return Ok(false);
+    }
+    record_audit_tx(
+        &mut tx,
+        org,
+        actor,
+        "status_page.section_updated",
+        serde_json::json!({
+            "page_id": page,
+            "section_id": section,
+            "member_display": display.as_db_str(),
+        }),
+    )
+    .await?;
+    tx.commit().await.map_err(db("section display: commit"))?;
+    Ok(true)
+}
+
 /// Removes the section and its members' rows.
 pub async fn remove(
     pool: &PgPool,
@@ -566,6 +644,7 @@ pub async fn remove(
     .fetch_all(&mut *tx)
     .await
     .map_err(db("remove section: rows"))?;
+    let rows: Vec<LeavingRow> = rows.into_iter().map(Into::into).collect();
     let mut change = remove_rows(&mut tx, org, &rows, actor).await?;
     change.pages.insert(page);
     sqlx::query("DELETE FROM status_page_sections WHERE id = $1 AND org_id = $2")

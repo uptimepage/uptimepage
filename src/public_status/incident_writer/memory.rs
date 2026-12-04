@@ -39,6 +39,7 @@ pub struct MemIncident {
     pub regions_up: Vec<String>,
     pub recovering_since: Option<DateTime<Utc>>,
     pub recovered: Vec<Recovered>,
+    pub unconfirmed_since: Option<DateTime<Utc>>,
 }
 
 impl InMemoryIncidentStore {
@@ -53,6 +54,17 @@ impl InMemoryIncidentStore {
             .get(&target_id)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// As a resume or a plan release leaves an open incident.
+    #[cfg(test)]
+    pub fn mark_unconfirmed(&self, incident_id: Uuid, since: DateTime<Utc>) {
+        let mut g = self.inner.lock();
+        for inc in g.by_target.values_mut().flatten() {
+            if inc.id == incident_id {
+                inc.unconfirmed_since = Some(since);
+            }
+        }
     }
 
     pub fn insert_count(&self) -> u64 {
@@ -92,6 +104,7 @@ impl IncidentStore for InMemoryIncidentStore {
                     worst_status: i.status_at_start,
                     recovering_since: i.recovering_since,
                     recovered: i.recovered.clone(),
+                    unconfirmed_since: i.unconfirmed_since,
                 })
                 .collect();
             if !open.is_empty() {
@@ -119,6 +132,7 @@ impl IncidentStore for InMemoryIncidentStore {
                 worst_status: i.status_at_start,
                 recovering_since: i.recovering_since,
                 recovered: i.recovered.clone(),
+                unconfirmed_since: i.unconfirmed_since,
             });
         Ok(open)
     }
@@ -168,6 +182,7 @@ impl IncidentStore for InMemoryIncidentStore {
             regions_up: new.regions_up,
             recovering_since: None,
             recovered: Vec::new(),
+            unconfirmed_since: None,
         });
         g.inserts += 1;
         Ok(Some(id))
@@ -221,6 +236,19 @@ impl IncidentStore for InMemoryIncidentStore {
                 if inc.recovering_since == Some(recovered.from) {
                     inc.recovering_since = None;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    async fn confirm(&self, _org: OrgId, incident_id: Uuid, since: DateTime<Utc>) -> Result<()> {
+        let mut g = self.inner.lock();
+        for inc in g.by_target.values_mut().flatten() {
+            if inc.id == incident_id
+                && inc.ended_at.is_none()
+                && inc.unconfirmed_since == Some(since)
+            {
+                inc.unconfirmed_since = None;
             }
         }
         Ok(())

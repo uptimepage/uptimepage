@@ -94,7 +94,12 @@ impl Outage {
             })
     }
 
+    /// A section's outage has no members: it is open until the section is
+    /// seen out of it.
     pub fn any_open(&self) -> bool {
+        if self.members.is_empty() {
+            return self.recovered_at.is_none();
+        }
         self.members.iter().any(|m| m.closed_at.is_none())
     }
 
@@ -150,13 +155,17 @@ pub struct MemberFacts {
     pub resolved_at: Option<DateTime<Utc>>,
     /// Still a component of the page, not held, page served.
     pub shows: bool,
+    /// Its section goes by a rule of its own on the page, so the page tells
+    /// the section's outage and no longer the member's.
+    pub ruled: bool,
 }
 
 /// Brings a member up to date: closed when its incident ended or it left the
 /// page, open again when its incident was reopened and the page shows it.
 /// Returns whether anything changed.
 /// A member that left the page while down keeps no end: whatever its
-/// incident does later is not the page's news.
+/// incident does later is not the page's news. One whose section took over
+/// ends here as a recovery does, so an outage that was told is told over.
 pub fn reconcile(member: &mut Member, facts: MemberFacts, now: DateTime<Utc>) -> bool {
     let before = member.clone();
     match (facts.ended_at, member.closed_at) {
@@ -164,14 +173,81 @@ pub fn reconcile(member: &mut Member, facts: MemberFacts, now: DateTime<Utc>) ->
             member.ended_at = Some(ended);
             member.closed_at = Some(facts.resolved_at.unwrap_or(ended));
         }
+        (None, None) if facts.ruled => {
+            member.ended_at = Some(now);
+            member.closed_at = Some(now);
+        }
         (None, None) if !facts.shows => member.closed_at = Some(now),
-        (None, Some(_)) if facts.shows => {
+        (None, Some(_)) if facts.shows && !facts.ruled => {
             member.ended_at = None;
             member.closed_at = None;
         }
         _ => {}
     }
     *member != before
+}
+
+/// How old a reading of a page may be and still stand for the present: a
+/// page whose build fails keeps serving the last one that worked, and a pass
+/// on another instance may have planned since the one this instance remembers.
+pub const SIGHT_MAX_AGE: Duration = Duration::seconds(60);
+
+/// What a page said of a section that goes by a rule of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sight {
+    /// When the page was read.
+    pub at: DateTime<Utc>,
+    pub outage: bool,
+    /// When the members' record has that outage begin, or the last one end.
+    pub edge: Option<DateTime<Utc>>,
+}
+
+impl Sight {
+    pub fn stale(&self, now: DateTime<Utc>) -> bool {
+        now - self.at > SIGHT_MAX_AGE
+    }
+
+    /// When the section crossed its rule. That is the edge in the members'
+    /// record only when the pass before saw the other side and read the page
+    /// before that edge. Otherwise what is judged changed, a rule or who is a
+    /// member, or nothing is known of the time before, and the crossing is
+    /// this pass: never a time the section was not seen on the other side of.
+    fn crossed_at(&self, last: Option<Sight>, now: DateTime<Utc>) -> DateTime<Utc> {
+        let other_side = last.filter(|l| l.outage != self.outage && !l.stale(now));
+        match (self.edge, other_side) {
+            (Some(edge), Some(last)) if last.at < edge => edge.min(now),
+            _ => now,
+        }
+    }
+}
+
+/// Brings a section's outage up to what the page says now: opened when the
+/// section is first seen in outage, marked recovered when it is seen out of
+/// it, and continued when it is back in outage before it ended. `last` is
+/// what the pass before this one saw. Returns whether anything changed.
+pub fn observe(
+    outage: &mut Option<Outage>,
+    sight: Sight,
+    last: Option<Sight>,
+    now: DateTime<Utc>,
+) -> bool {
+    match (outage.as_mut(), sight.outage) {
+        (None, true) => {
+            *outage = Some(Outage {
+                opened_at: now,
+                started_at: sight.crossed_at(last, now),
+                recovered_at: None,
+                members: Vec::new(),
+            });
+            true
+        }
+        (Some(open), true) => open.recovered_at.take().is_some(),
+        (Some(open), false) if open.recovered_at.is_none() => {
+            open.recovered_at = Some(sight.crossed_at(last, now).max(open.started_at));
+            true
+        }
+        _ => false,
+    }
 }
 
 impl Outage {
@@ -464,6 +540,7 @@ mod tests {
             ended_at: None,
             resolved_at: None,
             shows: true,
+            ruled: false,
         };
         assert!(!reconcile(&mut m, down, now));
 
@@ -471,6 +548,7 @@ mod tests {
             ended_at: Some(at("10:30:00")),
             resolved_at: Some(at("10:33:00")),
             shows: true,
+            ruled: false,
         };
         assert!(reconcile(&mut m, ended, now));
         assert_eq!(m.closed_at, Some(at("10:33:00")));
@@ -483,6 +561,7 @@ mod tests {
             ended_at: None,
             resolved_at: None,
             shows: false,
+            ruled: false,
         };
         assert!(reconcile(&mut m, gone, now));
         assert_eq!(m.closed_at, Some(now), "removed while down closes now");
@@ -508,6 +587,7 @@ mod tests {
             ended_at: Some(at(end)),
             resolved_at: Some(at(posted)),
             shows: true,
+            ruled: false,
         };
         reconcile(
             &mut o.members[0],
@@ -523,5 +603,143 @@ mod tests {
         );
         o.refresh();
         assert_eq!(o.recovered_at, Some(at("10:08:00")));
+    }
+    fn sight(read: &str, outage: bool, edge: Option<&str>) -> Sight {
+        Sight {
+            at: at(read),
+            outage,
+            edge: edge.map(at),
+        }
+    }
+
+    #[test]
+    fn a_member_whose_section_took_over_ends_as_a_recovery_does() {
+        let now = at("10:20:00");
+        let down = |ruled| MemberFacts {
+            ended_at: None,
+            resolved_at: None,
+            shows: true,
+            ruled,
+        };
+        let mut m = incident(1, 1, "10:00:00", None);
+        assert!(reconcile(&mut m, down(true), now));
+        assert_eq!((m.ended_at, m.closed_at), (Some(now), Some(now)));
+        assert!(
+            !reconcile(&mut m, down(true), at("10:21:00")),
+            "it stays closed while its section speaks for it"
+        );
+        assert!(reconcile(&mut m, down(false), at("10:22:00")));
+        assert_eq!(
+            (m.ended_at, m.closed_at),
+            (None, None),
+            "back on the default rule and still down, it is the page's news again"
+        );
+    }
+
+    #[test]
+    fn a_sections_outage_starts_at_the_edge_only_when_the_pass_before_saw_it_clear() {
+        let now = at("12:00:05");
+        let seen = sight("12:00:04", true, Some("12:00:02"));
+        let started = |last: Option<Sight>| {
+            let mut outage = None;
+            assert!(observe(&mut outage, seen, last, now));
+            let outage = outage.unwrap();
+            assert_eq!(outage.opened_at, now);
+            assert!(outage.members.is_empty());
+            outage.started_at
+        };
+
+        let clear = sight("11:59:59", false, None);
+        assert_eq!(started(Some(clear)), at("12:00:02"));
+        assert_eq!(started(None), now, "nothing is known of the time before");
+        let late = sight("12:00:03", false, None);
+        assert_eq!(
+            started(Some(late)),
+            now,
+            "it read clear after that edge, so something else changed"
+        );
+        let old = sight("11:58:00", false, None);
+        assert_eq!(started(Some(old)), now, "another pass may have run since");
+        let already = sight("11:59:59", true, Some("11:00:00"));
+        assert_eq!(started(Some(already)), now);
+
+        let mut outage = None;
+        let unrecorded = sight("12:00:04", true, None);
+        assert!(observe(&mut outage, unrecorded, Some(clear), now));
+        assert_eq!(outage.unwrap().started_at, now);
+    }
+
+    #[test]
+    fn a_sections_outage_recovers_continues_and_ends_like_a_monitors() {
+        let lookback = Duration::hours(24);
+        let mut outage = None;
+        let down = sight("12:00:04", true, Some("12:00:02"));
+        observe(
+            &mut outage,
+            down,
+            Some(sight("11:59:59", false, None)),
+            at("12:00:05"),
+        );
+        assert!(
+            !observe(
+                &mut outage,
+                sight("12:00:09", true, Some("12:00:02")),
+                Some(down),
+                at("12:00:10")
+            ),
+            "a second pass over the same state changes nothing"
+        );
+        let open = outage.clone().unwrap();
+        assert!(open.gathering(at("12:01:04")));
+        assert!(open.starts(at("12:01:05"), lookback));
+
+        let back = sight("12:10:04", false, Some("12:10:01"));
+        let before = sight("12:09:59", true, Some("12:00:02"));
+        assert!(observe(&mut outage, back, Some(before), at("12:10:05")));
+        let recovered = outage.clone().unwrap();
+        assert_eq!(recovered.recovered_at, Some(at("12:10:01")));
+        assert!(!recovered.starts(at("12:10:05"), lookback));
+        assert!(!recovered.resolvable(at("12:15:00")));
+        assert!(recovered.resolvable(at("12:15:01")));
+        assert!(!observe(&mut outage, back, Some(back), at("12:10:10")));
+
+        let again = sight("12:14:04", true, Some("12:14:00"));
+        assert!(observe(&mut outage, again, Some(back), at("12:14:05")));
+        let continued = outage.clone().unwrap();
+        assert_eq!(continued.recovered_at, None);
+        assert_eq!(
+            continued.started_at,
+            at("12:00:02"),
+            "the same outage goes on"
+        );
+        assert!(!continued.resolvable(at("12:20:00")));
+
+        let mut unseen = Some(continued);
+        assert!(observe(
+            &mut unseen,
+            sight("12:30:04", false, None),
+            None,
+            at("12:30:05")
+        ));
+        assert_eq!(
+            unseen.unwrap().recovered_at,
+            Some(at("12:30:05")),
+            "no member's recovery is on record: a rule or a member changed"
+        );
+        let mut none = None;
+        assert!(!observe(
+            &mut none,
+            sight("12:30:04", false, None),
+            None,
+            at("12:30:05")
+        ));
+        assert!(none.is_none());
+    }
+
+    #[test]
+    fn a_reading_older_than_a_minute_does_not_stand_for_now() {
+        let read = sight("12:00:00", true, None);
+        assert!(!read.stale(at("12:01:00")));
+        assert!(read.stale(at("12:01:01")));
     }
 }

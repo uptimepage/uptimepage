@@ -14,7 +14,6 @@
 //! org's compute failure can never serve another org's stale data, and a hot
 //! org's recompute can't block another org's request.
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,6 +26,8 @@ use uuid::Uuid;
 
 use crate::config::PublicStatusConfig;
 use crate::domain::{Locale, PublicStatusPage, StatusPageId};
+
+use super::roster::PageRoster;
 
 /// 90-day reference to an incident or a maintenance window, used only by the
 /// HTML popover matcher. Slim by design — full detail lives on
@@ -51,15 +52,15 @@ pub enum MarkerKind {
     Maintenance { starts_at: DateTime<Utc> },
 }
 
-/// Cache value: page + history markers + the page's `target_id → public name`
-/// map, each Arc-wrapped for cheap split. `component_names` is the same map the
-/// aggregator builds for the page render, reused by the incident list/detail
-/// paths so they don't re-run the component JOIN per request.
+/// Cache value: page + history markers + who is on the page under which
+/// name, each Arc-wrapped for cheap split. `roster` is the one the aggregator
+/// builds for the page render, reused by the incident list/detail paths so
+/// they don't re-run the component JOIN per request.
 #[derive(Debug, Clone)]
 pub struct PageData {
     pub page: Arc<PublicStatusPage>,
     pub history_markers: Arc<Vec<HistoryMarker>>,
-    pub component_names: Arc<HashMap<Uuid, String>>,
+    pub roster: Arc<PageRoster>,
     pub settings: PageSettings,
 }
 
@@ -76,7 +77,7 @@ impl From<PublicStatusPage> for PageData {
         Self {
             page: Arc::new(page),
             history_markers: Arc::new(Vec::new()),
-            component_names: Arc::new(HashMap::new()),
+            roster: Arc::new(PageRoster::default()),
             settings: PageSettings::default(),
         }
     }
@@ -86,22 +87,22 @@ impl
     From<(
         PublicStatusPage,
         Vec<HistoryMarker>,
-        HashMap<Uuid, String>,
+        PageRoster,
         PageSettings,
     )> for PageData
 {
     fn from(
-        (page, markers, names, settings): (
+        (page, markers, roster, settings): (
             PublicStatusPage,
             Vec<HistoryMarker>,
-            HashMap<Uuid, String>,
+            PageRoster,
             PageSettings,
         ),
     ) -> Self {
         Self {
             page: Arc::new(page),
             history_markers: Arc::new(markers),
-            component_names: Arc::new(names),
+            roster: Arc::new(roster),
             settings,
         }
     }

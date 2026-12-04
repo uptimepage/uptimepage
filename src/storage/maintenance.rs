@@ -421,8 +421,7 @@ impl MaintenanceStore for PgMaintenanceStore {
                        WHERE mwc.maintenance_id = $1 AND mwc.org_id = $2
                          AND NOT mwc.target_id = ANY($3) AND {started}
                    ), leaving AS (
-                       SELECT c.status_page_id, c.target_id,
-                              COALESCE(NULLIF(c.public_name, ''), t.name) AS name
+                       SELECT c.status_page_id, c.target_id, {public_name} AS name
                        FROM maintenance_window_components mwc
                        JOIN status_page_components c
                          ON c.target_id = mwc.target_id AND c.org_id = mwc.org_id
@@ -433,6 +432,7 @@ impl MaintenanceStore for PgMaintenanceStore {
                    {keep}"#,
                 started = started_sql("mw.", "now()"),
                 keep = keep_started_windows_sql("leaving", "$2", Some("$1")),
+                public_name = crate::storage::status_pages::public_name_sql("c", "t"),
             ))
             .bind(id)
             .bind(org.0)

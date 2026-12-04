@@ -29,6 +29,8 @@ fn sample_page() -> PublicStatusPage {
         site_name: "Acme".into(),
         groups: vec![PublicComponentGroup {
             status: None,
+            member_display: Default::default(),
+            summary: None,
             name: Some("API".into()),
             components: vec![PublicComponent {
                 id: Uuid::nil(),
@@ -348,6 +350,7 @@ fn active_incident_banner_renders_when_present() {
     p.active_incidents.push(PublicIncident {
         id: Uuid::nil(),
         component_id: Some(Uuid::nil()),
+        monitor: Some(Uuid::nil()),
         component_name: "Gateway".into(),
         title: "Latency spike".into(),
         description: None,
@@ -366,6 +369,7 @@ fn active_incident_banner_renders_when_present() {
         recovered: Vec::new(),
         paused: Default::default(),
         recovering: false,
+        automatic: false,
     });
     let view = build_view(&p, &[], &Default::default(), all_tab(), Tr::default());
     let html = StatusFullPage {
@@ -801,6 +805,7 @@ fn incident_detail_renders() {
     let inc = PublicIncident {
         id: Uuid::nil(),
         component_id: Some(Uuid::nil()),
+        monitor: Some(Uuid::nil()),
         component_name: "Gateway".into(),
         title: "Latency spike".into(),
         description: None,
@@ -827,6 +832,7 @@ fn incident_detail_renders() {
         recovered: Vec::new(),
         paused: Default::default(),
         recovering: false,
+        automatic: false,
     };
     let detail = IncidentDetailView::from_incident(&inc, Utc::now(), Tr::default());
     let html = IncidentDetailPage {
@@ -1248,6 +1254,7 @@ fn fake_incident(started_at: DateTime<Utc>, id_low: u8, title: &str) -> PublicIn
     PublicIncident {
         id: Uuid::from_bytes(id_bytes),
         component_id: Some(Uuid::nil()),
+        monitor: Some(Uuid::nil()),
         component_name: "API".into(),
         title: title.into(),
         description: None,
@@ -1261,6 +1268,7 @@ fn fake_incident(started_at: DateTime<Utc>, id_low: u8, title: &str) -> PublicIn
         recovered: Vec::new(),
         paused: Default::default(),
         recovering: false,
+        automatic: false,
     }
 }
 
@@ -1302,10 +1310,10 @@ fn bucket_by_month_groups_consecutive_incidents() {
         affected_component_names: vec!["API".into()],
     };
     let items = vec![
-        HistoryEntry::Incident(fake_incident(may_a, 1, "May late")),
+        HistoryEntry::from(fake_incident(may_a, 1, "May late")),
         HistoryEntry::Maintenance(window),
-        HistoryEntry::Incident(fake_incident(may_b, 2, "May early")),
-        HistoryEntry::Incident(fake_incident(apr, 3, "April")),
+        HistoryEntry::from(fake_incident(may_b, 2, "May early")),
+        HistoryEntry::from(fake_incident(apr, 3, "April")),
     ];
     let buckets = bucket_by_month(items, &HOST, now, Tr::default());
     assert_eq!(buckets.len(), 2);
@@ -1343,7 +1351,7 @@ fn archive_page_renders_buckets_and_next_link() {
     let started = chrono::DateTime::parse_from_rfc3339("2026-05-22T10:00:00Z")
         .unwrap()
         .with_timezone(&Utc);
-    let items = vec![HistoryEntry::Incident(fake_incident(
+    let items = vec![HistoryEntry::from(fake_incident(
         started,
         1,
         "ECS rolled back",
@@ -1973,4 +1981,126 @@ fn a_page_at_its_own_address_or_on_its_own_host_stays_put() {
     let none = PageInPath::default();
     assert!(own_path(&served(PagePaths::host()), &none, &uri).is_none());
     assert!(own_path(&served(PagePaths::primary()), &none, &uri).is_none());
+}
+
+fn carded_page() -> (PublicStatusPage, Uuid, Uuid) {
+    let (section, member) = (Uuid::from_u128(7), Uuid::from_u128(8));
+    let mut page = sample_page();
+    let group = &mut page.groups[0];
+    group.name = Some("DNS".into());
+    group.status = Some(OverallState::MinorDisruption);
+    group.member_display = crate::domain::MemberDisplay::Collapsed;
+    group.components[0].id = member;
+    group.components[0].name = "ns1".into();
+    group.components[0].detail_url = Some("/m/abc".into());
+    let mut history = vec![DayState::Operational; HISTORY_LEN];
+    history[HISTORY_LEN - 1] = DayState::Degraded;
+    let mut downtime = vec![Downtime::default(); HISTORY_LEN];
+    downtime[HISTORY_LEN - 1].degraded_secs = 600;
+    group.summary = Some(crate::domain::PublicGroupSummary {
+        id: section,
+        members: vec![member],
+        current_status: PublicComponentStatus::Degraded,
+        history,
+        downtime,
+        checked: vec![true; HISTORY_LEN],
+        uptime_pct: Some(100.0),
+    });
+    (page, section, member)
+}
+
+fn render_region(page: &PublicStatusPage, silenced: &std::collections::HashSet<Uuid>) -> String {
+    let view = build_view(page, &[], silenced, all_tab(), Tr::default());
+    StatusRegion {
+        tr: Tr::default(),
+        view,
+    }
+    .render()
+    .unwrap()
+}
+
+#[test]
+fn a_collapsed_section_is_one_card_with_its_members_folded_inside() {
+    let (page, section, member) = carded_page();
+    let html = render_region(&page, &Default::default());
+
+    assert!(
+        !html.contains("<h2 id=\"group-1-heading\""),
+        "the card is the heading"
+    );
+    assert!(html.contains(r#"<section aria-label="DNS" class="space-y-3">"#));
+    assert!(html.contains(r#"<span class="shrink-0 text-xs text-quiet">1 component</span>"#));
+    let fold = format!(
+        r#"<details class="past-earlier card-members" id="members-{section}" data-keep-open>"#
+    );
+    let (card, members) = html.split_once(&fold).expect("the members fold");
+    assert!(card.contains(&format!(r#"data-comp="{section}""#)));
+    assert!(card.contains("Degraded"));
+    assert!(!card.contains("/m/abc"), "a card has no detail link");
+    assert!(members.contains("show components"));
+    assert!(members.contains(&format!(r#"data-comp="{member}""#)));
+    assert!(members.contains("/m/abc"));
+
+    let view = build_view(&page, &[], &Default::default(), all_tab(), Tr::default());
+    let blob: serde_json::Value = serde_json::from_str(&view.day_strip_json).unwrap();
+    let day = &blob[section.to_string()]["days"][HISTORY_LEN - 1];
+    assert_eq!(blob[section.to_string()]["name"], "DNS");
+    assert_eq!(day["spans"][0]["duration"], "10m", "{day}");
+    assert!(blob[member.to_string()].is_object());
+}
+
+#[test]
+fn a_card_links_each_day_to_its_members_incidents_once() {
+    let (mut page, section, member) = carded_page();
+    let other = Uuid::from_u128(9);
+    page.groups[0].summary.as_mut().unwrap().members.push(other);
+    let incident = Uuid::from_u128(40);
+    let marker = |component_id| HistoryMarker {
+        kind: MarkerKind::Incident,
+        id: incident,
+        component_id,
+        title: "Resolver errors".into(),
+        started_at: page.generated_at - ChronoDuration::minutes(30),
+        ended_at: None,
+    };
+    let view = build_view(
+        &page,
+        &[marker(member), marker(other)],
+        &Default::default(),
+        all_tab(),
+        Tr::default(),
+    );
+    let blob: serde_json::Value = serde_json::from_str(&view.day_strip_json).unwrap();
+    let related = blob[section.to_string()]["days"][HISTORY_LEN - 1]["related"]
+        .as_array()
+        .unwrap();
+    assert_eq!(related.len(), 1, "{related:?}");
+    assert_eq!(related[0]["title"], "Resolver errors");
+}
+
+#[test]
+fn a_card_reads_no_data_only_when_every_member_is_silent() {
+    let (mut page, _, member) = carded_page();
+    let other = Uuid::from_u128(9);
+    page.groups[0].summary.as_mut().unwrap().members.push(other);
+    let text = DayText::new(Tr::default(), page.generated_at, HISTORY_LEN);
+
+    let one = std::collections::HashSet::from([member]);
+    let card = build_group(&page.groups[0], &one, &text).card.unwrap();
+    assert_eq!(card.status_label, "Degraded");
+    assert_eq!(card.note.as_deref(), Some("2 components"));
+
+    let both = std::collections::HashSet::from([member, other]);
+    let card = build_group(&page.groups[0], &both, &text).card.unwrap();
+    assert_eq!(card.status_label, "No data");
+}
+
+#[test]
+fn a_card_without_member_rows_stands_alone() {
+    let (mut page, section, _) = carded_page();
+    page.groups[0].components.clear();
+    let html = render_region(&page, &Default::default());
+    assert!(html.contains(&format!(r#"data-comp="{section}""#)));
+    assert!(!html.contains("card-members"));
+    assert!(!html.contains("No public components have been configured yet."));
 }

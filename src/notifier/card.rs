@@ -121,6 +121,7 @@ pub enum CardTemplate {
     GroupDeleted,
     NoData,
     DataResumed,
+    BelowRule,
 }
 
 impl CardTemplate {
@@ -136,6 +137,7 @@ impl CardTemplate {
             NotificationReason::GroupDeleted => Self::GroupDeleted,
             NotificationReason::NoData => Self::NoData,
             NotificationReason::DataResumed => Self::DataResumed,
+            NotificationReason::BelowRule => Self::BelowRule,
         }
     }
 
@@ -198,6 +200,13 @@ impl CardTemplate {
             }
             Self::NoData => card.fields.push(CardField::time("Since", n.started_at)),
             Self::DataResumed => {}
+            Self::BelowRule => {
+                card.fields.push(CardField::time("Since", n.started_at));
+                card.error = n
+                    .error_sample
+                    .as_deref()
+                    .map(|e| truncate_chars(e, MAX_ERROR_CHARS));
+            }
         }
         card
     }
@@ -209,7 +218,7 @@ impl CardTemplate {
                 IncidentSeverity::Major => CardTone::Major,
                 IncidentSeverity::Minor => CardTone::Minor,
             },
-            Self::NoData => CardTone::Warning,
+            Self::NoData | Self::BelowRule => CardTone::Warning,
             Self::Resolved => CardTone::Recovered,
             Self::MonitorDeleted | Self::GroupDeleted => CardTone::Closed,
             // An outage that ended and a monitor that started reporting again
@@ -230,6 +239,10 @@ impl CardTemplate {
             Self::GroupDeleted => GROUP_DELETED_MESSAGE.into(),
             Self::NoData => "No data: monitoring interrupted, no check results received".into(),
             Self::DataResumed => "Monitoring resumed, receiving check results again".into(),
+            Self::BelowRule => match n.member_state() {
+                "degraded" => "Degraded, below its group's alert rule".into(),
+                _ => "Down, below its group's alert rule".into(),
+            },
         }
     }
 }

@@ -23,18 +23,22 @@ use uptimepage::storage::{
     create_org_with_owner,
 };
 
-struct Fixture {
-    pool: PgPool,
-    org: OrgId,
-    targets: PostgresTargetStore,
-    groups: PgMonitorGroupStore,
-    pages: PgStatusPageStore,
-    page: StatusPageId,
+pub(crate) struct Fixture {
+    pub(crate) pool: PgPool,
+    pub(crate) org: OrgId,
+    pub(crate) targets: PostgresTargetStore,
+    pub(crate) groups: PgMonitorGroupStore,
+    pub(crate) pages: PgStatusPageStore,
+    pub(crate) page: StatusPageId,
 }
 
 impl Fixture {
-    async fn new() -> Option<Self> {
-        let pool = common::pg_pool_from_env().await?;
+    pub(crate) async fn new() -> Option<Self> {
+        Some(Self::on(common::pg_pool_from_env().await?).await)
+    }
+
+    /// An org with one enabled page, in the database behind `pool`.
+    pub(crate) async fn on(pool: PgPool) -> Self {
         let user = common::make_user(&pool, "sec").await;
         let org = create_org_with_owner(&pool, user, &common::unique_slug("sec"), "Co")
             .await
@@ -59,17 +63,17 @@ impl Fixture {
             .unwrap()
             .unwrap()
             .id;
-        Some(Self {
+        Self {
             targets: PostgresTargetStore::from_pool(pool.clone(), None),
             groups: PgMonitorGroupStore::new(pool.clone()),
             pages,
             pool,
             org,
             page,
-        })
+        }
     }
 
-    async fn group(&self, name: &str) -> Uuid {
+    pub(crate) async fn group(&self, name: &str) -> Uuid {
         self.groups
             .create(
                 self.org,
@@ -83,7 +87,7 @@ impl Fixture {
             .id
     }
 
-    async fn monitor(&self, name: &str, group: Option<Uuid>) -> Uuid {
+    pub(crate) async fn monitor(&self, name: &str, group: Option<Uuid>) -> Uuid {
         let new = NewTarget {
             name: name.into(),
             check: CheckSpec::Http(common::default_http_check(
@@ -111,7 +115,7 @@ impl Fixture {
             .id
     }
 
-    async fn by_hand(&self, target: Uuid, public_name: Option<&str>) {
+    pub(crate) async fn by_hand(&self, target: Uuid, public_name: Option<&str>) {
         self.pages
             .add_component(
                 self.org,
@@ -141,7 +145,7 @@ impl Fixture {
             .collect()
     }
 
-    async fn move_to(&self, target: Uuid, group: Option<Uuid>) {
+    pub(crate) async fn move_to(&self, target: Uuid, group: Option<Uuid>) {
         self.targets
             .update(
                 self.org,

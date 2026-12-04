@@ -402,13 +402,25 @@ fn name_list(names: &[&str], tr: Tr) -> String {
     )
 }
 
+/// Whether both are on one component as the page shows it: a monitor its
+/// section hides is the section there, whichever member it is.
+fn on_one_component(a: &PublicIncident, b: &PublicIncident) -> bool {
+    match (a.component_id, b.component_id) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => {
+            a.monitor.is_some() && b.monitor.is_some() && a.component_name == b.component_name
+        }
+        _ => false,
+    }
+}
+
 /// Only closed incidents are compared, so both ends are known.
 fn belong_together(a: &PublicIncident, b: &PublicIncident) -> bool {
     let (Some(a_end), Some(b_end)) = (a.ended_at, b.ended_at) else {
         return false;
     };
     let overlap = a.started_at < b_end && b.started_at < a_end;
-    if a.component_id.is_some() && a.component_id == b.component_id {
+    if on_one_component(a, b) {
         let gap = if a.started_at <= b.started_at {
             b.started_at - a_end
         } else {
@@ -576,6 +588,7 @@ mod tests {
         PublicIncident {
             id: Uuid::now_v7(),
             component_id: Some(component),
+            monitor: Some(component),
             component_name: name.into(),
             title: format!("{name} error"),
             description: None,
@@ -598,6 +611,7 @@ mod tests {
             recovered: Vec::new(),
             paused: Default::default(),
             recovering: false,
+            automatic: false,
         }
     }
 
@@ -812,16 +826,32 @@ mod tests {
     }
 
     #[test]
+    fn hidden_members_fold_as_their_section_whichever_failed() {
+        let under = |start| {
+            let mut i = incident(Uuid::now_v7(), "DNS", start, 4, Major);
+            i.component_id = None;
+            i
+        };
+        let incidents = vec![under(at(5, 10, 0)), under(at(5, 10, 30))];
+        let past = build_past(
+            &incidents,
+            &[],
+            HistoryTab::All,
+            &PagePaths::host(),
+            now(),
+            Tr::default(),
+        );
+        assert_eq!(past.recent.len(), 1, "no row tells one member from another");
+    }
+
+    #[test]
     fn the_archive_lists_an_open_incident_on_its_own_row() {
         let c = Uuid::now_v7();
         let mut open = incident(c, "WEBMAIL", at(8, 11, 0), 0, Major);
         open.ended_at = None;
         let incidents = vec![open, incident(c, "WEBMAIL", at(8, 10, 40), 5, Major)];
-        let entries: Vec<HistoryEntry> = incidents
-            .iter()
-            .cloned()
-            .map(HistoryEntry::Incident)
-            .collect();
+        let entries: Vec<HistoryEntry> =
+            incidents.iter().cloned().map(HistoryEntry::from).collect();
         let rows = build_rows(&entries, &PagePaths::host(), now(), Tr::default());
         assert_eq!(rows.len(), 2, "an open incident never folds");
         assert!(rows[0].ongoing);

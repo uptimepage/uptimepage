@@ -61,6 +61,8 @@ impl PublicSource for BadgeSource {
             site_name: "uptimepage".into(),
             groups: vec![PublicComponentGroup {
                 status: None,
+                member_display: Default::default(),
+                summary: None,
                 name: Some("Edge".into()),
                 components: vec![component],
             }],

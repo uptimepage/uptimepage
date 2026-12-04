@@ -48,6 +48,7 @@ impl IncidentAlert {
             NotificationReason::NoData
             | NotificationReason::MonitorDeleted
             | NotificationReason::GroupDeleted => Tone::Info,
+            NotificationReason::BelowRule => Tone::Warn,
             _ => match self.severity {
                 IncidentSeverity::Minor => Tone::Warn,
                 _ => Tone::Bad,
@@ -70,6 +71,7 @@ impl IncidentAlert {
             NotificationReason::NoData => "MONITORING INTERRUPTED".into(),
             NotificationReason::DataResumed => "MONITORING RESUMED".into(),
             NotificationReason::Reminder => format!("{sev} INCIDENT STILL OPEN"),
+            NotificationReason::BelowRule => "BELOW THE ALERT RULE".into(),
         }
     }
 

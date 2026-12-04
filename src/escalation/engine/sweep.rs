@@ -174,6 +174,11 @@ impl Planned {
         self.items.is_empty()
     }
 
+    /// Drops the rows whose channel `keep` turns down.
+    pub(super) fn retain_channels(&mut self, keep: impl Fn(&NotificationChannel) -> bool) {
+        self.items.retain(|(_, c)| c.as_ref().is_none_or(&keep));
+    }
+
     pub(super) fn into_items(self) -> Vec<(NewIncidentNotification, Option<NotificationChannel>)> {
         self.items
     }
