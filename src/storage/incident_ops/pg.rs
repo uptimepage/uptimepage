@@ -306,15 +306,16 @@ struct NotifRow {
     acked_at: Option<DateTime<Utc>>,
 }
 
-fn row_to_notif(r: NotifRow) -> IncidentNotification {
-    IncidentNotification {
+/// `None` for a row whose reason this build cannot read.
+fn row_to_notif(r: NotifRow) -> Option<IncidentNotification> {
+    Some(IncidentNotification {
         id: r.id,
         incident_id: r.incident_id,
         escalation_level: r.escalation_level,
         target_user_id: r.target_user_id,
         channel_id: r.channel_id,
         transport: r.transport,
-        reason: NotificationReason::from_db_str(&r.reason),
+        reason: NotificationReason::from_db_str(&r.reason)?,
         status: NotificationStatus::from_db_str(&r.status),
         attempt: r.attempt,
         error: r.error,
@@ -324,7 +325,7 @@ fn row_to_notif(r: NotifRow) -> IncidentNotification {
         next_attempt_at: r.next_attempt_at,
         provider_receipt: r.provider_receipt,
         acked_at: r.acked_at,
-    }
+    })
 }
 
 /// Insert one internal timeline entry inside an open transaction. Assumes the
@@ -1934,7 +1935,7 @@ impl IncidentOpsStore for PgIncidentOpsStore {
             .fetch_all(&self.pool)
             .await
             .map_err(|e| anyhow::anyhow!("notifications_for: {e}"))?;
-        Ok(rows.into_iter().map(row_to_notif).collect())
+        Ok(rows.into_iter().filter_map(row_to_notif).collect())
     }
 
     async fn record_notification(&self, n: NewIncidentNotification) -> Result<Uuid> {
@@ -2217,31 +2218,41 @@ impl IncidentOpsStore for PgIncidentOpsStore {
             attempt: i32,
         }
         let queued_before = now - chrono::Duration::seconds(QUEUED_TAKEOVER_SECS);
+        // A row whose reason this build cannot read waits for a build that
+        // can, without taking a place in the batch.
+        let readable: Vec<&str> = NotificationReason::ALL
+            .iter()
+            .map(|r| r.as_db_str())
+            .collect();
         let rows: Vec<Row> = sqlx::query_as(
             r#"SELECT id, org_id, incident_id, channel_id, transport, reason, attempt
                FROM incident_notifications
                WHERE ((status = 'failed' AND attempt < $1)
                       OR (status = 'queued' AND created_at < $4))
                  AND (next_attempt_at IS NULL OR next_attempt_at <= $3)
+                 AND reason = ANY($5)
                ORDER BY next_attempt_at ASC NULLS FIRST LIMIT $2"#,
         )
         .bind(max_attempts)
         .bind(cap)
         .bind(now)
         .bind(queued_before)
+        .bind(readable)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| anyhow::anyhow!("pending_notifications: {e}"))?;
         Ok(rows
             .into_iter()
-            .map(|r| PendingNotification {
-                id: r.id,
-                org: OrgId(r.org_id),
-                incident_id: r.incident_id,
-                channel_id: r.channel_id,
-                transport: r.transport,
-                reason: NotificationReason::from_db_str(&r.reason),
-                attempt: r.attempt,
+            .filter_map(|r| {
+                Some(PendingNotification {
+                    id: r.id,
+                    org: OrgId(r.org_id),
+                    incident_id: r.incident_id,
+                    channel_id: r.channel_id,
+                    transport: r.transport,
+                    reason: NotificationReason::from_db_str(&r.reason)?,
+                    attempt: r.attempt,
+                })
             })
             .collect())
     }

@@ -647,19 +647,11 @@ impl NotificationReason {
         )
     }
 
-    pub fn from_db_str(s: &str) -> Self {
-        match s {
-            "escalated" => Self::Escalated,
-            "resolved" => Self::Resolved,
-            "reopened" => Self::Reopened,
-            "no_data" => Self::NoData,
-            "data_resumed" => Self::DataResumed,
-            "reminder" => Self::Reminder,
-            "monitor_deleted" => Self::MonitorDeleted,
-            "member_down" => Self::MemberDown,
-            "group_deleted" => Self::GroupDeleted,
-            _ => Self::Opened,
-        }
+    /// `None` for a reason this build does not know, which is what a row
+    /// written by a newer build is after a rollback. Reading one as a page
+    /// would send it.
+    pub fn from_db_str(s: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|r| r.as_db_str() == s)
     }
 }
 
@@ -1418,8 +1410,14 @@ mod transition_tests {
             assert_eq!(NotificationStatus::from_db_str(s.as_db_str()), *s);
         }
         for r in NotificationReason::ALL {
-            assert_eq!(NotificationReason::from_db_str(r.as_db_str()), *r);
+            assert_eq!(NotificationReason::from_db_str(r.as_db_str()), Some(*r));
         }
+    }
+
+    #[test]
+    fn a_reason_from_a_newer_build_is_not_read_as_a_page() {
+        assert_eq!(NotificationReason::from_db_str("from_a_newer_build"), None);
+        assert_eq!(NotificationReason::from_db_str(""), None);
     }
 }
 
