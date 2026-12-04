@@ -79,7 +79,7 @@ blurb = "Alert channels, how a monitor binds them, and what decides when an aler
 section = "guide"
 scope = "everyone"
 created = 2026-07-22
-lastmod = 2026-11-21
+lastmod = 2026-12-06
 
 [[page]]
 slug = "groups"
@@ -89,7 +89,7 @@ blurb = "A label for related monitors, or one incident and one page for all of t
 section = "guide"
 scope = "everyone"
 created = 2026-10-28
-lastmod = 2026-10-29
+lastmod = 2026-12-06
 
 [[page]]
 slug = "alert-sources"
@@ -109,7 +109,7 @@ blurb = "The customer-facing surface: components, incidents, maintenance, badges
 section = "guide"
 scope = "everyone"
 created = 2026-07-22
-lastmod = 2026-12-03
+lastmod = 2026-12-06
 
 [[page]]
 slug = "per-org-status"
@@ -179,7 +179,7 @@ blurb = "The /api/v1 surface: monitors, incidents, channels, status pages, and t
 section = "reference"
 scope = "everyone"
 created = 2026-07-22
-lastmod = 2026-11-26
+lastmod = 2026-12-06
 
 [[page]]
 slug = "terraform"
@@ -189,7 +189,7 @@ blurb = "Managing monitors, channels, and status pages as code with the official
 section = "reference"
 scope = "everyone"
 created = 2026-07-22
-lastmod = 2026-11-09
+lastmod = 2026-12-06
 
 [[page]]
 slug = "mcp"
@@ -199,7 +199,7 @@ blurb = "Letting an LLM client answer operational questions and take guarded act
 section = "reference"
 scope = "everyone"
 created = 2026-07-22
-lastmod = 2026-12-03
+lastmod = 2026-12-06
 
 [[page]]
 slug = "quotas"

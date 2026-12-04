@@ -23,6 +23,7 @@ use crate::storage::db;
 use crate::storage::group_incidents::lock_group;
 use crate::storage::locks::{account_lock_key, advisory_xact_lock};
 use crate::storage::orgs::record_audit_tx;
+use crate::storage::page_sql::{PAGE_SERVED, page_has_email_subscriber};
 
 type Tx<'a> = sqlx::Transaction<'a, sqlx::Postgres>;
 
@@ -37,6 +38,9 @@ pub struct PageSection {
     pub group_name: String,
     #[schema(nullable = true, max_length = 50)]
     pub heading: Option<String>,
+    /// How the page shows the members: `shown` as a row each, `collapsed` as
+    /// one card a reader can open, `hidden` as the card alone.
+    pub member_display: MemberDisplay,
     /// The members on the page, in page order.
     pub members: Vec<Uuid>,
     /// Members the plan's public component limit keeps off the page.
@@ -397,30 +401,42 @@ struct SectionRow {
     group_id: Uuid,
     group_name: String,
     heading: Option<String>,
+    member_display: String,
     members: Vec<Uuid>,
     group_size: i64,
     created_at: DateTime<Utc>,
 }
 
-impl From<SectionRow> for PageSection {
-    fn from(r: SectionRow) -> Self {
+impl SectionRow {
+    /// A display this build cannot read is an error, never `shown`: read as
+    /// that, a section that hides its members would be told to show them.
+    fn decode(self) -> Result<PageSection> {
+        let member_display = MemberDisplay::from_db_str(&self.member_display).ok_or_else(|| {
+            AppError::Other(anyhow::anyhow!(
+                "unknown member display {:?}",
+                self.member_display
+            ))
+        })?;
+        let r = self;
         let on_page = r.members.len() as i64;
-        Self {
+        Ok(PageSection {
             id: r.id,
             group_id: r.group_id,
             group_name: r.group_name,
             heading: r.heading,
+            member_display,
             left_off: u32::try_from((r.group_size - on_page).max(0)).unwrap_or(u32::MAX),
             members: r.members,
             created_at: r.created_at,
-        }
+        })
     }
 }
 
 /// Every section on `page`, oldest first.
 pub async fn list(pool: &PgPool, org: OrgId, page: Uuid) -> Result<Vec<PageSection>> {
     let rows: Vec<SectionRow> = sqlx::query_as(
-        "SELECT s.id, s.group_id, g.name AS group_name, s.heading, s.created_at, \
+        "SELECT s.id, s.group_id, g.name AS group_name, s.heading, s.member_display, \
+                s.created_at, \
                 COALESCE(array_agg(spc.target_id ORDER BY spc.sort_order, t.name) \
                          FILTER (WHERE spc.target_id IS NOT NULL), '{}') AS members, \
                 count(t.id) AS group_size \
@@ -437,7 +453,38 @@ pub async fn list(pool: &PgPool, org: OrgId, page: Uuid) -> Result<Vec<PageSecti
     .fetch_all(pool)
     .await
     .map_err(db("list sections"))?;
-    Ok(rows.into_iter().map(PageSection::from).collect())
+    rows.into_iter().map(SectionRow::decode).collect()
+}
+
+/// A page that names `target` only by the heading of the section it is
+/// hidden in.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct HiddenUnder {
+    pub page: String,
+    pub heading: String,
+}
+
+/// Every live page, enabled and still covered by the plan, where `target` is
+/// a member of a section that hides its members.
+pub async fn hidden_under(pool: &PgPool, org: OrgId, target: Uuid) -> Result<Vec<HiddenUnder>> {
+    sqlx::query_as(
+        "SELECT sp.name AS page, COALESCE(s.heading, g.name) AS heading \
+         FROM status_page_sections s \
+         JOIN monitor_groups g ON g.id = s.group_id AND g.org_id = s.org_id \
+         JOIN targets t ON t.group_id = s.group_id AND t.org_id = s.org_id \
+         JOIN status_page_components c \
+           ON c.status_page_id = s.status_page_id AND c.target_id = t.id \
+         JOIN status_pages sp ON sp.id = s.status_page_id AND sp.org_id = s.org_id \
+         WHERE s.org_id = $1 AND t.id = $2 AND s.member_display = $3 \
+           AND sp.enabled AND sp.plan_hold_at IS NULL \
+         ORDER BY sp.name, sp.id",
+    )
+    .bind(org.0)
+    .bind(target)
+    .bind(MemberDisplay::Hidden.as_db_str())
+    .fetch_all(pool)
+    .await
+    .map_err(db("pages hiding a member"))
 }
 
 pub fn section_not_found() -> AppError {
@@ -451,11 +498,15 @@ pub async fn add(
     pool: &PgPool,
     org: OrgId,
     page: Uuid,
-    group: Uuid,
-    heading: Option<String>,
+    new: NewSection,
     cap: i64,
     actor: Option<UserId>,
 ) -> Result<(Uuid, PageRowChange)> {
+    let NewSection {
+        group,
+        heading,
+        member_display,
+    } = new;
     let mut tx = pool.begin().await.map_err(db("add section: begin"))?;
     let account = accounts::account_for_org(&mut *tx, org).await?;
     advisory_xact_lock(&mut *tx, &account_lock_key(account))
@@ -482,8 +533,9 @@ pub async fn add(
     }
     let id: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO status_page_sections \
-             (org_id, status_page_id, group_id, heading, created_by, updated_by) \
-         VALUES ($1, $2, $3, $4, $5, $5) \
+             (org_id, status_page_id, group_id, heading, created_by, updated_by, \
+              member_display) \
+         VALUES ($1, $2, $3, $4, $5, $5, $6) \
          ON CONFLICT (status_page_id, group_id) DO NOTHING RETURNING id",
     )
     .bind(org.0)
@@ -491,6 +543,7 @@ pub async fn add(
     .bind(group)
     .bind(&heading)
     .bind(actor.map(|u| u.0))
+    .bind(member_display.as_db_str())
     .fetch_optional(&mut *tx)
     .await
     .map_err(db("add section"))?;
@@ -521,6 +574,7 @@ pub async fn add(
             "section_id": id,
             "group_id": group,
             "heading": heading,
+            "member_display": member_display.as_db_str(),
             "left_off": change.left_off,
         }),
     )
@@ -529,81 +583,78 @@ pub async fn add(
     Ok((id, change))
 }
 
+/// A group about to be shown on a page.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NewSection {
+    pub group: Uuid,
+    /// `None` shows the group's name.
+    pub heading: Option<String>,
+    pub member_display: MemberDisplay,
+}
+
+/// What an edit of a section changes; `None` leaves a field as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SectionEdit {
+    /// `Some(None)` goes back to the group's name.
+    pub heading: Option<Option<String>>,
+    pub member_display: Option<MemberDisplay>,
+}
+
+/// Writes what `edit` changes and records it. An edit that names nothing, or
+/// only what the section already has, writes nothing.
 pub async fn update(
     pool: &PgPool,
     org: OrgId,
     page: Uuid,
     section: Uuid,
-    heading: Option<String>,
+    edit: SectionEdit,
     actor: Option<UserId>,
 ) -> Result<()> {
     let mut tx = pool.begin().await.map_err(db("update section: begin"))?;
-    let changed: Option<Uuid> = sqlx::query_scalar(
-        "UPDATE status_page_sections SET heading = $4, updated_by = $5, updated_at = now() \
-         WHERE id = $1 AND status_page_id = $2 AND org_id = $3 RETURNING id",
+    let stored: Option<(Option<String>, String)> = sqlx::query_as(
+        "SELECT heading, member_display FROM status_page_sections \
+         WHERE id = $1 AND status_page_id = $2 AND org_id = $3 FOR UPDATE",
     )
     .bind(section)
     .bind(page)
     .bind(org.0)
-    .bind(&heading)
-    .bind(actor.map(|u| u.0))
     .fetch_optional(&mut *tx)
+    .await
+    .map_err(db("update section: read"))?;
+    let Some((heading, display)) = stored else {
+        return Err(section_not_found());
+    };
+    let heading = edit.heading.filter(|to| *to != heading);
+    let display = edit.member_display.filter(|to| to.as_db_str() != display);
+    if heading.is_none() && display.is_none() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE status_page_sections SET \
+             heading = CASE WHEN $4 THEN $5 ELSE heading END, \
+             member_display = COALESCE($6, member_display), \
+             updated_by = $7, updated_at = now() \
+         WHERE id = $1 AND status_page_id = $2 AND org_id = $3",
+    )
+    .bind(section)
+    .bind(page)
+    .bind(org.0)
+    .bind(heading.is_some())
+    .bind(heading.as_ref().and_then(|h| h.as_deref()))
+    .bind(display.map(MemberDisplay::as_db_str))
+    .bind(actor.map(|u| u.0))
+    .execute(&mut *tx)
     .await
     .map_err(db("update section"))?;
-    if changed.is_none() {
-        return Err(section_not_found());
+    let mut meta = serde_json::json!({ "page_id": page, "section_id": section });
+    if let Some(heading) = &heading {
+        meta["heading"] = serde_json::json!(heading);
     }
-    record_audit_tx(
-        &mut tx,
-        org,
-        actor,
-        "status_page.section_updated",
-        serde_json::json!({ "page_id": page, "section_id": section, "heading": heading }),
-    )
-    .await?;
+    if let Some(display) = display {
+        meta["member_display"] = serde_json::json!(display.as_db_str());
+    }
+    record_audit_tx(&mut tx, org, actor, "status_page.section_updated", meta).await?;
     tx.commit().await.map_err(db("update section: commit"))
-}
-
-/// Saves how the section shows its members. False when it is not on the page.
-pub async fn set_member_display(
-    pool: &PgPool,
-    org: OrgId,
-    page: Uuid,
-    section: Uuid,
-    display: MemberDisplay,
-    actor: Option<UserId>,
-) -> Result<bool> {
-    let mut tx = pool.begin().await.map_err(db("section display: begin"))?;
-    let changed: Option<Uuid> = sqlx::query_scalar(
-        "UPDATE status_page_sections \
-         SET member_display = $4, updated_by = $5, updated_at = now() \
-         WHERE id = $1 AND status_page_id = $2 AND org_id = $3 RETURNING id",
-    )
-    .bind(section)
-    .bind(page)
-    .bind(org.0)
-    .bind(display.as_db_str())
-    .bind(actor.map(|u| u.0))
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(db("section display"))?;
-    if changed.is_none() {
-        return Ok(false);
-    }
-    record_audit_tx(
-        &mut tx,
-        org,
-        actor,
-        "status_page.section_updated",
-        serde_json::json!({
-            "page_id": page,
-            "section_id": section,
-            "member_display": display.as_db_str(),
-        }),
-    )
-    .await?;
-    tx.commit().await.map_err(db("section display: commit"))?;
-    Ok(true)
 }
 
 /// Removes the section and its members' rows.
@@ -668,6 +719,23 @@ pub async fn remove(
     .await?;
     tx.commit().await.map_err(db("remove section: commit"))?;
     Ok(change)
+}
+
+/// Whether a served page that shows `group` has a confirmed email subscriber:
+/// the only readers a section's outage and recovery are mailed to.
+pub async fn mails_subscribers(pool: &PgPool, org: OrgId, group: Uuid) -> Result<bool> {
+    sqlx::query_scalar(&format!(
+        "SELECT EXISTS (SELECT 1 FROM status_page_sections s \
+         JOIN status_pages sp ON sp.id = s.status_page_id AND sp.org_id = s.org_id \
+         JOIN organizations sp_org ON sp_org.id = sp.org_id \
+         WHERE s.org_id = $1 AND s.group_id = $2 AND {PAGE_SERVED} AND {mailed})",
+        mailed = page_has_email_subscriber(),
+    ))
+    .bind(org.0)
+    .bind(group)
+    .fetch_one(pool)
+    .await
+    .map_err(db("pages mailing a group"))
 }
 
 /// How many pages show each group, by group name, for the monitor form's

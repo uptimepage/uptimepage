@@ -17,6 +17,7 @@ fn a_channels_tag_rule_reaches_the_form_for_the_client_to_match_on() {
         name: "db team".into(),
         kind: "slack",
         selected: false,
+        pages_a_person: false,
         rule_tags: r#"["db","us east"]"#.into(),
     }];
     let html = FormPage {

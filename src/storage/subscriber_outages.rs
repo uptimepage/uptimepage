@@ -9,8 +9,9 @@ use uuid::Uuid;
 
 use crate::error::Result;
 use crate::storage::monitor_groups::default_rule_sql;
-use crate::storage::page_sql::{PAGE_PLAN_JOIN, PAGE_SERVED, PageRow, page_row_columns};
-use crate::storage::subscriber_notices::EMAIL;
+use crate::storage::page_sql::{
+    PAGE_PLAN_JOIN, PAGE_SERVED, PageRow, page_has_email_subscriber, page_row_columns,
+};
 use crate::storage::subscribers::FANOUT_LOOKBACK_HOURS;
 
 /// Whether the monitor `target` is, on the page `page`, in a section whose
@@ -211,13 +212,11 @@ pub async fn sections(conn: &mut sqlx::PgConnection) -> Result<Vec<SectionRow>> 
          LEFT JOIN status_page_outages o
                 ON o.section_id = s.id AND o.org_id = s.org_id AND o.resolved_at IS NULL
          WHERE o.id IS NOT NULL
-            OR ({PAGE_SERVED} AND NOT {default} AND EXISTS (
-                    SELECT 1 FROM status_page_subscribers b
-                    WHERE b.status_page_id = sp.id AND b.org_id = sp.org_id
-                      AND b.channel = '{EMAIL}' AND b.verified_at IS NOT NULL))
+            OR ({PAGE_SERVED} AND NOT {default} AND {mailed})
          ORDER BY sp.id, s.id",
         page = page_row_columns(),
         default = default_rule_sql("g"),
+        mailed = page_has_email_subscriber(),
     );
     sqlx::query_as::<_, SectionRow>(&sql)
         .fetch_all(conn)

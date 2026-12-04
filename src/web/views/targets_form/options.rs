@@ -24,6 +24,7 @@ pub(crate) async fn channel_choices(
             selected: bound.contains(&c.id),
             id: c.id.to_string(),
             name: c.name,
+            pages_a_person: c.kind.pages_a_person(),
             kind: channel_kind_label(c.kind),
             rule_tags: serde_json::to_string(&c.auto_bind_tags).unwrap_or_else(|_| "[]".into()),
         })

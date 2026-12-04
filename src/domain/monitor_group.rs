@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -51,7 +51,8 @@ pub fn group_deleted_message(still_down: &[String]) -> String {
 }
 
 /// How a group's rule counts its members (`monitor_groups.down_rule`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum DownRule {
     /// At least `count` members failing.
     #[default]
@@ -105,12 +106,153 @@ pub struct MemberCounts {
 }
 
 impl MemberCounts {
+    /// Every member the rule is judged over.
+    pub fn candidates(self) -> u32 {
+        self.failing + self.holding + self.pending
+    }
+
     /// As they will stand once every route step still owed has run.
     pub fn once_routed(self) -> Self {
         Self {
             failing: self.failing + self.pending,
             holding: self.holding,
             pending: 0,
+        }
+    }
+}
+
+/// A group by its rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupState {
+    Up,
+    /// A member is failing and the group is not down.
+    Degraded,
+    Down,
+}
+
+impl GroupState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Up => "up",
+            Self::Degraded => "degraded",
+            Self::Down => "down",
+        }
+    }
+}
+
+/// The members a rule is judged over, and how many of the failing are down.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GroupTally {
+    pub counts: MemberCounts,
+    pub down: u32,
+}
+
+impl GroupTally {
+    pub fn need(self, rule: GroupRule) -> u32 {
+        rule.need(self.counts.candidates())
+    }
+
+    /// The group is down, not degraded, once as many members are down as the
+    /// rule asks to fail.
+    pub fn is_down(self, rule: GroupRule) -> bool {
+        self.down >= 1 && self.down >= self.need(rule)
+    }
+
+    /// "1 of 4 failing, alerts at 4".
+    pub fn standing(self, rule: GroupRule) -> String {
+        match self.counts.candidates() {
+            0 => "no member is counted now".to_owned(),
+            candidates => format!(
+                "{} of {candidates} failing, alerts at {}",
+                self.counts.failing,
+                self.need(rule)
+            ),
+        }
+    }
+
+    /// `None` while no member is failing or could.
+    pub fn state(self, rule: GroupRule) -> Option<GroupState> {
+        if self.counts.candidates() == 0 {
+            return None;
+        }
+        Some(if rule.holds(self.counts) && self.is_down(rule) {
+            GroupState::Down
+        } else if self.counts.failing > 0 {
+            GroupState::Degraded
+        } else {
+            GroupState::Up
+        })
+    }
+}
+
+/// What saving a rule does to the group's incident the next time it is judged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleEffect {
+    None,
+    /// The members failing now already meet it.
+    Opens {
+        failing: u32,
+    },
+    /// They no longer meet it, with `failing` of them still down.
+    Closes {
+        failing: u32,
+    },
+}
+
+impl RuleEffect {
+    /// What to tell whoever is about to save.
+    pub fn warning(self) -> Option<String> {
+        match self {
+            Self::None => None,
+            Self::Opens { failing: 1 } => {
+                Some("1 member is failing now: saving opens a group incident and alerts.".into())
+            }
+            Self::Opens { failing } => Some(format!(
+                "{failing} members are failing now: saving opens a group incident and alerts."
+            )),
+            Self::Closes { failing: 0 } => {
+                Some("The group incident open now closes on save.".into())
+            }
+            Self::Closes { failing } => Some(format!(
+                "The group incident open now closes on save, with a recovery naming the \
+                 {failing} still down."
+            )),
+        }
+    }
+
+    /// [`Self::warning`], for a group that alerts as one both before and
+    /// after the save or does not. Where it does not, the warning reads
+    /// against the switch, so it says where the effect comes from.
+    pub fn warning_for(self, alerting: bool) -> Option<String> {
+        let warning = self.warning()?;
+        Some(if alerting {
+            warning
+        } else {
+            format!("{warning} {RULE_OUTLIVES_SWITCH}")
+        })
+    }
+}
+
+/// Why a rule opens or closes a group incident on a group that does not alert
+/// as one, or stops in the same save.
+pub const RULE_OUTLIVES_SWITCH: &str = "That comes from the rule, not the switch: the rule still \
+     judges the failures that began while the group alerted as one.";
+
+/// A group as the judge finds it now.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GroupStanding {
+    pub counts: MemberCounts,
+    /// Its incident is open.
+    pub open: bool,
+}
+
+impl GroupStanding {
+    pub fn effect(self, rule: GroupRule) -> RuleEffect {
+        let failing = self.counts.failing;
+        match (self.open, rule.holds(self.counts)) {
+            (false, true) => RuleEffect::Opens { failing },
+            (true, false) if !rule.keeps_open(self.counts) => RuleEffect::Closes { failing },
+            _ => RuleEffect::None,
         }
     }
 }
@@ -134,8 +276,7 @@ impl GroupRule {
     /// rule. One that was failing when it was paused or held leaves the count;
     /// one that went silent while failing stays in it.
     pub fn holds(self, members: MemberCounts) -> bool {
-        let candidates = members.failing + members.holding + members.pending;
-        members.failing >= 1 && members.failing >= self.need(candidates)
+        members.failing >= 1 && members.failing >= self.need(members.candidates())
     }
 
     /// Whether an open group incident stays open. A member whose route step
@@ -199,6 +340,22 @@ pub struct NewMonitorGroup {
     #[serde(default)]
     #[schema(max_items = 50)]
     pub tags: Vec<String>,
+    /// When the group is down: `count` with at least `down_count` members
+    /// failing, or `all` of them.
+    #[serde(default)]
+    pub down_rule: DownRule,
+    /// How many members must fail under `count`. Kept under `all`, and never
+    /// more than the group has when it is judged.
+    #[serde(default = "default_down_count")]
+    #[schema(minimum = 1, maximum = 1000)]
+    pub down_count: u32,
+    /// Tell the group's channels when a member fails below the rule.
+    #[serde(default = "default_true")]
+    pub below_rule_notice: bool,
+}
+
+fn default_down_count() -> u32 {
+    GroupRule::default().count
 }
 
 impl NewMonitorGroup {
@@ -211,6 +368,16 @@ impl NewMonitorGroup {
             renotify_interval_secs: default_renotify_interval_secs(),
             alert_again: true,
             tags: Vec::new(),
+            down_rule: DownRule::default(),
+            down_count: default_down_count(),
+            below_rule_notice: true,
+        }
+    }
+
+    pub fn rule(&self) -> GroupRule {
+        GroupRule {
+            rule: self.down_rule,
+            count: self.down_count,
         }
     }
 }
@@ -228,6 +395,29 @@ pub struct MonitorGroupUpdate {
     pub alert_again: Option<bool>,
     #[schema(max_items = 50)]
     pub tags: Option<Vec<String>>,
+    /// Takes effect at once: a rule that members failing now already meet
+    /// opens the group incident and alerts, and one they no longer meet
+    /// closes it with a recovery.
+    pub down_rule: Option<DownRule>,
+    #[schema(minimum = 1, maximum = 1000)]
+    pub down_count: Option<u32>,
+    pub below_rule_notice: Option<bool>,
+}
+
+impl MonitorGroupUpdate {
+    /// The rule `group` goes by once this is saved, when it is another one.
+    pub fn new_rule(&self, group: &MonitorGroup) -> Option<GroupRule> {
+        let rule = GroupRule {
+            rule: self.down_rule.unwrap_or(group.rule.rule),
+            count: self.down_count.unwrap_or(group.rule.count),
+        };
+        (rule != group.rule).then_some(rule)
+    }
+
+    /// Whether `group` alerts as one both before and after this update.
+    pub fn keeps_alerting_as_one(&self, group: &MonitorGroup) -> bool {
+        group.alert_as_one && self.alert_as_one.unwrap_or(true)
+    }
 }
 
 /// What a page is about: one monitor, a group that alerts as one, or the
@@ -308,6 +498,40 @@ mod tests {
     };
 
     #[test]
+    fn saving_a_rule_opens_or_closes_only_when_the_answer_changes() {
+        let standing = |open, failing, holding| GroupStanding {
+            counts: counts(failing, holding, 0),
+            open,
+        };
+        let waiting = standing(false, 2, 2);
+        assert_eq!(waiting.effect(EVERY), RuleEffect::None);
+        assert_eq!(waiting.effect(at_least(3)), RuleEffect::None);
+        assert_eq!(
+            waiting.effect(at_least(2)),
+            RuleEffect::Opens { failing: 2 }
+        );
+        let open = standing(true, 2, 2);
+        assert_eq!(open.effect(at_least(2)), RuleEffect::None);
+        assert_eq!(open.effect(EVERY), RuleEffect::Closes { failing: 2 });
+        assert_eq!(standing(false, 0, 4).effect(at_least(1)), RuleEffect::None);
+
+        assert_eq!(RuleEffect::None.warning(), None);
+        let said = |effect: RuleEffect| effect.warning().unwrap();
+        assert!(said(RuleEffect::Opens { failing: 1 }).starts_with("1 member is failing now"));
+        assert!(said(RuleEffect::Opens { failing: 2 }).starts_with("2 members are failing now"));
+        assert!(said(RuleEffect::Closes { failing: 3 }).ends_with("naming the 3 still down."));
+        assert!(said(RuleEffect::Closes { failing: 0 }).ends_with("closes on save."));
+
+        let opens = RuleEffect::Opens { failing: 1 };
+        assert_eq!(opens.warning_for(true), opens.warning());
+        assert_eq!(
+            opens.warning_for(false),
+            Some(format!("{} {RULE_OUTLIVES_SWITCH}", said(opens)))
+        );
+        assert_eq!(RuleEffect::None.warning_for(false), None);
+    }
+
+    #[test]
     fn the_default_rule_is_down_with_any_member() {
         let rule = GroupRule::default();
         assert!(rule.is_default());
@@ -359,6 +583,13 @@ mod tests {
         assert!(EVERY.holds(owed.once_routed()));
         assert!(!EVERY.holds(counts(1, 1, 1).once_routed()));
         assert!(!at_least(2).holds(counts(0, 2, 1).once_routed()));
+
+        let open = |counts| GroupStanding { counts, open: true };
+        assert_eq!(open(owed).effect(EVERY), RuleEffect::None);
+        assert_eq!(
+            open(counts(1, 1, 0)).effect(EVERY),
+            RuleEffect::Closes { failing: 1 }
+        );
     }
 
     #[test]

@@ -17,11 +17,12 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::app::AppState;
+use crate::domain::target::double_option;
 use crate::domain::{
-    AccessError, AccessSpec, AccessWrite, AssetSlot, Locale, NewStatusPage, NewStatusPageComponent,
-    OrgId, PageAccess, PagePasswordView, PageRef, PageTimezone, PublicOrgBranding, PublicStyle,
-    StatusPage, StatusPageComponent, StatusPageComponentUpdate, StatusPageId, StatusPageUpdate,
-    UserId, validate_slug,
+    AccessError, AccessSpec, AccessWrite, AssetSlot, Locale, MemberDisplay, NewStatusPage,
+    NewStatusPageComponent, OrgId, PageAccess, PagePasswordView, PageRef, PageTimezone,
+    PublicOrgBranding, PublicStyle, StatusPage, StatusPageComponent, StatusPageComponentUpdate,
+    StatusPageId, StatusPageUpdate, UserId, validate_slug,
 };
 use crate::error::ApiError;
 use crate::error::codes;
@@ -1122,14 +1123,20 @@ pub struct NewPageSection {
     #[serde(default)]
     #[schema(nullable = true, max_length = 50)]
     pub heading: Option<String>,
+    /// `shown` (a row per member), `collapsed` (one card a reader can open)
+    /// or `hidden` (the card alone, members never named on the page).
+    #[serde(default)]
+    pub member_display: MemberDisplay,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PageSectionUpdate {
-    /// Public heading; `null` or blank shows the group's name.
-    #[schema(nullable = true, max_length = 50)]
-    pub heading: Option<String>,
+    /// Public heading; `null` or blank shows the group's name. Omit to keep it.
+    #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<String>, nullable = true, max_length = 50)]
+    pub heading: Option<Option<String>>,
+    pub member_display: Option<MemberDisplay>,
 }
 
 fn clean_heading(heading: Option<String>) -> Result<Option<String>> {
@@ -1188,8 +1195,11 @@ pub async fn add_section(
         pool,
         org,
         id,
-        new.group_id,
-        heading,
+        crate::storage::page_sections::NewSection {
+            group: new.group_id,
+            heading,
+            member_display: new.member_display,
+        },
         i64::from(plan.max_public_components),
         Some(user),
     )
@@ -1208,7 +1218,8 @@ pub async fn add_section(
 
 #[utoipa::path(
     patch, path = "/api/v1/status-pages/{id}/sections/{section_id}", tag = "status-pages",
-    summary = "Change a section's heading",
+    summary = "Change a section's heading or how it shows its members",
+    description = "Omit fields you don't want to change. With `member_display: hidden` the section is one component to the page's readers: incidents and maintenance on a member name the heading, and the member's own detail link stops answering on the page.",
     params(("id" = Uuid, Path), ("section_id" = Uuid, Path)),
     request_body = PageSectionUpdate,
     responses((status = 204, description = "Updated"), (status = 404, body = ApiError)),
@@ -1220,9 +1231,12 @@ pub async fn update_section(
     Path((id, section)): Path<(Uuid, Uuid)>,
     Json(upd): Json<PageSectionUpdate>,
 ) -> Result<StatusCode> {
-    let heading = clean_heading(upd.heading)?;
+    let edit = crate::storage::page_sections::SectionEdit {
+        heading: upd.heading.map(clean_heading).transpose()?,
+        member_display: upd.member_display,
+    };
     let pool = state.require_db()?;
-    crate::storage::page_sections::update(pool, org, id, section, heading, Some(user)).await?;
+    crate::storage::page_sections::update(pool, org, id, section, edit, Some(user)).await?;
     state
         .publishing()
         .invalidate_pages([StatusPageId(id)])

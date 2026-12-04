@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::app::AppState;
 use crate::domain::{
-    MonitorGroup, MonitorGroupUpdate, NewMonitorGroup, OrgId, TargetAlerts, WriteSource,
+    DownRule, MonitorGroup, MonitorGroupUpdate, NewMonitorGroup, OrgId, TargetAlerts, WriteSource,
 };
 use crate::error::ApiError;
 use crate::error::codes;
@@ -29,6 +29,16 @@ pub struct GroupView {
     /// On: a member's failure opens one group incident that pages the group's
     /// channels and policy, and the members' own stay quiet. Off: a label.
     pub alert_as_one: bool,
+    /// When the group is down: `count` with at least `down_count` members
+    /// failing, or `all` of them. It decides the group's state everywhere it
+    /// is shown, and its alerts while it alerts as one.
+    pub down_rule: DownRule,
+    /// As saved, and kept under `all`. A number above the members the rule
+    /// is judged over is capped when the group is judged.
+    pub down_count: u32,
+    /// Whether the group's channels are told when a member fails below the
+    /// rule. A notice, never a page.
+    pub below_rule_notice: bool,
     #[schema(value_type = Vec<crate::domain::alert::AlertBindingInput>)]
     pub alerts: TargetAlerts,
     /// Seconds before the first reminder while the group incident stays
@@ -44,6 +54,10 @@ pub struct GroupView {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub member_count: u32,
+    /// Members with an incident of their own open now, leaving out one that
+    /// is paused or held, or back from a pause or a hold and not seen failing
+    /// since.
+    pub failing_count: u32,
     /// The group incident open now.
     #[schema(nullable = true)]
     pub open_incident_id: Option<Uuid>,
@@ -55,6 +69,9 @@ impl GroupView {
             id: group.id,
             name: group.name,
             alert_as_one: group.alert_as_one,
+            down_rule: group.rule.rule,
+            down_count: group.rule.count,
+            below_rule_notice: group.below_rule_notice,
             alerts: group.alerts,
             renotify_interval_secs: group.renotify_interval_secs,
             alert_again: group.alert_again,
@@ -63,6 +80,7 @@ impl GroupView {
             created_at: group.created_at,
             updated_at: group.updated_at,
             member_count: usage.member_count,
+            failing_count: usage.members.counts.failing,
             open_incident_id: usage.open_incident.map(|i| i.id),
         }
     }
@@ -169,7 +187,7 @@ pub async fn create(
 #[utoipa::path(
     patch, path = "/api/v1/groups/{id}", tag = "groups",
     summary = "Change a monitor group",
-    description = "Omit fields you don't want to change. Turning `alert_as_one` on or off changes only what happens to failures that start after it: an incident open now ends the way it started.",
+    description = "Omit fields you don't want to change. Turning `alert_as_one` on or off changes only what happens to failures that start after it: an incident open now ends the way it started. A change of `down_rule` or `down_count` applies at once: when members failing now already meet the new rule the group incident opens and alerts, and when they no longer meet it the incident closes with a recovery.",
     params(("id" = Uuid, Path)),
     request_body = MonitorGroupUpdate,
     responses(

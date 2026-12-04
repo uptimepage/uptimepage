@@ -15,8 +15,8 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::domain::{
-    ActorType, DownRule, GroupChoice, GroupRule, IncidentEventKind, MAX_DOWN_COUNT,
-    MAX_GROUP_NAME_LEN, MonitorGroup, MonitorGroupUpdate, NewMonitorGroup, OrgId, StatusPageId,
+    ActorType, DownRule, GroupChoice, GroupRule, GroupTally, IncidentEventKind, MAX_GROUP_NAME_LEN,
+    MemberCounts, MonitorGroup, MonitorGroupUpdate, NewMonitorGroup, OrgId, StatusPageId,
     TargetAlerts, UserId, WriteSource, group_deleted_message, normalize_group_name,
 };
 use crate::error::{AppError, Result, codes, validation};
@@ -105,38 +105,6 @@ pub(crate) fn default_rule_sql(group: &str) -> String {
     )
 }
 
-/// Saves when a group is down and whether it tells its channels about a
-/// member failing below that. False when the group does not exist. Nothing is
-/// judged here: the group is judged by the new rule on the next sweep.
-pub async fn set_rule(
-    pool: &PgPool,
-    org: OrgId,
-    id: Uuid,
-    rule: GroupRule,
-    below_rule_notice: bool,
-) -> Result<bool> {
-    let default = GroupRule::default();
-    let saved = sqlx::query(
-        "UPDATE monitor_groups SET down_rule = $3, down_count = $4, below_rule_notice = $5, \
-             default_rule_since = CASE \
-                 WHEN (down_rule, down_count) IS DISTINCT FROM ($6, $7) AND ($3, $4) = ($6, $7) \
-                 THEN now() ELSE default_rule_since END, \
-             updated_at = now() \
-         WHERE id = $1 AND org_id = $2",
-    )
-    .bind(id)
-    .bind(org.0)
-    .bind(rule.rule.as_db_str())
-    .bind(rule.count.clamp(1, MAX_DOWN_COUNT) as i32)
-    .bind(below_rule_notice)
-    .bind(default.rule.as_db_str())
-    .bind(default.count as i32)
-    .execute(pool)
-    .await
-    .map_err(db("set group rule"))?;
-    Ok(saved.rows_affected() > 0)
-}
-
 /// What deleting a group did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeletedGroup {
@@ -154,6 +122,9 @@ pub struct DeletedGroup {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GroupUsage {
     pub member_count: u32,
+    /// Who is a member now: those with an incident of their own open, and
+    /// those that could fail and have not. Nothing here is pending.
+    pub members: GroupTally,
     pub open_incident: Option<OpenGroupIncident>,
 }
 
@@ -170,6 +141,9 @@ pub trait MonitorGroupStore: Send + Sync {
     async fn get(&self, org: OrgId, id: Uuid) -> Result<Option<MonitorGroup>>;
     /// Usage of each of `ids` the org has; others are left out.
     async fn usage(&self, org: OrgId, ids: &[Uuid]) -> Result<HashMap<Uuid, GroupUsage>>;
+    /// Monitors whose open incident waits below a group's rule, with the group
+    /// that judges it: the one it failed in, which it may have left since.
+    async fn waiting_members(&self, org: OrgId) -> Result<HashMap<Uuid, Uuid>>;
     /// Refused past `cap` groups across the account's orgs.
     async fn create(
         &self,
@@ -412,38 +386,87 @@ impl MonitorGroupStore for PgMonitorGroupStore {
     }
 
     async fn usage(&self, org: OrgId, ids: &[Uuid]) -> Result<HashMap<Uuid, GroupUsage>> {
-        type Row = (Uuid, i64, Option<Uuid>, Option<DateTime<Utc>>, Option<bool>);
-        // At most one open group incident per group (its partial unique index).
-        let rows: Vec<Row> = sqlx::query_as(
-            "SELECT g.id, \
-                 (SELECT count(*) FROM targets t WHERE t.org_id = g.org_id AND t.group_id = g.id), \
+        type Row = (
+            Uuid,
+            i64,
+            i64,
+            i64,
+            i64,
+            Option<Uuid>,
+            Option<DateTime<Utc>>,
+            Option<bool>,
+        );
+        // At most one open group incident per group and one open incident of
+        // its own per monitor (their partial unique indexes). Members are
+        // counted from who is in the group now, not from what is routed to
+        // it: a label group routes nothing. A member's open incident counts
+        // as the judge counts one.
+        let rows: Vec<Row> = sqlx::query_as(&format!(
+            "SELECT g.id, c.members, c.failing, c.down, c.holding, \
                  i.id, i.started_at, i.acknowledged_at IS NOT NULL \
              FROM monitor_groups g \
              LEFT JOIN incidents i ON i.org_id = g.org_id AND i.group_id = g.id \
                  AND i.origin = 'group' AND i.ended_at IS NULL \
+             CROSS JOIN LATERAL ( \
+                 SELECT count(*) AS members, \
+                        count(m.id) FILTER (WHERE {failing}) AS failing, \
+                        count(m.id) FILTER (WHERE m.status_at_start = 'down' AND {failing}) \
+                            AS down, \
+                        count(*) FILTER (WHERE m.id IS NULL AND {could_fail}) AS holding \
+                 FROM targets t \
+                 LEFT JOIN incidents m ON m.org_id = t.org_id AND m.target_id = t.id \
+                     AND m.origin = 'monitor' AND m.ended_at IS NULL \
+                 WHERE t.org_id = g.org_id AND t.group_id = g.id) c \
              WHERE g.org_id = $1 AND g.id = ANY($2)",
-        )
+            could_fail = crate::storage::group_incidents::could_fail_sql(),
+            failing = crate::storage::group_incidents::failing_sql(),
+        ))
         .bind(org.0)
         .bind(ids)
         .fetch_all(&self.pool)
         .await
         .map_err(db("group usage"))?;
+        let n = |v: i64| u32::try_from(v).unwrap_or(u32::MAX);
         Ok(rows
             .into_iter()
-            .map(|(id, members, open, started_at, acked)| {
-                let usage = GroupUsage {
-                    member_count: u32::try_from(members).unwrap_or(u32::MAX),
-                    open_incident: open
-                        .zip(started_at)
-                        .map(|(id, started_at)| OpenGroupIncident {
-                            id,
-                            started_at,
-                            acknowledged: acked.unwrap_or_default(),
+            .map(
+                |(id, members, failing, down, holding, open, started_at, acked)| {
+                    let usage = GroupUsage {
+                        member_count: n(members),
+                        members: GroupTally {
+                            counts: MemberCounts {
+                                failing: n(failing),
+                                holding: n(holding),
+                                pending: 0,
+                            },
+                            down: n(down),
+                        },
+                        open_incident: open.zip(started_at).map(|(id, started_at)| {
+                            OpenGroupIncident {
+                                id,
+                                started_at,
+                                acknowledged: acked.unwrap_or_default(),
+                            }
                         }),
-                };
-                (id, usage)
-            })
+                    };
+                    (id, usage)
+                },
+            )
             .collect())
+    }
+
+    async fn waiting_members(&self, org: OrgId) -> Result<HashMap<Uuid, Uuid>> {
+        let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT target_id, routed_group_id FROM incidents \
+             WHERE org_id = $1 AND origin = 'monitor' AND ended_at IS NULL \
+               AND group_waiting_since IS NOT NULL AND group_incident_id IS NULL \
+               AND target_id IS NOT NULL AND routed_group_id IS NOT NULL",
+        )
+        .bind(org.0)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db("waiting members"))?;
+        Ok(rows.into_iter().collect())
     }
 
     async fn create(
@@ -473,8 +496,9 @@ impl MonitorGroupStore for PgMonitorGroupStore {
         let row: Option<GroupRow> = sqlx::query_as(&format!(
             "INSERT INTO monitor_groups AS g \
                  (org_id, name, alert_as_one, renotify_interval_secs, alert_again, tags, \
-                  write_source, created_by, updated_by) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8) \
+                  write_source, created_by, updated_by, down_rule, down_count, \
+                  below_rule_notice) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $10, $11) \
              ON CONFLICT (org_id, name) DO NOTHING \
              RETURNING {GROUP_COLUMNS}"
         ))
@@ -486,6 +510,9 @@ impl MonitorGroupStore for PgMonitorGroupStore {
         .bind(&new.tags)
         .bind(source.as_str())
         .bind(actor.map(|u| u.0))
+        .bind(new.down_rule.as_db_str())
+        .bind(new.down_count as i32)
+        .bind(new.below_rule_notice)
         .fetch_optional(&mut *tx)
         .await
         .map_err(db("create group"))?;
@@ -552,6 +579,10 @@ impl MonitorGroupStore for PgMonitorGroupStore {
         if let Some(ids) = &channels {
             set_bindings(&mut tx, org, BindingOwner::Group, id, ids).await?;
         }
+        // Nothing is judged here: the next sweep judges the group by the rule
+        // saved. A save that takes the rule back to the default marks when,
+        // so what its members did under the old one is not told as news.
+        let default = GroupRule::default();
         let row: GroupRow = sqlx::query_as(&format!(
             "UPDATE monitor_groups AS g SET \
                  name = COALESCE($3, name), \
@@ -559,9 +590,17 @@ impl MonitorGroupStore for PgMonitorGroupStore {
                  renotify_interval_secs = COALESCE($5, renotify_interval_secs), \
                  alert_again = COALESCE($6, alert_again), \
                  tags = COALESCE($7, tags), \
+                 down_rule = COALESCE($10, down_rule), \
+                 down_count = COALESCE($11, down_count), \
+                 below_rule_notice = COALESCE($12, below_rule_notice), \
+                 default_rule_since = CASE \
+                     WHEN NOT {was_default} \
+                          AND (COALESCE($10, down_rule), COALESCE($11, down_count)) = ($13, $14) \
+                     THEN now() ELSE default_rule_since END, \
                  write_source = $8, updated_by = $9, updated_at = now() \
              WHERE g.id = $1 AND g.org_id = $2 \
-             RETURNING {GROUP_COLUMNS}"
+             RETURNING {GROUP_COLUMNS}",
+            was_default = default_rule_sql("g"),
         ))
         .bind(id)
         .bind(org.0)
@@ -572,6 +611,11 @@ impl MonitorGroupStore for PgMonitorGroupStore {
         .bind(update.tags)
         .bind(source.as_str())
         .bind(actor.map(|u| u.0))
+        .bind(update.down_rule.map(DownRule::as_db_str))
+        .bind(update.down_count.map(|n| n as i32))
+        .bind(update.below_rule_notice)
+        .bind(default.rule.as_db_str())
+        .bind(default.count as i32)
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| match name_taken(&e) {
@@ -796,6 +840,12 @@ fn updated_metadata(before: &MonitorGroup, after: &MonitorGroup) -> serde_json::
         ),
         ("alert_again", before.alert_again != after.alert_again),
         ("tags", before.tags != after.tags),
+        ("down_rule", before.rule.rule != after.rule.rule),
+        ("down_count", before.rule.count != after.rule.count),
+        (
+            "below_rule_notice",
+            before.below_rule_notice != after.below_rule_notice,
+        ),
     ]
     .into_iter()
     .filter_map(|(field, differs)| differs.then_some(field))
@@ -850,6 +900,10 @@ impl MonitorGroupStore for InMemoryMonitorGroupStore {
             .collect())
     }
 
+    async fn waiting_members(&self, _org: OrgId) -> Result<HashMap<Uuid, Uuid>> {
+        Ok(HashMap::new())
+    }
+
     async fn create(
         &self,
         _org: OrgId,
@@ -876,8 +930,8 @@ impl MonitorGroupStore for InMemoryMonitorGroupStore {
             id: Uuid::now_v7(),
             name,
             alert_as_one: new.alert_as_one,
-            rule: GroupRule::default(),
-            below_rule_notice: true,
+            rule: new.rule(),
+            below_rule_notice: new.below_rule_notice,
             alerts: new.alerts,
             renotify_interval_secs: new.renotify_interval_secs,
             alert_again: new.alert_again,
@@ -928,6 +982,15 @@ impl MonitorGroupStore for InMemoryMonitorGroupStore {
         }
         if let Some(v) = update.tags {
             g.tags = v;
+        }
+        if let Some(v) = update.down_rule {
+            g.rule.rule = v;
+        }
+        if let Some(v) = update.down_count {
+            g.rule.count = v;
+        }
+        if let Some(v) = update.below_rule_notice {
+            g.below_rule_notice = v;
         }
         g.write_source = source;
         g.updated_by = actor;

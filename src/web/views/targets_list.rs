@@ -13,8 +13,8 @@ use crate::app::AppState;
 use crate::domain::long_down::LONG_DOWN;
 use crate::domain::metrics::DashboardMetrics;
 use crate::domain::{
-    CheckStatus, FAST_INTERVAL_PRESETS, OrgId, SLOW_INTERVAL_PRESETS, Target,
-    uptime_pct_from_downtime,
+    CheckStatus, FAST_INTERVAL_PRESETS, GroupState, GroupTally, MonitorGroup, OrgId,
+    SLOW_INTERVAL_PRESETS, Target, uptime_pct_from_downtime,
 };
 use crate::duration::exact_duration;
 use crate::request::{AuthedBrowser, CurrentOrg};
@@ -97,6 +97,9 @@ pub struct MonitorRow {
     pub group_name: Option<String>,
     /// Its alerts go through its group, which alerts as one.
     pub via_group: bool,
+    /// Failing while its group is not down by its rule, so nobody was
+    /// alerted: the chip's hover text.
+    pub below_rule: Option<String>,
     pub last_status: &'static str,
     pub status_class: &'static str,
     /// `None` when no samples.
@@ -142,6 +145,31 @@ pub struct GroupHead {
     /// nobody, so the menu sends such a group to its settings instead.
     pub has_channels: bool,
     pub incident: Option<GroupIncidentBadge>,
+    /// `None` while no member is being watched.
+    pub standing: Option<RuleStanding>,
+}
+
+/// How a group stands by its rule, over the members being watched.
+pub struct RuleStanding {
+    pub failing: u32,
+    pub watched: u32,
+    pub need: u32,
+    pub state: GroupState,
+}
+
+impl RuleStanding {
+    fn of(group: &MonitorGroup, members: GroupTally) -> Option<Self> {
+        Some(Self {
+            state: members.state(group.rule)?,
+            failing: members.counts.failing,
+            watched: members.counts.candidates(),
+            need: members.need(group.rule),
+        })
+    }
+
+    pub fn degraded(&self) -> bool {
+        self.state == GroupState::Degraded
+    }
 }
 
 pub struct GroupIncidentBadge {
@@ -782,6 +810,7 @@ fn build_row(
         tags: t.effective_tags.clone(),
         group_name: t.group_name.clone(),
         via_group: false,
+        below_rule: None,
         last_status,
         status_class,
         last_check,
@@ -856,10 +885,25 @@ async fn attach_group_heads(
     }
     let ids: Vec<Uuid> = groups.iter().map(|g| g.id).collect();
     let usage = state.monitor_group_store.usage(org, &ids).await?;
-    let head = |g: &crate::domain::MonitorGroup| GroupHead {
+    // Named after the group judging the failure, which a monitor moved out
+    // since still waits in. The counts are on that group's header.
+    let waiting = state.monitor_group_store.waiting_members(org).await?;
+    for row in blocks.iter_mut().flat_map(|b| b.rows.iter_mut()) {
+        let judged_by = row
+            .id
+            .parse::<Uuid>()
+            .ok()
+            .and_then(|id| waiting.get(&id))
+            .and_then(|g| groups.iter().find(|x| x.id == *g));
+        row.below_rule =
+            judged_by.map(|g| format!("Failing below the rule of {}: nobody was alerted", g.name));
+    }
+    let members = |g: &MonitorGroup| usage.get(&g.id).map(|u| u.members).unwrap_or_default();
+    let head = |g: &MonitorGroup| GroupHead {
         id: g.id,
         alert_as_one: g.alert_as_one,
         has_channels: !g.alerts.is_empty(),
+        standing: RuleStanding::of(g, members(g)),
         incident: usage
             .get(&g.id)
             .and_then(|u| u.open_incident)
@@ -873,10 +917,17 @@ async fn attach_group_heads(
     for block in blocks.iter_mut().filter(|b| b.has_name) {
         if let Some(g) = groups.iter().find(|g| g.name == block.name) {
             shown.insert(g.id);
+            let head = head(g);
+            // The default rule leaves the header on the members' worst
+            // status, which a check sets before any incident opens.
+            let by_rule = head.standing.as_ref().filter(|_| !g.rule.is_default());
             for row in &mut block.rows {
                 row.via_group = g.alert_as_one;
             }
-            block.group = Some(head(g));
+            if let Some(standing) = by_rule {
+                block.worst_status = standing.state.as_str();
+            }
+            block.group = Some(head);
         }
     }
     if with_empty {
@@ -1029,6 +1080,7 @@ mod tests {
             tags: vec![],
             group_name: group.map(str::to_owned),
             via_group: false,
+            below_rule: None,
             last_status: status,
             status_class: status_class_for(status),
             last_check: None,

@@ -13,7 +13,10 @@ use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::domain::{GroupRule, IncidentEventKind, MemberCounts, NotificationReason, OrgId};
+use crate::domain::{
+    GroupRule, GroupStanding, GroupTally, IncidentEventKind, MemberCounts, NotificationReason,
+    OrgId,
+};
 use crate::error::Result;
 use crate::storage::db;
 use crate::storage::locks::{advisory_xact_lock, incident_lock_key};
@@ -62,50 +65,26 @@ struct Judged {
     notice: bool,
 }
 
-/// The members a rule is judged over, and how many of the failing are down
-/// or have a check that errored.
+/// A group's members counted under its lock.
 #[derive(Debug, Clone, Copy)]
-struct Tally {
-    counts: MemberCounts,
-    down: u32,
+struct Counted {
+    tally: GroupTally,
+    /// The failing members whose check errored.
     errored: u32,
 }
 
-impl Tally {
-    fn need(self, rule: GroupRule) -> u32 {
-        let c = self.counts;
-        rule.need(c.failing + c.holding + c.pending)
-    }
-
-    /// The group is down, not degraded, once as many members are down as the
-    /// rule asks to fail.
-    fn is_down(self, rule: GroupRule) -> bool {
-        self.down >= 1 && self.down >= self.need(rule)
-    }
-
-    /// The status the group's incident opens in: down by [`Self::is_down`],
-    /// error when it takes the members whose check errored to make as many
-    /// as the rule asks, degraded otherwise.
+impl Counted {
+    /// The status the group's incident opens in: down by
+    /// [`GroupTally::is_down`], error when it takes the members whose check
+    /// errored to make as many as the rule asks, degraded otherwise.
     fn opens_as(self, rule: GroupRule) -> &'static str {
-        if self.is_down(rule) {
+        let tally = self.tally;
+        if tally.is_down(rule) {
             "down"
-        } else if self.errored >= 1 && self.down + self.errored >= self.need(rule) {
+        } else if self.errored >= 1 && tally.down + self.errored >= tally.need(rule) {
             "error"
         } else {
             "degraded"
-        }
-    }
-
-    /// "1 of 4 failing, alerts at 4".
-    fn standing(self, rule: GroupRule) -> String {
-        let c = self.counts;
-        match c.failing + c.holding + c.pending {
-            0 => "no member is counted now".to_owned(),
-            candidates => format!(
-                "{} of {candidates} failing, alerts at {}",
-                c.failing,
-                self.need(rule)
-            ),
         }
     }
 }
@@ -284,7 +263,7 @@ async fn tally(
     opening: Option<Uuid>,
     group_incident: Option<Uuid>,
     gone: &[Uuid],
-) -> Result<Tally> {
+) -> Result<Counted> {
     let could_fail = format!(
         "t.org_id = $1 AND t.group_id = $2 AND t.id <> ALL($5) AND {}",
         could_fail_sql()
@@ -314,13 +293,15 @@ async fn tally(
         .await
         .map_err(db("count group members"))?;
     let n = |v: i64| v.clamp(0, i64::from(u32::MAX)) as u32;
-    Ok(Tally {
-        counts: MemberCounts {
-            failing: n(failing),
-            holding: n(holding),
-            pending: n(pending),
+    Ok(Counted {
+        tally: GroupTally {
+            counts: MemberCounts {
+                failing: n(failing),
+                holding: n(holding),
+                pending: n(pending),
+            },
+            down: n(down),
         },
-        down: n(down),
         errored: n(errored),
     })
 }
@@ -376,7 +357,8 @@ pub async fn attach_member(pool: &PgPool, org: OrgId, member: Uuid) -> Result<At
         return Ok(Attach::Settled);
     };
 
-    let tally = tally(&mut tx, org, group, Some(member), group_incident, &[]).await?;
+    let counted = tally(&mut tx, org, group, Some(member), group_incident, &[]).await?;
+    let tally = counted.tally;
     let attach = match group_incident {
         Some(group_incident) => {
             if tally.is_down(judged.rule) {
@@ -395,7 +377,7 @@ pub async fn attach_member(pool: &PgPool, org: OrgId, member: Uuid) -> Result<At
                 org,
                 group,
                 Some(&opening),
-                tally.opens_as(judged.rule),
+                counted.opens_as(judged.rule),
             )
             .await?;
             Attach::Joined {
@@ -431,6 +413,73 @@ pub async fn judge_group(pool: &PgPool, org: OrgId, group: Uuid) -> Result<Optio
     let change = settle(&mut tx, org, group, &judged, Cause::Sweep).await?;
     tx.commit().await.map_err(db("judge group: commit"))?;
     Ok(Some(change))
+}
+
+/// The group as the next judgement will find it, read without its lock: what
+/// a form shows before a rule is saved, never what decides anything.
+pub async fn standing(pool: &PgPool, org: OrgId, group: Uuid) -> Result<GroupStanding> {
+    let mut tx = pool.begin().await.map_err(db("group standing: begin"))?;
+    let open = open_incident(&mut *tx, org, group).await?;
+    let tally = tally(&mut tx, org, group, None, open, &[]).await?.tally;
+    Ok(GroupStanding {
+        counts: tally.counts,
+        open: open.is_some(),
+    })
+}
+
+async fn open_incident<'e>(
+    conn: impl sqlx::PgExecutor<'e>,
+    org: OrgId,
+    group: Uuid,
+) -> Result<Option<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT id FROM incidents \
+         WHERE org_id = $1 AND group_id = $2 AND origin = 'group' AND ended_at IS NULL",
+    )
+    .bind(org.0)
+    .bind(group)
+    .fetch_optional(conn)
+    .await
+    .map_err(db("group's open incident"))
+}
+
+/// Where the count [`standing`] gives parts from the members failing now.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CountGap {
+    /// Members failing now whose incident the group never took and is not
+    /// about to.
+    pub left_out: u32,
+    /// Failures the judge counts whose monitor is a member no longer.
+    pub former: u32,
+}
+
+/// Read without the group's lock, for a form to explain its two counts.
+pub async fn count_gap(pool: &PgPool, org: OrgId, group: Uuid) -> Result<CountGap> {
+    let open = open_incident(pool, org, group).await?;
+    let (left_out, former): (i64, i64) = sqlx::query_as(&format!(
+        "SELECT (SELECT count(*) FROM targets t \
+                 WHERE t.org_id = $1 AND t.group_id = $2 \
+                   AND EXISTS (SELECT 1 FROM incidents m WHERE {OPEN} AND {failing}) \
+                   AND NOT EXISTS (SELECT 1 FROM incidents m \
+                                   WHERE {OPEN} AND ({TAKEN} OR {OWED_ROUTE}))), \
+                (SELECT count(*) FROM incidents m WHERE m.org_id = $1 AND {counted} \
+                   AND NOT EXISTS (SELECT 1 FROM targets g WHERE g.org_id = m.org_id \
+                        AND g.id = m.target_id AND g.group_id = $2))",
+        failing = failing_sql(),
+        counted = counted_sql(),
+    ))
+    .bind(org.0)
+    .bind(group)
+    .bind(None::<Uuid>)
+    .bind(open)
+    .fetch_one(pool)
+    .await
+    .map_err(db("group count gap"))?;
+    let n = |v: i64| u32::try_from(v).unwrap_or(u32::MAX);
+    Ok(CountGap {
+        left_out: n(left_out),
+        former: n(former),
+    })
 }
 
 /// The most groups one scan for judgements returns.
@@ -506,7 +555,7 @@ pub async fn below_rule(pool: &PgPool, org: OrgId, member: Uuid) -> Result<Optio
         return Ok(None);
     };
     let rule = decode_rule(&rule, count)?;
-    let tally = tally(&mut tx, org, group, None, None, &[]).await?;
+    let tally = tally(&mut tx, org, group, None, None, &[]).await?.tally;
     Ok(Some(BelowRule {
         group,
         group_name,
@@ -597,12 +646,13 @@ async fn settle(
         Cause::Left { gone, .. } => gone,
         Cause::Sweep => &[],
     };
-    let tally = tally(tx, org, group, None, group_incident, gone).await?;
+    let counted = tally(tx, org, group, None, group_incident, gone).await?;
+    let tally = counted.tally;
     let holds = judged.rule.holds(tally.counts);
     match group_incident {
         None if holds => {
             let (opened, _) =
-                open_group_incident(tx, org, group, None, tally.opens_as(judged.rule)).await?;
+                open_group_incident(tx, org, group, None, counted.opens_as(judged.rule)).await?;
             Ok(GroupChange::Opened(opened))
         }
         None => Ok(GroupChange::None),

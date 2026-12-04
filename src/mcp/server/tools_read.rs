@@ -923,6 +923,7 @@ impl McpServer {
                 id: s.id.to_string(),
                 group_id: s.group_id.to_string(),
                 heading: sanitize_data(s.heading.as_deref().unwrap_or(&s.group_name)),
+                member_display: s.member_display.into(),
                 members: s.members.iter().map(Uuid::to_string).collect(),
                 left_off: s.left_off,
             })
@@ -1246,7 +1247,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "The org's monitor groups, empty ones included: name, whether the group alerts as one (a member's failure opens one group incident that pages the group's channels, and the members' own stay quiet), member count, the group incident open now, its channels, reminder interval, whether another member going down sends a message, and tags. Read-only.",
+        description = "The org's monitor groups, empty ones included: name, whether the group alerts as one (a member's failure opens one group incident that pages the group's channels, and the members' own stay quiet), when it is down (down_rule and down_count) and whether a member failing below that sends a notice, member count, how many members are failing now, the group incident open now, its channels, reminder interval, whether another member going down sends a message, and tags. Read-only.",
         title = "List monitor groups",
         annotations(read_only_hint = true)
     )]

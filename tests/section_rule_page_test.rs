@@ -16,7 +16,6 @@ use uptimepage::public_status::{
     AggregatorConfig, IncidentStore, NewOpenIncident, OrgAggregator, OrgPublicSource, PageCache,
     PgIncidentStore, PublicSource,
 };
-use uptimepage::storage::monitor_groups::set_rule;
 use uptimepage::storage::{
     Actor, ClickhouseResultSink, CreateShareOutcome, IncidentOpsStore, MonitorShareStore,
     OrgTtlDays, PgIncidentOpsStore, PgMonitorShareStore, ResultSink, StatusPageStore, TargetStore,
@@ -24,7 +23,7 @@ use uptimepage::storage::{
 };
 
 use crate::common;
-use crate::page_sections_pg_test::Fixture;
+use crate::page_sections_pg_test::{Fixture, plain};
 
 pub(crate) const EVERY: GroupRule = GroupRule {
     rule: DownRule::All,
@@ -115,7 +114,7 @@ impl Page {
     ) -> (Uuid, Vec<Uuid>) {
         let group = self.f.group(name).await;
         assert!(
-            set_rule(&self.f.pool, self.f.org, group, rule, true)
+            common::set_rule(&self.f.pool, self.f.org, group, rule, true)
                 .await
                 .unwrap()
         );
@@ -123,29 +122,19 @@ impl Page {
         for member in names {
             members.push(self.f.monitor(member, Some(group)).await);
         }
-        let (section, _) = page_sections::add(
+        page_sections::add(
             &self.f.pool,
             self.f.org,
             self.f.page.0,
-            group,
-            None,
+            page_sections::NewSection {
+                member_display: display,
+                ..plain(group)
+            },
             i64::MAX,
             None,
         )
         .await
         .unwrap();
-        assert!(
-            page_sections::set_member_display(
-                &self.f.pool,
-                self.f.org,
-                self.f.page.0,
-                section,
-                display,
-                None,
-            )
-            .await
-            .unwrap()
-        );
         (group, members)
     }
 
@@ -176,12 +165,13 @@ impl Page {
         .fetch_one(&self.f.pool)
         .await
         .unwrap();
-        let (pool, org, page) = (&self.f.pool, self.f.org, self.f.page.0);
-        assert!(
-            page_sections::set_member_display(pool, org, page, section, display, None)
-                .await
-                .unwrap()
-        );
+        let edit = page_sections::SectionEdit {
+            member_display: Some(display),
+            ..Default::default()
+        };
+        page_sections::update(&self.f.pool, self.f.org, self.f.page.0, section, edit, None)
+            .await
+            .unwrap();
     }
 
     /// The same page as visitors read it, through its cache.

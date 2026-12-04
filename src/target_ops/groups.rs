@@ -4,7 +4,7 @@ use crate::domain::{
     MonitorGroupUpdate, NewMonitorGroup, OrgId, TargetAlerts, UserId, normalize_group_name,
 };
 use crate::error::Result;
-use crate::error::validation::{validate_alerts, validate_renotify_interval};
+use crate::error::validation::{validate_alerts, validate_down_count, validate_renotify_interval};
 use crate::storage::monitor_groups::required_name;
 use crate::targets::validate::normalize_tags;
 
@@ -38,6 +38,7 @@ impl TargetOps<'_> {
     pub async fn vet_new_group(&self, org: OrgId, new: &mut NewMonitorGroup) -> Result<()> {
         new.name = required_name(&new.name)?;
         new.tags = normalize_tags(&new.tags)?;
+        validate_down_count(Some(new.down_count))?;
         self.vet_group_paging(org, Some(new.renotify_interval_secs), Some(&new.alerts))
             .await
     }
@@ -54,6 +55,7 @@ impl TargetOps<'_> {
         if let Some(tags) = &update.tags {
             update.tags = Some(normalize_tags(tags)?);
         }
+        validate_down_count(update.down_count)?;
         self.vet_group_paging(org, update.renotify_interval_secs, update.alerts.as_ref())
             .await
     }

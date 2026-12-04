@@ -164,7 +164,7 @@
     window.location.reload();
   }
 
-  async function publish(id) {
+  async function publish(id, note) {
     if (!id) return;
     const pages = pickedPages(root);
     let title = "";
@@ -175,6 +175,7 @@
           (pages
             ? "Shows this incident on the status pages picked on this page."
             : "Shows this incident on any status page that lists its monitor.") +
+          (note ? " " + note : "") +
           " Optional public title:",
         placeholder: "leave blank to keep the current title",
         optional: true,
@@ -313,7 +314,7 @@
     const pub = ev.target.closest("[data-incident-publish]");
     if (pub) {
       ev.preventDefault();
-      return publish(pub.dataset.incidentId);
+      return publish(pub.dataset.incidentId, pub.dataset.publishNote);
     }
     const unpub = ev.target.closest("[data-incident-unpublish]");
     if (unpub) {

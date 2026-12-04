@@ -25,6 +25,9 @@ fn field_label(field: &str) -> &str {
         "ends_at" => "end",
         "monitor_ids" => "monitors",
         "suppress_alerts" => "paging held",
+        "down_rule" => "down when members fail",
+        "down_count" => "members that must fail",
+        "below_rule_notice" => "notice below the rule",
         other => other,
     }
 }

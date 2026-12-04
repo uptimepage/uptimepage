@@ -161,7 +161,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Change a monitor group: its name, whether it alerts as one (a member's failure opens one group incident that pages the group's channels, and the members' own stay quiet), which notification channels the group incident alerts (channel_ids replaces the whole set, and needs the channels:read scope), the reminder interval, and whether another member going down sends a message. Turning alert as one on or off changes only failures that start afterwards. A group managed by Terraform is refused outright. Shows the old and new value of every field before it runs, where the client can show a prompt; otherwise runs on the token's scope. Not read-only.",
+        description = "Change a monitor group: its name, whether it alerts as one (a member's failure opens one group incident that pages the group's channels, and the members' own stay quiet), which notification channels the group incident alerts (channel_ids replaces the whole set, and needs the channels:read scope), the reminder interval, whether another member going down sends a message, when the group is down (down_rule count with down_count members failing, or all of them), and whether its channels get a notice when a member fails below that (below_rule_notice). Turning alert as one on or off changes only failures that start afterwards. A change of the rule applies at once: a rule the members failing now already meet opens the group incident and alerts, and one they no longer meet closes it with a recovery. A group managed by Terraform is refused outright. Shows the old and new value of every field before it runs, where the client can show a prompt; otherwise runs on the token's scope. Not read-only.",
         title = "Change monitor group",
         annotations(
             read_only_hint = false,
@@ -390,7 +390,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Add monitors to a status page as public components, in one confirmation where the client can show a prompt. Give each a public_name the page's readers will understand, since the monitor's own name is operator-facing, and a public_group to file related components together. Monitors already on the page are reported as such rather than duplicated. detail_link_enabled publishes a per-monitor detail view that shows the monitor's real name and address, not public_name. groups adds monitor groups as live sections: a heading with the members' combined state, every member as its own row, and members that join or leave the group joining or leaving the page; members past the plan's public component limit stay off. Not read-only.",
+        description = "Add monitors to a status page as public components, in one confirmation where the client can show a prompt. Give each a public_name the page's readers will understand, since the monitor's own name is operator-facing, and a public_group to file related components together. Monitors already on the page are reported as such rather than duplicated. detail_link_enabled publishes a per-monitor detail view that shows the monitor's real name and address, not public_name. groups adds monitor groups as live sections: a heading with the group's state by its own rule, every member as its own row, and members that join or leave the group joining or leaving the page; members past the plan's public component limit stay off. member_display collapsed shows a group as one card a reader can open, and hidden as the card alone, with the members never named on the page. Not read-only.",
         title = "Add status page components",
         annotations(
             read_only_hint = false,
@@ -414,7 +414,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Change how one monitor is presented on a status page: its public name, description, group or position; or, with section_id, a group section's heading. An omitted field is left alone. A section member's heading is its section's, so its public_group does nothing. Not read-only; idempotent.",
+        description = "Change how one monitor is presented on a status page: its public name, description, group or position; or, with section_id, a group section's heading or how it shows its members (member_display: shown, collapsed or hidden). An omitted field is left alone. A section member's heading is its section's, so its public_group does nothing. Not read-only; idempotent.",
         title = "Update status page component",
         annotations(
             read_only_hint = false,

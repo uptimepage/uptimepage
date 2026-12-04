@@ -1823,3 +1823,30 @@ impl PublicSource for Invalidations {
         self.0.lock().push(page);
     }
 }
+
+/// Saves a group's rule the way an edit does. False when the group is not there.
+pub async fn set_rule(
+    pool: &PgPool,
+    org: OrgId,
+    group: uuid::Uuid,
+    rule: uptimepage::domain::GroupRule,
+    below_rule_notice: bool,
+) -> uptimepage::error::Result<bool> {
+    use uptimepage::storage::MonitorGroupStore;
+    let update = uptimepage::domain::MonitorGroupUpdate {
+        down_rule: Some(rule.rule),
+        down_count: Some(rule.count),
+        below_rule_notice: Some(below_rule_notice),
+        ..Default::default()
+    };
+    let saved = uptimepage::storage::PgMonitorGroupStore::new(pool.clone())
+        .update(
+            org,
+            group,
+            update,
+            uptimepage::domain::WriteSource::Api,
+            None,
+        )
+        .await?;
+    Ok(saved.is_some())
+}

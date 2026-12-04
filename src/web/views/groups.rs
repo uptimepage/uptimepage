@@ -11,10 +11,14 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::app::AppState;
-use crate::domain::{OrgId, Target, UserId, WriteSource};
+use crate::domain::{
+    DownRule, GroupRule, GroupStanding, MemberCounts, MonitorGroup, OrgId, RULE_OUTLIVES_SWITCH,
+    RuleEffect, Target, UserId, WriteSource,
+};
 use crate::error::{AppError, codes};
 use crate::request::{AuthedBrowser, CurrentOrg};
-use crate::storage::TargetFilter;
+use crate::storage::group_incidents::CountGap;
+use crate::storage::{GroupUsage, TargetFilter};
 use crate::templates::filters;
 use crate::web::error::WebResult;
 use crate::web::views::escalation::{Choice, policy_binding};
@@ -45,6 +49,114 @@ pub struct OpenIncident {
 pub struct Stamp {
     pub at: DateTime<Utc>,
     pub by: Option<String>,
+}
+
+/// The card that says when the group is down, and what saving another rule
+/// would do right now.
+pub struct RuleCard {
+    /// `any`, `n` or `all`.
+    pub choice: &'static str,
+    /// What the count field holds: the saved count, or 2 while that is 1.
+    pub count: u32,
+    pub max_count: u32,
+    pub notice: bool,
+    /// Members with an incident of their own open now, how many of those are
+    /// down, and every member a rule is judged over.
+    pub failing: u32,
+    pub down: u32,
+    pub watched: u32,
+    /// Members no rule counts: paused, held or not probed, with no incident.
+    pub not_watched: u32,
+    /// The group by its saved rule; `None` while no member is watched.
+    pub state: Option<&'static str>,
+    /// As the judge counts them, which is what a saved rule is applied to.
+    pub judged_failing: u32,
+    pub judged_candidates: u32,
+    /// Failures about to be counted, which keep an open incident open.
+    pub judged_pending: u32,
+    /// Said when the judge's count is not the one above.
+    pub count_note: Option<String>,
+    pub opens_warning: String,
+    pub closes_warning: String,
+    pub outlives_switch: &'static str,
+    /// A page that shows the group has someone to mail and a member is
+    /// failing, so a change between the default rule and another changes what
+    /// they are told.
+    pub tells_subscribers: bool,
+}
+
+impl RuleCard {
+    fn new(
+        group: &MonitorGroup,
+        usage: GroupUsage,
+        standing: GroupStanding,
+        gap: CountGap,
+        mails_subscribers: bool,
+    ) -> Self {
+        let rule = group.rule;
+        let failing = usage.members.counts.failing;
+        let watched = usage.members.counts.candidates();
+        let judged = standing.counts.failing;
+        let warning = |effect: RuleEffect| effect.warning().unwrap_or_default();
+        Self {
+            choice: match rule.rule {
+                DownRule::All => "all",
+                DownRule::Count if rule.is_default() => "any",
+                DownRule::Count => "n",
+            },
+            count: rule.count.max(GroupRule::default().count + 1),
+            max_count: crate::domain::MAX_DOWN_COUNT,
+            notice: group.below_rule_notice,
+            failing,
+            down: usage.members.down,
+            watched,
+            not_watched: usage.member_count.saturating_sub(watched),
+            state: usage.members.state(rule).map(|s| s.as_str()),
+            judged_failing: judged,
+            judged_candidates: standing.counts.candidates(),
+            judged_pending: standing.counts.pending,
+            count_note: count_note(standing.counts, gap),
+            opens_warning: warning(RuleEffect::Opens { failing: judged }),
+            closes_warning: warning(RuleEffect::Closes { failing: judged }),
+            outlives_switch: RULE_OUTLIVES_SWITCH,
+            tells_subscribers: mails_subscribers && failing > 0,
+        }
+    }
+}
+
+/// Why the judge counts other members than those with an incident open.
+fn count_note(judged: MemberCounts, gap: CountGap) -> Option<String> {
+    let left_out = match gap.left_out {
+        0 => None,
+        1 => Some(
+            "1 failing member is left out, because its failure began before it alerted \
+             through this group or its alert is held while it flaps"
+                .to_owned(),
+        ),
+        n => Some(format!(
+            "{n} failing members are left out, because their failures began before they \
+             alerted through this group or their alerts are held while they flap"
+        )),
+    };
+    let former = match gap.former {
+        0 => None,
+        1 => Some(
+            "1 monitor that left the group while failing stays counted until it recovers"
+                .to_owned(),
+        ),
+        n => Some(format!(
+            "{n} monitors that left the group while failing stay counted until they recover"
+        )),
+    };
+    let reasons: Vec<String> = left_out.into_iter().chain(former).collect();
+    (!reasons.is_empty()).then(|| {
+        format!(
+            "# for alerts the rule counts {} of {}: {}",
+            judged.failing,
+            judged.candidates(),
+            reasons.join("; ")
+        )
+    })
 }
 
 #[derive(Deserialize)]
@@ -94,6 +206,7 @@ pub struct GroupSettingsPage {
     pub id: String,
     pub name: String,
     pub alert_as_one: bool,
+    pub rule: RuleCard,
     pub alert_again: bool,
     pub tags: Vec<String>,
     pub tag_options: Vec<String>,
@@ -102,6 +215,9 @@ pub struct GroupSettingsPage {
     /// `None` off a plan with on-call.
     pub policies: Option<Vec<Choice>>,
     pub policy_hint: String,
+    /// Pages through a policy, its own or the org default, instead of its
+    /// channels.
+    pub escalating: bool,
     pub members: Vec<MemberRow>,
     pub member_count: usize,
     pub open_incident: Option<OpenIncident>,
@@ -146,6 +262,14 @@ pub async fn settings(
         members_map(&state, org),
         policy_binding(&state, org, group.escalation_policy_id, "group"),
     )?;
+    let (standing, gap, mails_subscribers) = match state.db.as_ref() {
+        Some(pool) => tokio::try_join!(
+            crate::storage::group_incidents::standing(pool, org, id),
+            crate::storage::group_incidents::count_gap(pool, org, id),
+            crate::storage::page_sections::mails_subscribers(pool, org, id),
+        )?,
+        None => (GroupStanding::default(), CountGap::default(), false),
+    };
     let usage = usage.get(&id).copied().unwrap_or_default();
     let open_incident = usage.open_incident.map(|inc| OpenIncident {
         id: inc.id.to_string(),
@@ -178,6 +302,7 @@ pub async fn settings(
         back,
         id: id.to_string(),
         alert_as_one: group.alert_as_one,
+        rule: RuleCard::new(&group, usage, standing, gap, mails_subscribers),
         alert_again: group.alert_again,
         tags: group.tags.clone(),
         tag_options,
@@ -188,6 +313,7 @@ pub async fn settings(
             .on_call_available(&plan)
             .then_some(binding.choices),
         policy_hint: binding.hint,
+        escalating: binding.escalating,
         member_count: usage.member_count as usize,
         members: member_rows,
         open_incident,
@@ -270,6 +396,35 @@ mod tests {
                 label: "monitor",
                 tab: "targets",
             }
+        );
+    }
+
+    #[test]
+    fn the_judges_count_is_explained_only_when_it_differs() {
+        let judged = |failing, holding, pending| MemberCounts {
+            failing,
+            holding,
+            pending,
+        };
+        let gap = |left_out, former| CountGap { left_out, former };
+        assert_eq!(count_note(judged(1, 3, 0), gap(0, 0)), None);
+        let fewer = count_note(judged(1, 2, 0), gap(1, 0)).unwrap();
+        assert!(
+            fewer.starts_with(
+                "# for alerts the rule counts 1 of 3: 1 failing member is left out, because"
+            ) && !fewer.contains(';'),
+            "{fewer}"
+        );
+        let more = count_note(judged(2, 3, 0), gap(0, 2)).unwrap();
+        assert!(
+            more.starts_with("# for alerts the rule counts 2 of 5: 2 monitors that left the group"),
+            "{more}"
+        );
+        let both = count_note(judged(1, 2, 0), gap(2, 1)).unwrap();
+        assert!(
+            both.contains("2 failing members are left out, because")
+                && both.contains("flap; 1 monitor that left the group while failing stays"),
+            "same totals, other members: {both}"
         );
     }
 

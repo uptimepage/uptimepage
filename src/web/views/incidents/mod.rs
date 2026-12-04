@@ -49,6 +49,64 @@ fn member_avatar(u: UserId, members: &HashMap<UserId, String>) -> Option<OwnerAv
     })
 }
 
+/// A member incident that is open below its group's rule, so nobody was
+/// alerted for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BelowRule {
+    pub group_id: String,
+    pub group_name: String,
+    /// How many members the group asks to fail, and how many are failing.
+    pub need: u32,
+    pub failing: u32,
+    pub watched: u32,
+}
+
+/// The incidents among `incidents` that wait below their group's rule, by id.
+async fn below_rule(
+    state: &AppState,
+    org: OrgId,
+    incidents: &[crate::domain::OpsIncident],
+) -> WebResult<HashMap<Uuid, BelowRule>> {
+    let waiting: Vec<(Uuid, Uuid)> = incidents
+        .iter()
+        .filter(|i| i.ended_at.is_none() && i.group.waits())
+        .filter_map(|i| Some((i.id, i.group.routed_group_id?)))
+        .collect();
+    if waiting.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let Some(pool) = state.db.as_ref() else {
+        return Ok(HashMap::new());
+    };
+    let groups = state.monitor_group_store.list(org).await?;
+    // As the judge counts them, so a failure routed here before its monitor
+    // left the group still counts.
+    let mut judged = HashMap::new();
+    for (_, group) in &waiting {
+        if !judged.contains_key(group) {
+            let standing = crate::storage::group_incidents::standing(pool, org, *group).await?;
+            judged.insert(*group, standing.counts);
+        }
+    }
+    Ok(waiting
+        .into_iter()
+        .filter_map(|(incident, group)| {
+            let g = groups.iter().find(|g| g.id == group)?;
+            let counts = judged.get(&group).copied().unwrap_or_default();
+            Some((
+                incident,
+                BelowRule {
+                    group_id: group.to_string(),
+                    group_name: g.name.clone(),
+                    need: g.rule.need(counts.candidates()),
+                    failing: counts.failing,
+                    watched: counts.candidates(),
+                },
+            ))
+        })
+        .collect())
+}
+
 /// A group incident's name: its group's, marked once the group is deleted.
 fn group_label(inc: &crate::domain::OpsIncident) -> Option<String> {
     let g = inc.group.group.as_ref()?;

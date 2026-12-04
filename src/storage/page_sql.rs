@@ -3,6 +3,8 @@
 
 use uuid::Uuid;
 
+use crate::storage::subscriber_notices::EMAIL;
+
 /// A literal, so `page_served!` can build on it with `concat!`.
 macro_rules! page_not_held {
     () => {
@@ -59,6 +61,16 @@ pub(crate) const PAGE_NOT_HELD: &str = page_not_held!();
 /// so its subscribers hear nothing either. For a query that aliases the page
 /// `sp` and joins [`PAGE_PLAN_JOIN`].
 pub(crate) const PAGE_SERVED: &str = page_served!();
+
+/// Someone the page's mail goes to: a confirmed email subscriber. For a query
+/// that aliases the page `sp`.
+pub(crate) fn page_has_email_subscriber() -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM status_page_subscribers b \
+                 WHERE b.status_page_id = sp.id AND b.org_id = sp.org_id \
+                   AND b.channel = '{EMAIL}' AND b.verified_at IS NOT NULL)"
+    )
+}
 
 /// Where a page lives, as `page_row_columns` reads it.
 #[derive(Debug, Clone, sqlx::FromRow)]

@@ -8,7 +8,7 @@ use rmcp::service::RequestContext;
 
 use crate::auth::scope::Scope;
 use crate::domain::notification_channel::NotificationChannel;
-use crate::domain::{MonitorGroup, MonitorGroupUpdate, WriteSource};
+use crate::domain::{DownRule, MonitorGroup, MonitorGroupUpdate, WriteSource};
 use crate::quotas::ratelimit::RateLimitCategory;
 
 use crate::mcp::auth::McpAuth;
@@ -46,7 +46,11 @@ impl McpServer {
                         id: g.id.to_string(),
                         name: sanitize_data(&g.name),
                         alert_as_one: g.alert_as_one,
+                        down_rule: g.rule.rule.into(),
+                        down_count: g.rule.count,
+                        below_rule_notice: g.below_rule_notice,
                         member_count: u.member_count,
+                        failing_count: u.members.counts.failing,
                         open_incident_id: u.open_incident.map(|i| i.id.to_string()),
                         channel_ids: g.alerts.iter().map(|b| b.channel_id.to_string()).collect(),
                         renotify_interval_secs: g.renotify_interval_secs,
@@ -92,11 +96,15 @@ impl McpServer {
             Some(_) => format!("\n\n{SWITCH_NOTE}"),
             None => String::new(),
         };
+        let effect = match self.rule_effect(auth, &group, &update).await? {
+            Some(warning) => format!("\n\n{warning}"),
+            None => String::new(),
+        };
         require_confirmation(
             ctx,
             auth,
             format!(
-                "Change group \"{}\"?\n\n{}{switch}",
+                "Change group \"{}\"?\n\n{}{switch}{effect}",
                 sanitize_prompt(&group.name),
                 change_lines(&changes)
             ),
@@ -131,6 +139,27 @@ impl McpServer {
             id: id.to_string(),
             changes,
         }))
+    }
+
+    /// What saving the edit's rule does to the group's incident right now.
+    async fn rule_effect(
+        &self,
+        auth: &McpAuth,
+        group: &MonitorGroup,
+        update: &MonitorGroupUpdate,
+    ) -> Result<Option<String>, McpToolError> {
+        let Some(rule) = update.new_rule(group) else {
+            return Ok(None);
+        };
+        let Some(pool) = self.state.db.as_ref() else {
+            return Ok(None);
+        };
+        let standing = crate::storage::group_incidents::standing(pool, auth.org, group.id)
+            .await
+            .map_err(|e| McpToolError::internal(format!("group standing: {e}")))?;
+        Ok(standing
+            .effect(rule)
+            .warning_for(update.keeps_alerting_as_one(group)))
     }
 
     async fn load_writable_group(
@@ -211,6 +240,36 @@ fn build_group_patch(
         moved("alert_again", group.alert_again.to_string(), on.to_string());
         update.alert_again = Some(on);
     }
+    if let Some(rule) = args.down_rule.map(DownRule::from)
+        && rule != group.rule.rule
+    {
+        moved(
+            "down_rule",
+            group.rule.rule.as_db_str().to_string(),
+            rule.as_db_str().to_string(),
+        );
+        update.down_rule = Some(rule);
+    }
+    if let Some(count) = args.down_count
+        && count != group.rule.count
+    {
+        moved(
+            "down_count",
+            group.rule.count.to_string(),
+            count.to_string(),
+        );
+        update.down_count = Some(count);
+    }
+    if let Some(on) = args.below_rule_notice
+        && on != group.below_rule_notice
+    {
+        moved(
+            "below_rule_notice",
+            group.below_rule_notice.to_string(),
+            on.to_string(),
+        );
+        update.below_rule_notice = Some(on);
+    }
     if let Some(ids) = args.channel_ids.as_ref() {
         let rebound = resolve_bindings(ids, channels)?;
         if bound_ids(&rebound) != bound_ids(&group.alerts) {
@@ -232,6 +291,7 @@ mod tests {
 
     use super::*;
     use crate::domain::TargetAlerts;
+    use crate::mcp::schema::DownRuleArg;
 
     fn group() -> MonitorGroup {
         MonitorGroup {
@@ -261,6 +321,9 @@ mod tests {
             channel_ids: None,
             renotify_interval_secs: None,
             alert_again: None,
+            down_rule: None,
+            down_count: None,
+            below_rule_notice: None,
         }
     }
 
@@ -282,14 +345,45 @@ mod tests {
     }
 
     #[test]
-    fn a_rule_and_its_notice_are_not_arguments() {
-        for field in ["down_rule", "down_count", "below_rule_notice"] {
-            let args = serde_json::json!({ "id": Uuid::nil().to_string(), field: 1 });
-            assert!(
-                serde_json::from_value::<UpdateMonitorGroupArgs>(args).is_err(),
-                "{field}"
-            );
-        }
+    fn a_group_keeps_alerting_as_one_only_when_it_did_and_still_will() {
+        let switched = |to| MonitorGroupUpdate {
+            alert_as_one: to,
+            ..Default::default()
+        };
+        let label = group();
+        let one = MonitorGroup {
+            alert_as_one: true,
+            ..group()
+        };
+        assert!(switched(None).keeps_alerting_as_one(&one));
+        assert!(switched(Some(true)).keeps_alerting_as_one(&one));
+        assert!(!switched(Some(false)).keeps_alerting_as_one(&one));
+        assert!(!switched(None).keeps_alerting_as_one(&label));
+        assert!(!switched(Some(true)).keeps_alerting_as_one(&label));
+    }
+
+    #[test]
+    fn a_rule_and_its_notice_are_patched_when_they_move() {
+        let g = group();
+        let mut a = args(g.id);
+        a.down_rule = Some(DownRuleArg::All);
+        a.down_count = Some(1);
+        a.below_rule_notice = Some(false);
+        let (update, changes) = build_group_patch(&a, &g, &[], 3).unwrap();
+        assert_eq!(update.down_rule, Some(DownRule::All));
+        assert_eq!(update.down_count, None);
+        assert_eq!(update.below_rule_notice, Some(false));
+        assert_eq!(
+            changes
+                .iter()
+                .map(|c| (c.field.as_str(), c.from.as_str(), c.to.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("down_rule", "count", "all"),
+                ("below_rule_notice", "true", "false")
+            ]
+        );
+        assert_eq!(update.new_rule(&g).map(|r| r.rule), Some(DownRule::All));
     }
 
     #[test]

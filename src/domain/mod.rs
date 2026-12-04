@@ -102,9 +102,10 @@ pub use maintenance::{
 pub use manual::{MAX_MANUAL_NOTE_CHARS, ManualState, ManualStatus};
 pub use membership::{Membership, Role};
 pub use monitor_group::{
-    DownRule, GroupRule, MAX_DOWN_COUNT, MAX_GROUP_NAME_LEN, MemberCounts, MonitorGroup,
-    MonitorGroupUpdate, NewMonitorGroup, Subject, below_rule_closed_message, group_deleted_message,
-    member_list, members_note, still_down_note,
+    DownRule, GroupRule, GroupStanding, GroupState, GroupTally, MAX_DOWN_COUNT, MAX_GROUP_NAME_LEN,
+    MemberCounts, MonitorGroup, MonitorGroupUpdate, NewMonitorGroup, RULE_OUTLIVES_SWITCH,
+    RuleEffect, Subject, below_rule_closed_message, group_deleted_message, member_list,
+    members_note, still_down_note,
 };
 pub use monitor_share::{
     CreatedShare, MonitorShare, MonitorShareId, NewMonitorShare, ResolvedShare, SharePageUse,

@@ -5,6 +5,7 @@
     <span class="monitors-group__title">{{ gb.name }}</span>
     {% if let Some(g) = gb.group %}
     {% if g.alert_as_one %}<span class="cli-brackets font-mono text-xs text-muted" title="One incident and one alert for the whole group">group alert</span>{% endif %}
+    {% if let Some(st) = g.standing %}<span class="cli-brackets font-mono text-xs {% if st.degraded() %}text-state-warn{% else %}text-muted{% endif %}" title="The group is down when {{ st.need }} of the {{ st.watched }} members being watched fail">{{ st.failing }} of {{ st.watched }} failing · {% if g.alert_as_one %}alerts{% else %}down{% endif %} at {{ st.need }}</span>{% endif %}
     {% if let Some(inc) = g.incident %}<a href="/incidents/{{ inc.id }}" class="status-badge status-badge--down"><span>incident since <time datetime="{{ inc.since|iso_ts }}" data-tz="at">{{ inc.since|human_ts }}</time>{% if inc.acked %} · acked{% endif %}</span></a>{% endif %}
     {% endif %}
     <span class="monitors-group__meta">

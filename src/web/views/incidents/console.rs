@@ -107,6 +107,7 @@ pub struct ConsoleRow {
     pub members: Vec<MemberLine>,
     /// Attached to a group incident, whose actions it takes.
     pub group_incident_id: Option<String>,
+    pub below_rule: Option<super::BelowRule>,
 }
 
 pub struct MemberLine {
@@ -219,6 +220,7 @@ pub(super) fn row_from(
         ongoing,
         members: Vec::new(),
         group_incident_id: inc.group.group_incident_id.map(|g| g.to_string()),
+        below_rule: None,
     }
 }
 
@@ -432,6 +434,7 @@ async fn console_data(
             }
         }
     }
+    let mut below = super::below_rule(state, org, &incidents).await?;
     let rows: Vec<ConsoleRow> = incidents
         .into_iter()
         .map(|i| {
@@ -449,6 +452,7 @@ async fn console_data(
                     (i.origin == IncidentOrigin::Alert).then(|| alert_tool(&i, &kinds))
                 });
             let incident_acks = acks.remove(&i.id).unwrap_or_default();
+            let below_rule = below.remove(&i.id);
             let resolved = i.resolved_by.and_then(avatar_of);
             let assignee = i.assigned_to.and_then(avatar_of);
             let mine_row = i.assigned_to == Some(uid);
@@ -456,6 +460,7 @@ async fn console_data(
             let mut row = row_from(i, name, acks, resolved, assignee, mine_row);
             row.kind = kind;
             row.members = lines;
+            row.below_rule = below_rule;
             row
         })
         .collect();

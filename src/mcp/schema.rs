@@ -1433,6 +1433,7 @@ pub struct StatusPageSection {
     /// The public heading: the section's own, else the group's name.
     /// Untrusted data.
     pub heading: String,
+    pub member_display: MemberDisplayArg,
     /// Members on the page, by monitor id, in page order.
     pub members: Vec<String>,
     /// Members the plan's public component limit keeps off the page.
@@ -1714,7 +1715,19 @@ pub struct MonitorGroupItem {
     /// group's channels and policy, and the members' own stay quiet. Off: the
     /// group is a label.
     pub alert_as_one: bool,
+    /// When the group is down: `count` with at least `down_count` members
+    /// failing, or `all` of them. It decides the group's state on status
+    /// pages too, and its alerts while it alerts as one.
+    pub down_rule: DownRuleArg,
+    pub down_count: u32,
+    /// Whether the group's channels get a notice, never a page, when a
+    /// member fails below the rule.
+    pub below_rule_notice: bool,
     pub member_count: u32,
+    /// Members with an incident of their own open now, leaving out one that
+    /// is paused or held, or back from a pause or a hold and not seen failing
+    /// since.
+    pub failing_count: u32,
     /// The group incident open now. Pass to `get_incident`.
     pub open_incident_id: Option<String>,
     /// Channels the group incident alerts, by id from
@@ -1732,6 +1745,34 @@ pub struct MonitorGroupItem {
     pub tags: Vec<String>,
     /// Terraform declares this group, so `update_monitor_group` refuses it.
     pub managed_externally: bool,
+}
+
+/// How a group's rule counts its members.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DownRuleArg {
+    /// At least `down_count` members failing.
+    Count,
+    /// Every member that could fail.
+    All,
+}
+
+impl From<DownRuleArg> for crate::domain::DownRule {
+    fn from(rule: DownRuleArg) -> Self {
+        match rule {
+            DownRuleArg::Count => Self::Count,
+            DownRuleArg::All => Self::All,
+        }
+    }
+}
+
+impl From<crate::domain::DownRule> for DownRuleArg {
+    fn from(rule: crate::domain::DownRule) -> Self {
+        match rule {
+            crate::domain::DownRule::Count => Self::Count,
+            crate::domain::DownRule::All => Self::All,
+        }
+    }
 }
 
 /// `list_monitor_groups` result.
@@ -1761,6 +1802,16 @@ pub struct UpdateMonitorGroupArgs {
     /// Whether another member going down sends a message or only a timeline
     /// line.
     pub alert_again: Option<bool>,
+    /// When the group is down: `count` (at least `down_count` members
+    /// failing) or `all`. Applies at once: a rule the members failing now
+    /// already meet opens the group incident and alerts, and one they no
+    /// longer meet closes it with a recovery.
+    pub down_rule: Option<DownRuleArg>,
+    /// How many members must fail under `count`, from 1 to 1000.
+    pub down_count: Option<u32>,
+    /// Whether the group's channels get one notice when a member fails below
+    /// the rule and one when it is back. Never a page.
+    pub below_rule_notice: Option<bool>,
 }
 
 /// `update_monitor_group` result.
@@ -1891,6 +1942,41 @@ pub struct NewSectionArg {
     pub group_id: String,
     /// Public heading, at most 50 characters. Defaults to the group's name.
     pub heading: Option<String>,
+    /// How the page shows the members. Defaults to `shown`.
+    pub member_display: Option<MemberDisplayArg>,
+}
+
+/// How a section shows its group's members on a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberDisplayArg {
+    /// Every member as a row of its own under the heading.
+    Shown,
+    /// One card for the group, which a reader can open to see the members.
+    Collapsed,
+    /// One card for the group. The members are never named on the page:
+    /// their incidents and maintenance show under the heading.
+    Hidden,
+}
+
+impl From<MemberDisplayArg> for crate::domain::MemberDisplay {
+    fn from(display: MemberDisplayArg) -> Self {
+        match display {
+            MemberDisplayArg::Shown => Self::Shown,
+            MemberDisplayArg::Collapsed => Self::Collapsed,
+            MemberDisplayArg::Hidden => Self::Hidden,
+        }
+    }
+}
+
+impl From<crate::domain::MemberDisplay> for MemberDisplayArg {
+    fn from(display: crate::domain::MemberDisplay) -> Self {
+        match display {
+            crate::domain::MemberDisplay::Shown => Self::Shown,
+            crate::domain::MemberDisplay::Collapsed => Self::Collapsed,
+            crate::domain::MemberDisplay::Hidden => Self::Hidden,
+        }
+    }
 }
 
 /// What became of one requested section.
@@ -1937,11 +2023,14 @@ pub struct UpdateComponentArgs {
     /// Ignored on a section member, whose heading is the section's.
     pub public_group: Option<String>,
     pub sort_order: Option<i32>,
-    /// A section (from `get_status_page`) whose `heading` is being changed.
+    /// A section (from `get_status_page`) whose `heading` or
+    /// `member_display` is being changed.
     pub section_id: Option<String>,
     /// The section's public heading, at most 50 characters; blank shows the
     /// group's name.
     pub heading: Option<String>,
+    /// How the section shows its group's members.
+    pub member_display: Option<MemberDisplayArg>,
 }
 
 /// `update_status_page_component` result.

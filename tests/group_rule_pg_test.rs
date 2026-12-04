@@ -5,14 +5,14 @@ use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use uptimepage::domain::{DownRule, GroupRule, NotificationReason};
+use uptimepage::domain::{DownRule, GroupRule, NotificationReason, RuleEffect};
 use uptimepage::public_status::{IncidentStore, PgIncidentStore};
 use uptimepage::storage::TargetStore;
 use uptimepage::storage::group_incidents::{
-    Attach, GroupChange, attach_member, due_group_judgements, judge_group,
+    Attach, GroupChange, attach_member, due_group_judgements, judge_group, standing,
 };
-use uptimepage::storage::monitor_groups::set_rule;
 
+use crate::common;
 use crate::monitor_groups_pg_test::Fixture;
 
 const EVERY: GroupRule = GroupRule {
@@ -118,13 +118,17 @@ struct Group<'a> {
 impl<'a> Group<'a> {
     async fn new(f: &'a Fixture, name: &str, rule: GroupRule) -> Group<'a> {
         let id = f.alerting_group(name).await;
-        assert!(set_rule(&f.pool, f.org, id, rule, true).await.unwrap());
+        assert!(
+            common::set_rule(&f.pool, f.org, id, rule, true)
+                .await
+                .unwrap()
+        );
         Group { f, id }
     }
 
     async fn rule(&self, rule: GroupRule) {
         assert!(
-            set_rule(&self.f.pool, self.f.org, self.id, rule, true)
+            common::set_rule(&self.f.pool, self.f.org, self.id, rule, true)
                 .await
                 .unwrap()
         );
@@ -611,7 +615,11 @@ async fn a_group_with_its_notice_off_owes_nothing_below_the_rule() {
         return;
     };
     let g = Group::new(&f, "DNS", EVERY).await;
-    assert!(set_rule(&f.pool, f.org, g.id, EVERY, false).await.unwrap());
+    assert!(
+        common::set_rule(&f.pool, f.org, g.id, EVERY, false)
+            .await
+            .unwrap()
+    );
     let [ns1, _ns2] = g.members("DNS", ["ns1", "ns2"]).await;
 
     let (d1, attach) = g.down(ns1, 0).await;
@@ -767,15 +775,58 @@ async fn only_a_return_to_the_default_rule_moves_its_date() {
     let returned = since().await.unwrap().expect("back on the default rule");
     g.rule(GroupRule::default()).await;
     assert!(
-        set_rule(&f.pool, f.org, g.id, GroupRule::default(), false)
+        common::set_rule(&f.pool, f.org, g.id, GroupRule::default(), false)
             .await
             .unwrap()
     );
     assert_eq!(since().await.unwrap(), Some(returned));
     assert!(
-        !set_rule(&f.pool, f.org, Uuid::now_v7(), EVERY, true)
+        !common::set_rule(&f.pool, f.org, Uuid::now_v7(), EVERY, true)
             .await
             .unwrap()
+    );
+    f.done().await;
+}
+
+async fn effect(f: &Fixture, group: Uuid, rule: GroupRule) -> RuleEffect {
+    standing(&f.pool, f.org, group).await.unwrap().effect(rule)
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_rule_about_to_be_saved_says_what_it_does_to_the_incident() {
+    let Some(f) = Fixture::new("rule_effect").await else {
+        return;
+    };
+    let two = GroupRule {
+        rule: DownRule::Count,
+        count: 2,
+    };
+    let g = Group::new(&f, "DNS", two).await;
+    let [ns1, ns2, _ns3] = g.members("DNS", ["ns1", "ns2", "ns3"]).await;
+    assert_eq!(
+        effect(&f, g.id, GroupRule::default()).await,
+        RuleEffect::None
+    );
+
+    let (_, attach) = g.down(ns1, 0).await;
+    assert_eq!(attach, Attach::Waiting);
+    assert_eq!(effect(&f, g.id, two).await, RuleEffect::None);
+    assert_eq!(effect(&f, g.id, EVERY).await, RuleEffect::None);
+    assert_eq!(
+        effect(&f, g.id, GroupRule::default()).await,
+        RuleEffect::Opens { failing: 1 }
+    );
+
+    g.down(ns2, 0).await;
+    assert_eq!(effect(&f, g.id, two).await, RuleEffect::None);
+    assert_eq!(
+        effect(&f, g.id, GroupRule::default()).await,
+        RuleEffect::None
+    );
+    assert_eq!(
+        effect(&f, g.id, EVERY).await,
+        RuleEffect::Closes { failing: 2 }
     );
     f.done().await;
 }

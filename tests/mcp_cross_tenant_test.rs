@@ -12,6 +12,7 @@
 //! set. The harness auto-applies migrations on first connect.
 
 use crate::common;
+use crate::page_sections_pg_test::plain;
 
 use axum::Router;
 use axum::body::Body;
@@ -1331,16 +1332,22 @@ async fn a_page_is_created_curated_and_published() {
             "{refused}"
         );
     }
+    for args in [
+        json!({ "slug": slug, "monitor_id": web }),
+        json!({ "slug": slug, "monitor_id": web, "public_name": "Site", "member_display": "hidden" }),
+        json!({ "slug": slug, "section_id": Uuid::now_v7(), "heading": "DNS", "public_name": "Site" }),
+    ] {
+        let refused = mcp.call("update_status_page_component", args).await;
+        assert_eq!(
+            error_code(&refused).as_deref(),
+            Some("invalid_argument"),
+            "{refused}"
+        );
+    }
     assert_eq!(
-        error_code(
-            &mcp.call(
-                "update_status_page_component",
-                json!({ "slug": slug, "monitor_id": web })
-            )
-            .await
-        )
-        .as_deref(),
-        Some("invalid_argument")
+        components(&pool, &slug).await[1].1.as_deref(),
+        Some("Website"),
+        "a call that mixes a row's fields with a section's changes neither"
     );
 
     assert_eq!(
@@ -1742,6 +1749,39 @@ async fn groups_are_listed_retuned_and_shown_on_monitors_and_incidents() {
         })
         .collect();
     assert_eq!(names, [("DNS", 1), ("TF", 0)], "only org A's groups");
+    assert_eq!(items[0]["down_rule"], "count");
+    assert_eq!(items[0]["down_count"], 1);
+    assert_eq!(items[0]["below_rule_notice"], true);
+    assert_eq!(items[0]["failing_count"], 0);
+
+    let ruled = mcp
+        .call(
+            "update_monitor_group",
+            json!({ "id": dns, "down_rule": "all", "down_count": 1, "below_rule_notice": false }),
+        )
+        .await;
+    assert_eq!(error_code(&ruled), None, "{ruled}");
+    let moved: Vec<&str> = ruled["result"]["structuredContent"]["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["field"].as_str().unwrap())
+        .collect();
+    assert_eq!(moved, ["down_rule", "below_rule_notice"]);
+    let none = mcp
+        .call(
+            "update_monitor_group",
+            json!({ "id": dns, "down_count": 0 }),
+        )
+        .await;
+    assert!(error_code(&none).is_some(), "{none}");
+    let back = mcp
+        .call(
+            "update_monitor_group",
+            json!({ "id": dns, "down_rule": "count", "below_rule_notice": true }),
+        )
+        .await;
+    assert_eq!(error_code(&back), None, "{back}");
 
     let updated = mcp
         .call(
@@ -1879,7 +1919,7 @@ async fn a_group_edit_clears_the_pages_showing_it() {
         .await
         .unwrap()
         .id;
-    page_sections::add(&pool, org, page.0, group, None, i64::MAX, None)
+    page_sections::add(&pool, org, page.0, plain(group), i64::MAX, None)
         .await
         .unwrap();
 
@@ -1958,10 +1998,28 @@ async fn a_group_is_added_to_a_page_as_a_section() {
         .await;
     assert_eq!(error_code(&renamed), None, "{renamed}");
     let page = mcp.call("get_status_page", json!({ "slug": slug })).await;
-    assert_eq!(
-        page["result"]["structuredContent"]["sections"][0]["heading"],
-        "DNS"
-    );
+    let shown = &page["result"]["structuredContent"]["sections"][0];
+    assert_eq!(shown["heading"], "DNS");
+    assert_eq!(shown["member_display"], "shown");
+
+    let hidden = mcp
+        .call(
+            "update_status_page_component",
+            json!({ "slug": slug, "section_id": section, "member_display": "hidden" }),
+        )
+        .await;
+    assert_eq!(error_code(&hidden), None, "{hidden}");
+    let page = mcp.call("get_status_page", json!({ "slug": slug })).await;
+    let now = &page["result"]["structuredContent"]["sections"][0];
+    assert_eq!(now["member_display"], "hidden");
+    assert_eq!(now["heading"], "DNS", "a heading left out is kept");
+    let nothing = mcp
+        .call(
+            "update_status_page_component",
+            json!({ "slug": slug, "section_id": section }),
+        )
+        .await;
+    assert!(error_code(&nothing).is_some(), "{nothing}");
 
     let again = mcp
         .call(

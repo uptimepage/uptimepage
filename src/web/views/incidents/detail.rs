@@ -141,6 +141,10 @@ pub struct IncidentDetailPage {
     pub group: Option<(Option<String>, String)>,
     /// The group incident a member incident is part of, and its name.
     pub part_of: Option<(String, String)>,
+    pub below_rule: Option<super::BelowRule>,
+    /// What the publish dialog adds when a page shows the monitor only under
+    /// a group's heading.
+    pub publish_note: Option<String>,
     /// A group incident's members, in the order they joined.
     pub members: Vec<super::console::MemberLine>,
     /// An alert incident's source: `None` id once deleted.
@@ -277,6 +281,15 @@ pub async fn detail(
             .collect(),
         None => Vec::new(),
     };
+    let publish_note = match (state.db.as_ref(), inc.target_id) {
+        (Some(pool), Some(target)) => {
+            hidden_note(&crate::storage::page_sections::hidden_under(pool, org, target).await?)
+        }
+        _ => None,
+    };
+    let below_rule = super::below_rule(&state, org, std::slice::from_ref(&inc))
+        .await?
+        .remove(&inc.id);
     let part_of = match inc.group.group_incident_id {
         Some(g) => state.incident_ops_store.get(org, g).await?.map(|gi| {
             let label = super::group_label(&gi).unwrap_or_default();
@@ -386,6 +399,8 @@ pub async fn detail(
     page.dedup_key = dedup_key;
     page.alert_state = alert_state;
     page.part_of = part_of;
+    page.below_rule = below_rule;
+    page.publish_note = publish_note;
     page.members = lines;
     Ok(page)
 }
@@ -442,8 +457,25 @@ pub(super) fn make_detail_page(
         dedup_key: None,
         alert_state: None,
         part_of: None,
+        below_rule: None,
+        publish_note: None,
         members: Vec::new(),
     }
+}
+
+/// Names the pages that show the monitor only under a group's heading.
+fn hidden_note(pages: &[crate::storage::page_sections::HiddenUnder]) -> Option<String> {
+    if pages.is_empty() {
+        return None;
+    }
+    let named: Vec<String> = pages
+        .iter()
+        .map(|p| format!("{} (as {})", p.page, p.heading))
+        .collect();
+    Some(format!(
+        "On {} it shows under the group's heading, never the monitor's name.",
+        crate::domain::member_list(&named)
+    ))
 }
 
 /// Only HTTP checks record the address, and the list renders inside the

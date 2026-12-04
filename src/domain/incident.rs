@@ -871,7 +871,8 @@ pub struct IncidentGroupLink {
     /// When a member incident last started waiting for its group's rule. It
     /// waits while it is open and part of no group incident; the time stays
     /// once it closes.
-    #[serde(skip)]
+    #[serde(default)]
+    #[schema(nullable = true)]
     pub group_waiting_since: Option<DateTime<Utc>>,
 }
 

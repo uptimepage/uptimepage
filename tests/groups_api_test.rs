@@ -503,6 +503,9 @@ async fn a_group_policy_needs_on_call_and_its_binding_is_audited() {
         .await
         .unwrap();
     let group = api.group(json!({ "name": "DNS" })).await;
+    let settings = format!("/groups/{}", id(&group));
+    let (_, page) = api.html(&settings).await;
+    assert!(!page.contains("data-escalating"), "{page}");
     let path = format!("/api/v1/groups/{}/escalation-policy", id(&group));
     for _ in 0..2 {
         let (status, set) = api
@@ -512,6 +515,11 @@ async fn a_group_policy_needs_on_call_and_its_binding_is_audited() {
     }
     let (_, read) = api.send("GET", &path, None).await;
     assert_eq!(read["policy_id"], policy.id.to_string());
+    let (_, page) = api.html(&settings).await;
+    assert!(
+        page.contains("data-escalating"),
+        "a policy pages in place of the channels, so none picked is no warning: {page}"
+    );
     let (status, _) = api
         .send(
             "PUT",
@@ -691,7 +699,12 @@ async fn the_console_shows_a_group_that_alerts_as_one_and_its_incident() {
         "the member's own channel is listed"
     );
     assert!(settings.contains("muted"));
-    assert!(settings.contains("data-nobody-warning"));
+    assert!(
+        settings.contains(
+            "data-nobody-warning hidden>No channel picked: the group's alerts reach nobody, and"
+        ),
+        "{settings}"
+    );
     let (status, _) = api.html(&format!("/groups/{}", Uuid::now_v7())).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
@@ -1072,57 +1085,157 @@ async fn a_group_section_round_trips_over_the_api() {
     assert_eq!(code(&err), "SECTION_NOT_FOUND");
 }
 
-/// Nothing saves a rule, a notice setting or a way to show members yet, so
-/// none of them is read back and none is taken.
+/// A monitor's own incident, open and through its route step.
+async fn goes_down(api: &Api, monitor: &Value) -> Uuid {
+    let opened = PgIncidentStore::new(api.pool.clone())
+        .insert_open(
+            api.org,
+            NewOpenIncident {
+                target_id: id(monitor).parse().unwrap(),
+                started_at: Utc::now() - chrono::Duration::minutes(2),
+                status_at_start: CheckStatus::Down,
+                check_count: 2,
+                error_sample: None,
+                region: None,
+                regions_down: Vec::new(),
+                regions_up: Vec::new(),
+            },
+        )
+        .await
+        .unwrap()
+        .expect("opened");
+    PgIncidentOpsStore::new(api.pool.clone())
+        .attach_member(api.org, opened)
+        .await
+        .unwrap();
+    opened
+}
+
 #[tokio::test]
 #[ignore = "needs DATABASE_URL"]
-async fn a_rule_a_notice_and_a_display_are_neither_shown_nor_taken() {
+async fn a_groups_rule_and_notice_are_saved_and_read_back() {
     let Some(api) = Api::new(|_| {}).await else {
         return;
     };
-    let group = api.group(json!({ "name": "DNS" })).await;
+    let group = api
+        .group(json!({ "name": "DNS", "alert_as_one": true }))
+        .await;
     let gid = id(&group);
-    let (_, listed) = api.send("GET", "/api/v1/groups", None).await;
-    let unsaved = [
-        "down_rule",
-        "down_count",
-        "below_rule_notice",
-        "failing_count",
-        "member_display",
-    ];
-    for field in unsaved {
-        assert!(group.get(field).is_none(), "{field} in {group}");
-        assert!(!listed.to_string().contains(field), "{field} in {listed}");
-    }
-    let settings = [
-        json!({ "down_rule": "all" }),
-        json!({ "down_count": 2 }),
-        json!({ "below_rule_notice": false }),
-    ];
-    for setting in settings {
-        let (status, body) = api
-            .send(
-                "PATCH",
-                &format!("/api/v1/groups/{gid}"),
-                Some(setting.clone()),
-            )
-            .await;
-        assert_eq!(
-            status,
+    let path = format!("/api/v1/groups/{gid}");
+    assert_eq!(group["down_rule"], "count");
+    assert_eq!(group["down_count"], 1);
+    assert_eq!(group["below_rule_notice"], true);
+    assert_eq!(group["failing_count"], 0);
+
+    let quorum = api
+        .group(json!({
+            "name": "Quorum", "down_rule": "count", "down_count": 2, "below_rule_notice": false,
+        }))
+        .await;
+    assert_eq!(quorum["down_count"], 2);
+    assert_eq!(quorum["below_rule_notice"], false);
+
+    let refused = [
+        (json!({ "down_count": 0 }), StatusCode::BAD_REQUEST),
+        (json!({ "down_count": 1001 }), StatusCode::BAD_REQUEST),
+        (
+            json!({ "down_rule": "most" }),
             StatusCode::UNPROCESSABLE_ENTITY,
-            "{setting} -> {body}"
-        );
-        let mut new = setting.clone();
+        ),
+    ];
+    for (body, expected) in refused {
+        let (status, err) = api.send("PATCH", &path, Some(body.clone())).await;
+        assert_eq!(status, expected, "{body} -> {err}");
+        let mut new = body.clone();
         new["name"] = json!("Other");
-        let (status, body) = api.send("POST", "/api/v1/groups", Some(new)).await;
-        assert_eq!(
-            status,
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "{setting} -> {body}"
-        );
+        let (status, err) = api.send("POST", "/api/v1/groups", Some(new)).await;
+        assert_eq!(status, expected, "{body} -> {err}");
+        if expected == StatusCode::BAD_REQUEST {
+            assert_eq!(code(&err), "INVALID_GROUP_RULE");
+        }
     }
 
-    let slug = common::unique_slug("secinert");
+    let (status, every) = api
+        .send("PATCH", &path, Some(json!({ "down_rule": "all" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{every}");
+    assert_eq!(every["down_rule"], "all");
+    assert_eq!(every["down_count"], 1, "the count is kept under all");
+    assert_eq!(every["below_rule_notice"], true);
+    let since = || async {
+        sqlx::query_scalar::<_, Option<chrono::DateTime<Utc>>>(
+            "SELECT default_rule_since FROM monitor_groups WHERE id = $1",
+        )
+        .bind(Uuid::parse_str(&gid).unwrap())
+        .fetch_one(&api.pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(since().await, None);
+
+    let ns1 = api.monitor(json!({ "group_id": gid })).await;
+    api.monitor(json!({ "group_id": gid })).await;
+    let waiting = goes_down(&api, &ns1).await;
+    let (_, read) = api.send("GET", &path, None).await;
+    assert_eq!(read["member_count"], 2);
+    assert_eq!(read["failing_count"], 1);
+    assert!(
+        read["open_incident_id"].is_null(),
+        "one of two is below all"
+    );
+    let (_, listed) = api.send("GET", "/api/v1/groups", None).await;
+    let row = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["id"] == gid.as_str())
+        .unwrap();
+    assert_eq!(row["failing_count"], 1);
+    assert_eq!(row["down_rule"], "all");
+
+    let (status, detail) = api
+        .send("GET", &format!("/api/v1/incidents/{waiting}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert!(detail["incident"]["group_waiting_since"].is_string());
+    assert!(detail["incident"]["group_incident_id"].is_null());
+
+    let (status, any) = api
+        .send(
+            "PATCH",
+            &path,
+            Some(json!({ "down_rule": "count", "below_rule_notice": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{any}");
+    assert_eq!(any["down_rule"], "count");
+    assert_eq!(any["below_rule_notice"], false);
+    assert!(since().await.is_some(), "back on the default rule");
+
+    let audited: Value = sqlx::query_scalar(
+        "SELECT metadata FROM org_audit_log WHERE org_id = $1 AND action = 'group.updated' \
+         ORDER BY occurred_at DESC, id DESC LIMIT 1",
+    )
+    .bind(api.org.0)
+    .fetch_one(&api.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audited["changed"],
+        json!(["down_rule", "below_rule_notice"])
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_section_says_how_it_shows_its_members() {
+    let Some(api) = Api::new(|_| {}).await else {
+        return;
+    };
+    let gid = id(&api.group(json!({ "name": "DNS" })).await);
+    let other = id(&api.group(json!({ "name": "Mail" })).await);
+    api.monitor(json!({ "group_id": gid })).await;
+    let slug = common::unique_slug("secshow");
     let (status, page) = api
         .send(
             "POST",
@@ -1131,40 +1244,288 @@ async fn a_rule_a_notice_and_a_display_are_neither_shown_nor_taken() {
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{page}");
-    api.monitor(json!({ "group_id": gid })).await;
     let path = format!("/api/v1/status-pages/{}/sections", id(&page));
-    let hidden = json!({ "group_id": gid, "member_display": "hidden" });
-    let (status, body) = api.send("POST", &path, Some(hidden)).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    let (status, section) = api
-        .send("POST", &path, Some(json!({ "group_id": gid })))
+
+    let (status, plain) = api
+        .send("POST", &path, Some(json!({ "group_id": other })))
         .await;
+    assert_eq!(status, StatusCode::CREATED, "{plain}");
+    assert_eq!(plain["member_display"], "shown");
+    let (status, err) = api
+        .send(
+            "POST",
+            &path,
+            Some(json!({ "group_id": gid, "member_display": "folded" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+
+    let hidden = json!({ "group_id": gid, "heading": "Resolvers", "member_display": "hidden" });
+    let (status, section) = api.send("POST", &path, Some(hidden)).await;
     assert_eq!(status, StatusCode::CREATED, "{section}");
+    assert_eq!(section["member_display"], "hidden");
+    assert_eq!(section["members"].as_array().unwrap().len(), 1);
+    let one = format!("{path}/{}", id(&section));
+    let read = || async {
+        let (_, sections) = api.send("GET", &path, None).await;
+        sections
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == section["id"])
+            .cloned()
+            .unwrap()
+    };
+
     let (status, body) = api
         .send(
             "PATCH",
-            &format!("{path}/{}", id(&section)),
+            &one,
             Some(json!({ "member_display": "collapsed" })),
         )
         .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    let (_, sections) = api.send("GET", &path, None).await;
-    for field in unsaved {
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let now = read().await;
+    assert_eq!(now["member_display"], "collapsed");
+    assert_eq!(now["heading"], "Resolvers", "a heading left out is kept");
+
+    let (status, body) = api
+        .send("PATCH", &one, Some(json!({ "heading": null })))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let now = read().await;
+    assert!(now["heading"].is_null());
+    assert_eq!(now["member_display"], "collapsed");
+
+    let (status, err) = api
+        .send("PATCH", &one, Some(json!({ "member_display": "folded" })))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    assert_eq!(read().await["member_display"], "collapsed");
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn the_console_shows_a_group_by_its_rule_and_who_fails_below_it() {
+    let Some(api) = Api::new(|_| {}).await else {
+        return;
+    };
+    let ops = api.channel("ops").await;
+    let group = api
+        .group(json!({
+            "name": "example.com DNS", "alert_as_one": true, "down_rule": "all",
+            "alerts": [{ "channel_id": ops }],
+        }))
+        .await;
+    let gid = id(&group);
+    let ns1 = api.monitor(json!({ "group_id": gid })).await;
+    api.monitor(json!({ "group_id": gid })).await;
+    let plain = id(&api.group(json!({ "name": "Web" })).await);
+    let web = api.monitor(json!({ "group_id": plain })).await;
+    api.monitor(json!({ "group_id": plain, "enabled": false }))
+        .await;
+    let waiting = goes_down(&api, &ns1).await;
+
+    let (status, page) = api
+        .send(
+            "POST",
+            "/api/v1/status-pages",
+            Some(json!({ "slug": common::unique_slug("rulecon"), "name": "Status" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{page}");
+    let hidden = json!({ "group_id": gid, "heading": "Resolvers", "member_display": "hidden" });
+    let sections = format!("/api/v1/status-pages/{}/sections", id(&page));
+    let (status, section) = api.send("POST", &sections, Some(hidden)).await;
+    assert_eq!(status, StatusCode::CREATED, "{section}");
+    let (status, section) = api
+        .send("POST", &sections, Some(json!({ "group_id": plain })))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{section}");
+    let page_id: Uuid = id(&page).parse().unwrap();
+    let subscribe = async |channel: &str, target: &str, verified: bool| {
+        sqlx::query(
+            "INSERT INTO status_page_subscribers (status_page_id, org_id, channel, target, verified_at) \
+             VALUES ($1, $2, $3, $4, CASE WHEN $5 THEN now() END)",
+        )
+        .bind(page_id)
+        .bind(api.org.0)
+        .bind(channel)
+        .bind(target)
+        .bind(verified)
+        .execute(&api.pool)
+        .await
+        .unwrap();
+    };
+    let tells_subscribers = async || {
+        let (status, settings) = api.html(&format!("/groups/{gid}")).await;
+        assert_eq!(status, StatusCode::OK, "{settings}");
+        settings.contains("data-tells-subscribers")
+    };
+    subscribe("email", "reader@example.com", true).await;
+    assert!(
+        !tells_subscribers().await,
+        "a draft page mails its subscribers nothing"
+    );
+    sqlx::query("DELETE FROM status_page_subscribers WHERE status_page_id = $1")
+        .bind(page_id)
+        .execute(&api.pool)
+        .await
+        .unwrap();
+    let (status, enabled) = api
+        .send(
+            "PATCH",
+            &format!("/api/v1/status-pages/{}", id(&page)),
+            Some(json!({ "enabled": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{enabled}");
+    subscribe("email", "unconfirmed@example.com", false).await;
+    subscribe("webhook", "https://hooks.example.com/status", true).await;
+    assert!(
+        !tells_subscribers().await,
+        "a section is mailed to confirmed email subscribers only"
+    );
+    subscribe("email", "reader@example.com", true).await;
+
+    let (status, settings) = api.html(&format!("/groups/{gid}")).await;
+    assert_eq!(status, StatusCode::OK, "{settings}");
+    for shown in [
+        r#"data-rule="all""#,
+        r#"data-failing="1" data-candidates="2""#,
+        r#"data-now-failing="1" data-now-down="1" data-now-watched="2""#,
+        "# now: 1 of 2 failing<span data-now-state> · degraded</span></p>",
+        "data-outlives-switch=\"That comes from the rule, not the switch: the rule still judges",
+        r#"data-warn-opens="1 member is failing now: saving opens a group incident and alerts.""#,
+        "data-tells-subscribers",
+        r#"name="below_rule_notice" value="true" class="sr-only" checked"#,
+    ] {
+        assert!(settings.contains(shown), "{shown} in {settings}");
+    }
+    let (_, label) = api.html(&format!("/groups/{plain}")).await;
+    assert!(label.contains(r#"data-rule="any""#));
+    assert!(
+        label
+            .contains("# now: 0 of 1 failing<span data-now-state> · up</span> · 1 not watched</p>"),
+        "a paused member is in no count: {label}"
+    );
+    assert!(
+        !settings.contains("# for alerts the rule counts") && !label.contains("# for alerts"),
+        "the judge counts what the page shows"
+    );
+    assert!(
+        !label.contains("data-tells-subscribers"),
+        "no member is failing"
+    );
+
+    let (status, list) = api.html("/targets").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(list.contains("1 of 2 failing · alerts at 2"), "{list}");
+    assert_eq!(list.matches(">below rule<").count(), 1, "one member waits");
+    const WAITS: &str =
+        r#"title="Failing below the rule of example.com DNS: nobody was alerted">below rule<"#;
+    assert!(list.contains(WAITS), "{list}");
+    assert!(list.contains("0 of 1 failing · down at 1"), "{list}");
+    assert!(
+        list.contains("monitors-dot--degraded") && !list.contains("monitors-dot--up"),
+        "only a group on a rule of its own takes its dot from the rule: {list}"
+    );
+    assert_eq!(
+        list.matches("failing ·").count(),
+        2,
+        "every watched group has its count"
+    );
+
+    let (status, incidents) = api.html("/incidents").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        incidents.contains(&format!("/groups/{gid}?from=incident:{waiting}")),
+        "{incidents}"
+    );
+    assert!(incidents.contains("example.com DNS alerts at 2 failing"));
+
+    let (status, detail) = api.html(&format!("/incidents/{waiting}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(detail.contains("Below the rule of"), "{detail}");
+    assert!(detail.contains("which alerts at 2 failing: 1 of 2 now"));
+    assert!(
+        detail.contains("data-incident-action=\"acknowledge\""),
+        "a waiting member keeps its own actions"
+    );
+    assert!(
+        detail.contains(
+            "data-publish-note=\"On Status (as Resolvers) it shows under the group&#39;s \
+             heading, never the monitor&#39;s name.\""
+        ),
+        "{detail}"
+    );
+
+    let (status, editor) = api.html(&format!("/settings/pages/{}", id(&page))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(editor.contains("data-section-display"));
+    assert!(
+        editor.contains(r#"<option value="hidden" selected"#),
+        "{editor}"
+    );
+    let row = |monitor: &Value| {
+        let from = editor
+            .find(&format!(
+                "data-monitor-name=\"{}\"",
+                monitor["name"].as_str().unwrap()
+            ))
+            .expect("a row for the monitor");
+        let len = editor[from..].find("</tr>").expect("the row's end");
+        &editor[from..from + len]
+    };
+    const NAME_LOCKED: &str = "class=\"w-full field text-xs\" disabled></td>";
+    const LINK_LOCKED: &str = "to its detail view\" disabled>";
+    let hidden = row(&ns1);
+    assert!(
+        hidden.contains(NAME_LOCKED) && hidden.contains(LINK_LOCKED),
+        "a hidden member's name and link are kept, not editable: {hidden}"
+    );
+    assert!(hidden.contains("data-members-hidden>"), "{hidden}");
+    let shown = row(&web);
+    assert!(
+        !shown.contains(NAME_LOCKED) && !shown.contains(LINK_LOCKED),
+        "a member its section shows stays editable: {shown}"
+    );
+    assert!(shown.contains("data-members-hidden hidden>"), "{shown}");
+
+    goes_down(&api, &web).await;
+    let (_, label) = api.html(&format!("/groups/{plain}")).await;
+    assert!(
+        label.contains(
+            "# now: 1 of 1 failing<span data-now-state> · down</span> · 1 not watched</p>"
+        ),
+        "{label}"
+    );
+    assert!(
+        label.contains(
+            "data-group-only hidden># for alerts the rule counts 0 of 0: 1 failing member is \
+             left out, because"
+        ),
+        "a label group routes nothing, so the judge counts none of it: {label}"
+    );
+
+    for (group_id, block) in [(json!(plain), "another group"), (Value::Null, "no group")] {
+        let (status, moved) = api
+            .send(
+                "PATCH",
+                &format!("/api/v1/targets/{}", id(&ns1)),
+                Some(json!({ "group_id": group_id })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{moved}");
+        let (_, list) = api.html("/targets").await;
         assert!(
-            !sections.to_string().contains(field),
-            "{field} in {sections}"
+            list.contains(WAITS) && list.matches(">below rule<").count() == 1,
+            "a failure still waits in the group it began in, from {block}: {list}"
+        );
+        let (_, detail) = api.html(&format!("/incidents/{waiting}")).await;
+        assert!(
+            detail.contains("which alerts at 2 failing: 1 of 2 now"),
+            "counted as the judge counts it, from {block}: {detail}"
         );
     }
-
-    let stored: (String, i32, bool, Option<chrono::DateTime<Utc>>, String) = sqlx::query_as(
-        "SELECT g.down_rule, g.down_count, g.below_rule_notice, g.default_rule_since, \
-                s.member_display \
-         FROM monitor_groups g JOIN status_page_sections s ON s.group_id = g.id \
-         WHERE g.id = $1",
-    )
-    .bind(Uuid::parse_str(&gid).unwrap())
-    .fetch_one(&api.pool)
-    .await
-    .unwrap();
-    assert_eq!(stored, ("count".into(), 1, true, None, "shown".into()));
 }

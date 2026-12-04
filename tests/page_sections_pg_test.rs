@@ -16,12 +16,20 @@ use uptimepage::domain::{
     StatusPageId, TargetUpdate, WriteCaps, WriteSource,
 };
 use uptimepage::error::{AppError, codes};
-use uptimepage::storage::page_sections;
+use uptimepage::storage::page_sections::{self, NewSection};
 use uptimepage::storage::{
     CreateShareOutcome, MonitorGroupStore, MonitorShareStore, PgMonitorGroupStore,
     PgMonitorShareStore, PgStatusPageStore, PostgresTargetStore, StatusPageStore, TargetStore,
     create_org_with_owner,
 };
+
+/// `group` as a section with its own name for a heading and every member shown.
+pub(crate) fn plain(group: Uuid) -> NewSection {
+    NewSection {
+        group,
+        ..Default::default()
+    }
+}
 
 pub(crate) struct Fixture {
     pub(crate) pool: PgPool,
@@ -186,8 +194,10 @@ async fn a_section_mirrors_its_group_on_the_page() {
         &f.pool,
         f.org,
         f.page.0,
-        dns,
-        Some("DNS".into()),
+        NewSection {
+            heading: Some("DNS".into()),
+            ..plain(dns)
+        },
         i64::MAX,
         None,
     )
@@ -254,6 +264,49 @@ async fn a_section_mirrors_its_group_on_the_page() {
     assert_eq!(listed[0].members.len(), 4);
     assert_eq!(listed[0].heading.as_deref(), Some("DNS"));
 
+    let edit = |edit| page_sections::update(&f.pool, f.org, f.page.0, section, edit, None);
+    edit(page_sections::SectionEdit::default()).await.unwrap();
+    edit(page_sections::SectionEdit {
+        heading: Some(listed[0].heading.clone()),
+        member_display: Some(listed[0].member_display),
+    })
+    .await
+    .unwrap();
+    assert!(
+        page_sections::update(
+            &f.pool,
+            f.org,
+            f.page.0,
+            Uuid::now_v7(),
+            page_sections::SectionEdit::default(),
+            None
+        )
+        .await
+        .is_err_and(|e| matches!(e, AppError::NotFound { .. })),
+        "an edit that names nothing still needs its section"
+    );
+    edit(page_sections::SectionEdit {
+        heading: Some(listed[0].heading.clone()),
+        member_display: Some(uptimepage::domain::MemberDisplay::Collapsed),
+    })
+    .await
+    .unwrap();
+    let changes: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT metadata FROM org_audit_log \
+         WHERE org_id = $1 AND action = 'status_page.section_updated'",
+    )
+    .bind(f.org.0)
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(changes.len(), 1, "only an edit that changes something");
+    assert_eq!(changes[0]["member_display"], "collapsed");
+    assert!(
+        changes[0].get("heading").is_none(),
+        "a field left as it was is no change: {}",
+        changes[0]
+    );
+
     page_sections::remove(&f.pool, f.org, f.page.0, section, None)
         .await
         .unwrap();
@@ -272,7 +325,11 @@ async fn a_section_mirrors_its_group_on_the_page() {
     .unwrap();
     assert_eq!(
         audits,
-        ["status_page.section_added", "status_page.section_removed"]
+        [
+            "status_page.section_added",
+            "status_page.section_updated",
+            "status_page.section_removed"
+        ]
     );
 }
 
@@ -286,7 +343,7 @@ async fn deleting_the_group_takes_its_rows_off_every_page() {
     let ns = f.monitor("NS", Some(dns)).await;
     let other = f.monitor("other", None).await;
     f.by_hand(other, None).await;
-    page_sections::add(&f.pool, f.org, f.page.0, dns, None, i64::MAX, None)
+    page_sections::add(&f.pool, f.org, f.page.0, plain(dns), i64::MAX, None)
         .await
         .unwrap();
     assert!(on_page(&f.rows().await, ns));
@@ -312,7 +369,7 @@ async fn only_the_pages_showing_a_group_are_found_for_it() {
     };
     let dns = f.group("DNS").await;
     let web = f.group("Web").await;
-    page_sections::add(&f.pool, f.org, f.page.0, dns, None, i64::MAX, None)
+    page_sections::add(&f.pool, f.org, f.page.0, plain(dns), i64::MAX, None)
         .await
         .unwrap();
 
@@ -339,6 +396,45 @@ async fn only_the_pages_showing_a_group_are_found_for_it() {
 
 #[tokio::test]
 #[ignore = "needs DATABASE_URL"]
+async fn a_group_mails_only_through_a_served_page_with_a_confirmed_email_subscriber() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let dns = f.group("DNS").await;
+    let web = f.group("Web").await;
+    page_sections::add(&f.pool, f.org, f.page.0, plain(dns), i64::MAX, None)
+        .await
+        .unwrap();
+    let mails = async |org, group| {
+        page_sections::mails_subscribers(&f.pool, org, group)
+            .await
+            .unwrap()
+    };
+    assert!(!mails(f.org, dns).await, "nobody has subscribed");
+
+    sqlx::query(
+        "INSERT INTO status_page_subscribers (status_page_id, org_id, channel, target, verified_at) \
+         VALUES ($1, $2, 'email', 'reader@example.com', now())",
+    )
+    .bind(f.page.0)
+    .bind(f.org.0)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    assert!(mails(f.org, dns).await);
+    assert!(!mails(f.org, web).await, "no page shows this group");
+    assert!(!mails(OrgId(Uuid::now_v7()), dns).await);
+
+    sqlx::query("UPDATE status_pages SET plan_hold_at = now() WHERE id = $1")
+        .bind(f.page.0)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert!(!mails(f.org, dns).await, "a held page mails nothing");
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
 async fn members_past_the_public_component_cap_stay_off() {
     let Some(f) = Fixture::new().await else {
         return;
@@ -347,7 +443,7 @@ async fn members_past_the_public_component_cap_stay_off() {
     for name in ["A", "B", "C"] {
         f.monitor(name, Some(dns)).await;
     }
-    let (_, change) = page_sections::add(&f.pool, f.org, f.page.0, dns, None, 2, None)
+    let (_, change) = page_sections::add(&f.pool, f.org, f.page.0, plain(dns), 2, None)
         .await
         .unwrap();
     assert_eq!(change.left_off, 1);
@@ -388,7 +484,7 @@ async fn leaving_the_group_revokes_the_detail_link() {
     };
     let dns = f.group("DNS").await;
     let ns = f.monitor("NS", Some(dns)).await;
-    page_sections::add(&f.pool, f.org, f.page.0, dns, None, i64::MAX, None)
+    page_sections::add(&f.pool, f.org, f.page.0, plain(dns), i64::MAX, None)
         .await
         .unwrap();
     let shares = PgMonitorShareStore::new(f.pool.clone(), Some(common::test_cipher()));
@@ -453,7 +549,7 @@ async fn reorder_keeps_a_section_together() {
     let a = f.monitor("A", Some(dns)).await;
     let web = f.monitor("web", None).await;
     f.by_hand(web, None).await;
-    page_sections::add(&f.pool, f.org, f.page.0, dns, None, i64::MAX, None)
+    page_sections::add(&f.pool, f.org, f.page.0, plain(dns), i64::MAX, None)
         .await
         .unwrap();
     f.pages
@@ -483,8 +579,10 @@ async fn the_page_groups_rows_by_section_not_by_heading_text() {
             &f.pool,
             f.org,
             f.page.0,
-            g,
-            Some("Production".into()),
+            NewSection {
+                heading: Some("Production".into()),
+                ..plain(g)
+            },
             i64::MAX,
             None,
         )
@@ -573,10 +671,10 @@ async fn racing_moves_creates_and_section_changes_settle_consistently() {
         let g = if i % 2 == 0 { Some(one) } else { Some(two) };
         monitors.push(f.monitor(&format!("m{i}"), g).await);
     }
-    page_sections::add(&f.pool, f.org, f.page.0, one, None, i64::MAX, None)
+    page_sections::add(&f.pool, f.org, f.page.0, plain(one), i64::MAX, None)
         .await
         .unwrap();
-    let (two_section, _) = page_sections::add(&f.pool, f.org, f.page.0, two, None, i64::MAX, None)
+    let (two_section, _) = page_sections::add(&f.pool, f.org, f.page.0, plain(two), i64::MAX, None)
         .await
         .unwrap();
 
@@ -598,7 +696,7 @@ async fn racing_moves_creates_and_section_changes_settle_consistently() {
         page_sections::remove(&f.pool, f.org, f.page.0, two_section, None)
             .await
             .unwrap();
-        page_sections::add(&f.pool, f.org, f.page.0, two, None, i64::MAX, None)
+        page_sections::add(&f.pool, f.org, f.page.0, plain(two), i64::MAX, None)
             .await
             .unwrap();
     };

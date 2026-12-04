@@ -66,8 +66,8 @@ resource "uptimepage_target" "api" {
 | `uptimepage_notification_channel` | resource | Alert destinations — `webhook`, `slack`, `discord`, `msteams`, `google_chat`, `mattermost`, `telegram`, `whatsapp`, `email`, `pagerduty`, `ntfy`, `gotify`, `pushover`, `sms`. The one-tap `telegram_app`, `whatsapp_app`, `slack_app` and `discord_app` kinds are not manageable: their configs are minted by the link, Add to Slack and Add to Discord flows and the API refuses to create them from request bodies (`CHANNEL_KIND_MANAGED`) |
 | `uptimepage_status_page` | resource | Status pages: slug, operator and display names, enabled state, the branding a visitor sees (about text, brand colour, style, website link, whether the powered-by mark shows), and whether search engines index the page. `locale` (`en` or `de`, provider 0.14.0 and later, against a server that has page languages; `es` and `pt-PT`, provider 0.21.0 and later) sets the page language; leave it out to choose the language in the console instead. Removing a `locale` line keeps the language it set, so set `en` to switch back. `timezone` (provider 0.20.0 and later) sets the IANA zone of the times in the page's subscriber emails; leave it out to choose the zone in the console instead, and removing it keeps the zone it set, so set `UTC` to switch back. `access` (provider 0.16.0 and later) decides [who can open the page](public-status.md#who-can-open-a-page); making a page private needs a plan with private pages, opening one works on any plan. It holds `protected`, `session_days`, the `rules` list of addresses and domains, the email code's `enabled`, `passkeys_enabled` and `recheck_days`, and `password` (provider 0.18.0 and later), whose `value_wo` is write-only (Terraform 1.11 and later, never in plan or state) and is sent when `value_wo_version` changes. Read it from an ephemeral variable or resource; Terraform keeps no copy to show later, so the people who need it must get it from where it came from. Provider 0.18.0 moved `session_days` out of `email` to match the server; older providers that set `access` need 0.18.0. Leave it out to manage access in the console; the provider then neither reads nor changes it, and removing it leaves the page as it is. Viewers and blocks stay in the console. The logo is uploaded in the console; its URL and the status URL are read back, not set |
 | `uptimepage_status_page_component` | resource | What a page publishes — one monitor placed on one page, with its public name, description, group and sort order. The public name is separate from the monitor's internal one. On a monitor a section shows (provider 0.19.0 and later), it adopts the section's row and manages only its settings |
-| `uptimepage_monitor_group` | resource | [Monitor groups](#monitor-groups) (provider 0.19.0 and later): a label, or with `alert_as_one` one incident and one page for all its monitors, with its own channels, reminder and tags. Monitors join with `group_id` |
-| `uptimepage_status_page_section` | resource | A monitor group shown on a status page as a live section whose members follow the group (provider 0.19.0 and later) |
+| `uptimepage_monitor_group` | resource | [Monitor groups](#monitor-groups) (provider 0.19.0 and later): a label, or with `alert_as_one` one incident and one page for all its monitors, with its own channels, reminder and tags. `down_rule`, `down_count` and `below_rule_notice` (provider 0.23.0 and later) set when the group is down. Monitors join with `group_id` |
+| `uptimepage_status_page_section` | resource | A monitor group shown on a status page as a live section whose members follow the group (provider 0.19.0 and later). `member_display` (provider 0.23.0 and later) shows the members as rows, as one card that opens, or not at all |
 | `uptimepage_alert_source` | resource | [Alert sources](#alert-sources) (provider 0.22.0 and later): the URL Prometheus Alertmanager, Grafana, Datadog or a script posts alerts to, and who it pages. A new `kind` replaces the source and its URL |
 | `uptimepage_target` | data source | Look up an existing target by id |
 | `uptimepage_monitor_group` | data source | Look up a monitor group by name (provider 0.19.0 and later) |
@@ -103,6 +103,20 @@ resource "uptimepage_target" "ns" {
 
 `group_id` conflicts with `group_name`, which still puts a monitor in a group by name and creates a label group when no group has that name, on any provider version. While the group alerts as one, its own `alerts`, reminder and tags page for its members' failures. A member keeps the `alerts`, `renotify_interval_secs` and `tags` written in its `.tf`: the server mutes them rather than changing them, so a plan shows no drift, and they apply again once the monitor leaves the group or the group stops alerting as one. The group has no escalation attribute, as targets have none. A group that already exists, made in the console or by `group_name`, is brought under Terraform with `terraform import uptimepage_monitor_group.dns <id>`, the id being the last part of its settings page URL; declaring it fresh is refused with `409 GROUP_NAME_TAKEN`. The `uptimepage_monitor_group` data source looks a group up by name instead, for one you leave to the console.
 
+Provider 0.23.0 adds the group's [rule for when it is down](groups.md#when-a-group-is-down):
+
+```hcl
+resource "uptimepage_monitor_group" "dns" {
+  name              = "example.com DNS"
+  alert_as_one      = true
+  alerts            = [{ channel_id = uptimepage_notification_channel.ops.id }]
+  down_rule         = "all"   # or "count" with down_count
+  below_rule_notice = true
+}
+```
+
+`down_rule` is `count` (the default, with `down_count` members failing, 1 by default) or `all`. A change of the rule applies at once on the server: while the group alerts as one, an apply that sets a rule the members failing now already meet opens the group incident and alerts, and one they no longer meet closes it. Leave any of the three out and it stays as set in the console, as with an earlier provider, which sends none of them; removing one from the configuration keeps the value it set, so write the default to go back to it. They need a server that has group rules.
+
 `uptimepage_status_page_section` shows a group on a status page:
 
 ```hcl
@@ -110,10 +124,11 @@ resource "uptimepage_status_page_section" "dns" {
   status_page_id = uptimepage_status_page.public.id
   group_id       = uptimepage_monitor_group.dns.id
   heading        = "DNS"
+  member_display = "collapsed" # provider 0.23.0 and later: shown (default), collapsed or hidden
 }
 ```
 
-Its members follow the group onto and off the page, so they need no `uptimepage_status_page_component`. Add one only to set a member's public name, description or order: it adopts the row the section made, and destroying it clears those settings and leaves the monitor on the page. A section imports by `status_page_id:section_id`, as a component imports by `status_page_id:target_id`. Group writes need `targets:write`, and destroying one `targets:delete`; a section, like the rest of a page, needs an owner's `status_page:write`.
+Leave `member_display` out to choose it in the page editor. Its members follow the group onto and off the page, so they need no `uptimepage_status_page_component`. Add one only to set a member's public name, description or order: it adopts the row the section made, and destroying it clears those settings and leaves the monitor on the page. A section imports by `status_page_id:section_id`, as a component imports by `status_page_id:target_id`. Group writes need `targets:write`, and destroying one `targets:delete`; a section, like the rest of a page, needs an owner's `status_page:write`.
 
 ## Alert sources
 

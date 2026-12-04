@@ -10,12 +10,13 @@ use rmcp::service::RequestContext;
 use crate::auth::scope::Scope;
 use crate::domain::{
     AccessError, AccessRule, AccessRuleKind, AccessSpec, AccessWrite, EmailAccessSpec,
-    NewStatusPage, NewStatusPageComponent, OrgId, PageAccess, PageRef, PageTimezone,
+    MemberDisplay, NewStatusPage, NewStatusPageComponent, OrgId, PageAccess, PageRef, PageTimezone,
     PasswordAccessSpec, StatusPage, StatusPageComponentUpdate, StatusPageId, StatusPageUpdate,
     WriteSource, validate_slug,
 };
 use crate::public_status::curation::{clean_curation, clean_curation_patch, validate_name};
 use crate::quotas::ratelimit::RateLimitCategory;
+use crate::storage::page_sections::{NewSection, SectionEdit};
 use crate::storage::status_pages::AddComponentOutcome;
 
 use crate::error::AppError;
@@ -426,12 +427,13 @@ impl McpServer {
                 None => name,
             });
         }
-        for (_, name, heading) in &sections {
-            let shown = heading.as_deref().unwrap_or(name);
+        for s in &sections {
+            let shown = s.heading.as_deref().unwrap_or(&s.name);
             lines.push(format!(
-                "group \"{}\" as a section headed \"{}\": every member, now and as it changes",
-                sanitize_prompt(name),
-                sanitize_prompt(shown)
+                "group \"{}\" as a section headed \"{}\": {}",
+                sanitize_prompt(&s.name),
+                sanitize_prompt(shown),
+                display_note(s.display)
             ));
         }
         require_confirmation(
@@ -498,13 +500,22 @@ impl McpServer {
 
         let pool = self.require_pool()?;
         let mut section_results = Vec::with_capacity(sections.len());
-        for (group, _, heading) in sections {
+        for PreparedSection {
+            group,
+            heading,
+            display,
+            ..
+        } in sections
+        {
             let outcome = crate::storage::page_sections::add(
                 pool,
                 auth.org,
                 page.id.0,
-                group,
-                heading,
+                NewSection {
+                    group,
+                    heading,
+                    member_display: display,
+                },
                 max,
                 Some(auth.user_id),
             )
@@ -553,7 +564,7 @@ impl McpServer {
         &self,
         auth: &McpAuth,
         requested: &[NewSectionArg],
-    ) -> Result<Vec<(uuid::Uuid, String, Option<String>)>, McpToolError> {
+    ) -> Result<Vec<PreparedSection>, McpToolError> {
         let mut out = Vec::with_capacity(requested.len());
         for r in requested {
             let id = parse_uuid(&r.group_id, "group id")?;
@@ -570,7 +581,12 @@ impl McpServer {
                 .await
                 .map_err(|e| McpToolError::internal(format!("monitor group: {e}")))?
                 .ok_or_else(|| McpToolError::not_found(format!("group {id} not found")))?;
-            out.push((id, group.name, heading));
+            out.push(PreparedSection {
+                group: id,
+                name: group.name,
+                heading,
+                display: r.member_display.map(Into::into).unwrap_or_default(),
+            });
         }
         Ok(out)
     }
@@ -628,22 +644,31 @@ impl McpServer {
             .await?;
 
         let page = self.page_by_slug(auth.org, &args.slug).await?;
+        let row_change = args.public_name.is_some()
+            || args.public_description.is_some()
+            || args.public_group.is_some()
+            || args.sort_order.is_some();
         if let Some(section) = args.section_id.as_deref() {
-            return self
-                .update_section_heading(ctx, auth, &page, section, args)
-                .await;
+            if args.monitor_id.is_some() || row_change {
+                return Err(McpToolError::invalid_argument(
+                    "a section takes heading and member_display only; change a monitor's row in \
+                     a call of its own, with monitor_id",
+                ));
+            }
+            return self.update_section(ctx, auth, &page, section, args).await;
         }
         let Some(monitor_id) = args.monitor_id.as_deref() else {
             return Err(McpToolError::invalid_argument(
-                "pass monitor_id, or section_id with a heading",
+                "pass monitor_id, or section_id with a heading or member_display",
             ));
         };
+        if args.heading.is_some() || args.member_display.is_some() {
+            return Err(McpToolError::invalid_argument(
+                "heading and member_display change a section; pass section_id, not monitor_id",
+            ));
+        }
         let target_id = parse_uuid(monitor_id, "monitor id")?;
-        if args.public_name.is_none()
-            && args.public_description.is_none()
-            && args.public_group.is_none()
-            && args.sort_order.is_none()
-        {
+        if !row_change {
             return Err(McpToolError::invalid_argument(
                 "nothing to change; pass public_name, public_description, public_group or sort_order",
             ));
@@ -704,7 +729,7 @@ impl McpServer {
         }))
     }
 
-    async fn update_section_heading(
+    async fn update_section(
         &self,
         ctx: &RequestContext<RoleServer>,
         auth: &McpAuth,
@@ -713,37 +738,64 @@ impl McpServer {
         args: &UpdateComponentArgs,
     ) -> Result<Json<ComponentUpdated>, McpToolError> {
         let section = parse_uuid(section, "section id")?;
-        let Some(heading) = args.heading.clone() else {
-            return Err(McpToolError::invalid_argument(
-                "nothing to change; pass heading",
-            ));
+        let pool = self.require_pool()?;
+        let shown = crate::storage::page_sections::list(pool, auth.org, page.id.0)
+            .await
+            .map_err(config_error)?
+            .into_iter()
+            .find(|s| s.id == section)
+            .ok_or_else(|| McpToolError::not_found("section is not on this page"))?;
+        let heading = args
+            .heading
+            .clone()
+            .map(|h| {
+                clean_curation(
+                    Some(h),
+                    "heading",
+                    crate::storage::page_sections::MAX_HEADING_LEN,
+                )
+            })
+            .transpose()
+            .map_err(config_error)?;
+        let edit = SectionEdit {
+            heading,
+            member_display: args.member_display.map(Into::into),
         };
-        let heading = clean_curation(
-            Some(heading),
-            "heading",
-            crate::storage::page_sections::MAX_HEADING_LEN,
-        )
-        .map_err(config_error)?;
-        require_confirmation(
-            ctx,
-            auth,
-            format!(
-                "Change a section heading on status page \"{}\" to \"{}\"?",
-                sanitize_prompt(&page.name),
+        let mut lines = Vec::new();
+        if let Some(heading) = &edit.heading {
+            lines.push(format!(
+                "heading: \"{}\"",
                 heading
                     .as_deref()
                     .map(sanitize_prompt)
                     .unwrap_or_else(|| "the group's name".into())
+            ));
+        }
+        if let Some(display) = edit.member_display {
+            lines.push(format!("members: {}", display_note(display)));
+        }
+        if lines.is_empty() {
+            return Err(McpToolError::invalid_argument(
+                "nothing to change; pass heading or member_display",
+            ));
+        }
+        require_confirmation(
+            ctx,
+            auth,
+            format!(
+                "Change the section of group \"{}\" on status page \"{}\"?\n\n{}",
+                sanitize_prompt(&shown.group_name),
+                sanitize_prompt(&page.name),
+                lines.join("\n")
             ),
         )
         .await?;
-        let pool = self.require_pool()?;
         crate::storage::page_sections::update(
             pool,
             auth.org,
             page.id.0,
             section,
-            heading,
+            edit,
             Some(auth.user_id),
         )
         .await
@@ -760,6 +812,28 @@ impl McpServer {
             monitor_id: None,
             section_id: Some(section.to_string()),
         }))
+    }
+}
+
+/// A group checked and ready to become a section.
+struct PreparedSection {
+    group: uuid::Uuid,
+    name: String,
+    heading: Option<String>,
+    display: MemberDisplay,
+}
+
+/// What a way of showing a section's members means for the page's readers.
+fn display_note(display: MemberDisplay) -> &'static str {
+    match display {
+        MemberDisplay::Shown => "every member as a row of its own, now and as the group changes",
+        MemberDisplay::Collapsed => {
+            "one card with the group's state, which a reader can open to see the members"
+        }
+        MemberDisplay::Hidden => {
+            "one card with the group's state; the members are never named on the page, and \
+             their incidents and maintenance show under the heading"
+        }
     }
 }
 

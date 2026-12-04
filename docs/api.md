@@ -65,7 +65,7 @@ On the website, documentation pages, blog posts and the homepage also answer `Ac
 | `GET` | `/api/v1/groups` | list monitor groups, empty ones included; see [Monitor groups](#monitor-groups) |
 | `POST` | `/api/v1/groups` | create a monitor group |
 | `GET` | `/api/v1/groups/{id}` | get one group |
-| `PATCH` | `/api/v1/groups/{id}` | rename it, switch `alert_as_one`, change its channels, reminder, `alert_again` or tags |
+| `PATCH` | `/api/v1/groups/{id}` | rename it, switch `alert_as_one`, change its channels, reminder, `alert_again`, tags or the rule for when it is down |
 | `DELETE` | `/api/v1/groups/{id}` | delete a group; its monitors stay, ungrouped |
 | `GET` | `/api/v1/groups/{id}/escalation-policy` | the policy the group incident follows |
 | `PUT` | `/api/v1/groups/{id}/escalation-policy` | bind the group's own policy, `{ "policy_id": … }`, or clear it with `null` (owner, `oncall:write`; `403 ON_CALL_DISABLED` off the Team plan) |
@@ -122,8 +122,8 @@ edit it with `PATCH`. Model + caps in [Per-org status pages](per-org-status.md).
 | `DELETE` | `/api/v1/status-pages/{id}/components/{target_id}` | remove a monitor from the page (`409 SECTION_MEMBER` for a member of a group section) |
 | `POST` | `/api/v1/status-pages/{id}/components/reorder` | set component order |
 | `GET` | `/api/v1/status-pages/{id}/sections` | the monitor groups shown on the page as sections |
-| `POST` | `/api/v1/status-pages/{id}/sections` | show a monitor group as a live section, `{ "group_id", "heading"? }` |
-| `PATCH` | `/api/v1/status-pages/{id}/sections/{section_id}` | change its `heading` (`null` or blank shows the group's name) |
+| `POST` | `/api/v1/status-pages/{id}/sections` | show a monitor group as a live section, `{ "group_id", "heading"?, "member_display"? }` |
+| `PATCH` | `/api/v1/status-pages/{id}/sections/{section_id}` | change its `heading` (`null` or blank shows the group's name) or its `member_display`; an omitted field is kept |
 | `DELETE` | `/api/v1/status-pages/{id}/sections/{section_id}` | stop showing the group, and remove its members' rows |
 | `POST` | `/api/v1/status-pages/{id}/logo` | upload a logo (multipart) |
 | `DELETE` | `/api/v1/status-pages/{id}/logo` | remove the logo |
@@ -170,7 +170,7 @@ off; `enabled: true` with none stored is `400 PASSWORD_REQUIRED` (field
 way in off. Audit entries say a password was `set` or `changed`, never what it
 is. See [Who can open a page](public-status.md#who-can-open-a-page).
 
-A section shows a [monitor group](groups.md#on-a-status-page) on the page and mirrors it: adding one gives every member a row (a member already on the page by hand moves into it with its settings), and from then on a monitor that joins or leaves the group joins or leaves the page, in the same transaction as its group change. Members keep the component routes for their own `public_name`, `public_description`, detail link and order. A section reads back as `{ id, group_id, group_name, heading, members, left_off, created_at }`: `members` lists the monitor ids on the page in page order, and `left_off` counts the members the `max_public_components` cap keeps off it, who stay off until the section is removed and added again. `heading` is at most 50 characters (`400 BRANDING_INVALID`, as for the other per-page text); a group that already has a section on the page is `409 SECTION_EXISTS`, and an unknown section id `404 SECTION_NOT_FOUND`. Deleting the section or the group removes the members' rows; the page keeps their incident and maintenance history, and their detail links are revoked.
+A section shows a [monitor group](groups.md#on-a-status-page) on the page and mirrors it: adding one gives every member a row (a member already on the page by hand moves into it with its settings), and from then on a monitor that joins or leaves the group joins or leaves the page, in the same transaction as its group change. Members keep the component routes for their own `public_name`, `public_description`, detail link and order. A section reads back as `{ id, group_id, group_name, heading, member_display, members, left_off, created_at }`: `members` lists the monitor ids on the page in page order, and `left_off` counts the members the `max_public_components` cap keeps off it, who stay off until the section is removed and added again. `member_display` says what the page shows of the members: `shown` (the default) lists each as a row, `collapsed` shows the group as one card that opens to the rows, and `hidden` shows the card alone, so the page, its JSON, the component history and the members' detail links treat a member as not on the page, and its incidents and maintenance windows carry the heading. [Monitor groups](groups.md#members-shown-collapsed-or-hidden) describes each. On `PATCH` an omitted `heading` is kept and `null` or a blank string goes back to the group's name. `heading` is at most 50 characters (`400 BRANDING_INVALID`, as for the other per-page text); a group that already has a section on the page is `409 SECTION_EXISTS`, and an unknown section id `404 SECTION_NOT_FOUND`. Deleting the section or the group removes the members' rows; the page keeps their incident and maintenance history, and their detail links are revoked.
 
 ### Public status endpoints
 
@@ -193,7 +193,7 @@ sensitive target fields (`url`, `headers`, `basic_auth`, `bearer_token`).
 | `GET` | `/status` | on a path-based deploy, where `/` is the operator dashboard, redirects to the primary page at its own `/status/{slug}`; on a page's own host it redirects to `/` |
 | `GET` | `/status/{slug}` | any page of the deploy's one org on a path-based deploy; that page's `/incidents`, `/incidents/{id}`, `/branding/logo`, `/subscribe`, `/access/*` and `/api/public/v1/*` answer under the same prefix, e.g. `/status/{slug}/incidents/{id}` and `/status/{slug}/api/public/v1/status` |
 | `GET` | `/status/incidents/{id}` | per-incident detail page; on a path-based deploy it redirects to `/status/{slug}/incidents/{id}` |
-| `GET` | `/api/public/v1/status` | the same data as `/status` in JSON; each component carries `uptime_pct` (time-based, `null` until probed) and each incident an `impact` of `degraded` \| `partial_outage` \| `major_outage` beside its declared `severity`; `recent_maintenance` lists the finished windows that started in the last 30 days |
+| `GET` | `/api/public/v1/status` | the same data as `/status` in JSON; each component carries `uptime_pct` (time-based, `null` until probed) and each incident an `impact` of `degraded` \| `partial_outage` \| `major_outage` beside its declared `severity`; `recent_maintenance` lists the finished windows that started in the last 30 days. A monitor group's section carries `status`, its state by the group's rule, and when its members are collapsed or hidden also `member_display` and a `summary` of `{ current_status, history, uptime_pct }` for the group as one component; a hidden section's `components` is empty |
 | `GET` | `/api/public/v1/components/{id}/history` | per-component history (`days` query, 1..365, default 90) |
 | `GET` | `/api/public/v1/incidents` | recent public incidents (paginated) |
 | `GET` | `/api/public/v1/incidents/{id}` | one public incident with its update timeline |
@@ -652,18 +652,26 @@ A group is the record a monitor's `group_id` points at. Off, it is a label; with
                                       // otherwise at least 60
   "alert_again": true,                // default true: another member down sends
                                       // a message, at most one a minute
-  "tags": ["dns", "p0"]               // shown on the members while the group alerts
+  "tags": ["dns", "p0"],              // shown on the members while the group alerts
                                       // as one, and what tag-rule channels match
+  "down_rule": "count",               // "count" (default) or "all": when the group
+                                      // is down
+  "down_count": 1,                    // default 1, 1 to 1000: members that must fail
+                                      // under "count"; kept but unused under "all"
+  "below_rule_notice": true           // default true: the group's channels get a
+                                      // notice when a member fails below the rule
 }
 ```
 
-`PATCH` takes the same fields, each optional: omit one to leave it alone; `alerts` and `tags` replace the whole list. Turning `alert_as_one` on or off changes only failures that start afterwards, so an incident open now ends the way it started. Responses add `id`, `write_source`, `created_at`, `updated_at`, `member_count` and `open_incident_id`, the group incident open now. `POST` answers `201` with a `Location` header.
+`PATCH` takes the same fields, each optional: omit one to leave it alone; `alerts` and `tags` replace the whole list. Turning `alert_as_one` on or off changes only failures that start afterwards, so an incident open now ends the way it started. Responses add `id`, `write_source`, `created_at`, `updated_at`, `member_count`, `failing_count`, the members failing now (an incident open, leaving out one that is paused or held, or back from a pause or a hold and not seen failing since), and `open_incident_id`, the group incident open now. `POST` answers `201` with a `Location` header.
+
+The [rule](groups.md#when-a-group-is-down) is `down_rule` with `down_count`: `count` with 1 is any member failing, `count` with a larger number is at least that many, and `all` is every member. A `down_count` above the number of members is accepted and capped when the group is judged, since members come and go; 0 or a number above 1000 is `400 INVALID_GROUP_RULE`. Unlike `alert_as_one`, a change of the rule applies at once: a rule the members failing now already meet opens the group incident and alerts, and one they no longer meet closes it with a recovery. The rule also decides the group's state on status pages, for a group that does not alert as one too.
 
 A blank name is `400 INVALID_GROUP_NAME`, a name over 50 characters `400 GROUP_TOO_LONG`, and a name already used in the org `409 GROUP_NAME_TAKEN`. Tags, the reminder and channels are checked as on a monitor. An account holds as many groups as its plan allows monitors, counted across its orgs; past that a create is `422 QUOTA_EXCEEDED` with `quota: max_groups`, and so is a monitor write or bulk move that names a new group. `DELETE` answers `204`. The monitors stay, ungrouped, and leave every page that shows the group as a section. An open group incident closes with a note, not a recovery, and each member still down alerts on its own channels from then on.
 
 On a monitor, `group_id` or `group_name` puts it in a group (see [Target payload](#target-payload)). An unknown or foreign `group_id` is `400 GROUP_NOT_FOUND`, and a `group_name` over 50 characters `400 GROUP_TOO_LONG`. If the group changes under a monitor write, the write is `409 GROUP_CHANGE_CONFLICT`; send it again.
 
-Incidents: a group incident has `origin: "group"` and `group: { id, name }`, where `id` turns `null` once the group is deleted and `name` keeps its last name. A member incident carries `group_incident_id`, and `GET /api/v1/incidents/{id}` on a group incident lists up to 500 `members` in the order they joined. `closed_by_group_delete` marks a group incident that deleting its group closed; it counts toward neither MTTR nor who resolved what. On a member incident, acknowledge, resolve and reopen are `409 USE_GROUP_INCIDENT`, naming the group incident to act on instead. Reopening a group incident is `409 GROUP_INCIDENT_NO_REOPEN`, and publishing one is `409 GROUP_INCIDENT_INTERNAL`, since status pages show its members.
+Incidents: a group incident has `origin: "group"` and `group: { id, name }`, where `id` turns `null` once the group is deleted and `name` keeps its last name. A member incident carries `group_incident_id`, and `group_waiting_since` from the moment it failed below its group's rule: it is waiting, alerting nobody, while it is open with that set and `group_incident_id` still `null`. Acknowledge, resolve and reopen work on a waiting member. `GET /api/v1/incidents/{id}` on a group incident lists up to 500 `members` in the order they joined. `closed_by_group_delete` marks a group incident that deleting its group closed; it counts toward neither MTTR nor who resolved what. On a member incident, acknowledge, resolve and reopen are `409 USE_GROUP_INCIDENT`, naming the group incident to act on instead. Reopening a group incident is `409 GROUP_INCIDENT_NO_REOPEN`, and publishing one is `409 GROUP_INCIDENT_INTERNAL`, since status pages show its members.
 
 ## Notification channels
 
@@ -763,7 +771,7 @@ unsigned.
 | `url` | string \| null | deep link to the incident detail page, when a base URL is configured |
 | `note` | string | present only when there is something to say about the alert stream itself, such as a flapping monitor whose repeat alerts are being held |
 
-`reason` is one of: `opened`, `escalated`, `reopened`, `resolved`, `reminder` (the incident is still open and unacknowledged), `nodata` (the monitor's probes went silent, no incident, orthogonal to up/down), `dataresumed` (probing recovered after a `nodata` notice).
+`reason` is one of: `opened`, `escalated`, `reopened`, `resolved`, `reminder` (the incident is still open and unacknowledged), `nodata` (the monitor's probes went silent, no incident, orthogonal to up/down), `dataresumed` (probing recovered after a `nodata` notice), `monitordeleted` and `groupdeleted` (the incident closed because its monitor or group was deleted, not a recovery), `memberdown` (more members of a group already alerting went down), `below_rule` (a member of a [monitor group](groups.md#when-a-group-is-down) failed while the group's rule is not met: a notice, nothing to act on).
 
 **WhatsApp templates.** Create a one-parameter utility template (body
 `{{1}}`) in the WhatsApp Business Manager and set `template_name` (plus
@@ -870,6 +878,7 @@ See [Quotas & rate limits](quotas.md) for the quota model, the per-minute catego
 | Code | HTTP | Meaning |
 |---|---|---|
 | `INVALID_GROUP_NAME` | 400 | A group's name is blank after trimming. |
+| `INVALID_GROUP_RULE` | 400 | A group's `down_count` is 0 or above 1000. |
 | `GROUP_TOO_LONG` | 400 | A group's `name`, or a monitor's `group_name`, is over 50 characters. |
 | `GROUP_ID_AND_NAME` | 400 | A monitor write sent both `group_id` and `group_name`; send one. |
 | `GROUP_NOT_FOUND` | 400, 404 | The group does not exist in this org: `400` for a monitor's `group_id`, `404` on a group route or a section's `group_id`. |

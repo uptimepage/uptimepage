@@ -41,6 +41,9 @@
             <span class="dashboard-chip dashboard-chip--flat" title="The monitor was deleted. The incident keeps its history.">monitor deleted</span>
             {% endif %}
 
+            {% if let Some(b) = row.below_rule %}
+            <a href="/groups/{{ b.group_id }}?from=incident:{{ row.id }}" class="dashboard-chip dashboard-chip--flat text-state-warn" title="{{ b.group_name }} alerts at {{ b.need }} failing. Nobody was alerted for this one.">below rule</a>
+            {% endif %}
             {% if row.urgency == "high" %}
             <span class="dashboard-chip dashboard-chip--flat" title="high urgency — pages on-call">page</span>
             {% else %}

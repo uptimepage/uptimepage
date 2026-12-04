@@ -74,6 +74,12 @@
   </div>
   {% endif %}
 
+  {% if let Some(b) = below_rule %}
+  <div class="alert-card alert-card--muted text-sm" role="status">
+    Below the rule of <a href="/groups/{{ b.group_id }}?from=incident:{{ id }}" class="font-mono underline decoration-dotted hover:text-body">{{ b.group_name }}</a>, which alerts at {{ b.need }} failing: {{ b.failing }} of {{ b.watched }} now. Nobody was alerted for this one. Acknowledge and resolve work here as on any incident.
+  </div>
+  {% endif %}
+
   {% if !members.is_empty() %}
   <section class="sticker-card overflow-hidden" aria-labelledby="members-heading">
     <header class="card-band"><h2 id="members-heading" class="panel-label">members</h2></header>
@@ -369,6 +375,7 @@
               class="sticker-btn min-h-10 px-4 py-2 text-sm font-medium">unpublish</button>
       {% else %}
       <button type="button" data-incident-publish data-incident-id="{{ id }}"
+              {% if let Some(note) = publish_note %}data-publish-note="{{ note }}"{% endif %}
               class="sticker-btn sticker-btn--highlight min-h-10 px-4 py-2 text-sm font-medium inline-flex items-center justify-center gap-1.5">
         <span aria-hidden="true">↗</span> publish
       </button>

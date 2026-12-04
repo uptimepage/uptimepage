@@ -22,7 +22,6 @@ use uptimepage::public_status::subscriber_dispatch::SubscriberDispatcher;
 use uptimepage::public_status::{
     AggregatorConfig, IncidentStore, OrgAggregator, OrgPublicSource, PageCache, PublicSource,
 };
-use uptimepage::storage::monitor_groups::set_rule;
 use uptimepage::storage::subscriber_outages::{SectionWrite, write_section};
 use uptimepage::storage::{MonitorGroupStore, page_sections, subscribers};
 
@@ -180,7 +179,7 @@ impl Told {
 
     async fn rule(&self, group: Uuid, rule: GroupRule) {
         assert!(
-            set_rule(self.pool(), self.p.f.org, group, rule, true)
+            common::set_rule(self.pool(), self.p.f.org, group, rule, true)
                 .await
                 .unwrap()
         );

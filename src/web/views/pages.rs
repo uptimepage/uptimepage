@@ -168,9 +168,22 @@ pub struct ComponentRow {
     pub public_name: String,
     pub public_group: String,
     pub detail_link: bool,
-    /// The heading of the group section that shows it; it leaves only with
-    /// the group.
-    pub section: Option<String>,
+    pub section: Option<RowSection>,
+}
+
+impl ComponentRow {
+    /// Its public name and detail link are kept and shown nowhere.
+    pub fn members_hidden(&self) -> bool {
+        self.section.as_ref().is_some_and(|s| s.hidden)
+    }
+}
+
+/// The group section that shows a row; the row leaves only with the group.
+pub struct RowSection {
+    pub id: String,
+    pub heading: String,
+    /// The page shows the section as one card and none of its members.
+    pub hidden: bool,
 }
 
 /// A monitor group shown on the page.
@@ -180,6 +193,8 @@ pub struct SectionRow {
     pub group_name: String,
     pub members: usize,
     pub left_off: u32,
+    /// `shown`, `collapsed` or `hidden`.
+    pub display: &'static str,
 }
 
 /// A group the page does not show yet.
@@ -401,21 +416,19 @@ pub async fn page_editor(
         }
         None => (Vec::new(), Vec::new()),
     };
-    let heading_of: std::collections::HashMap<Uuid, String> = sections
-        .iter()
-        .map(|s| {
-            (
-                s.id,
-                s.heading.clone().unwrap_or_else(|| s.group_name.clone()),
-            )
+    let section_of = |id: Uuid| {
+        sections.iter().find(|s| s.id == id).map(|s| RowSection {
+            id: s.id.to_string(),
+            heading: s.heading.clone().unwrap_or_else(|| s.group_name.clone()),
+            hidden: s.member_display == crate::domain::MemberDisplay::Hidden,
         })
-        .collect();
+    };
     let mut rows: Vec<ComponentRow> = curated
         .iter()
         .map(|c| {
             let kind = kind_by_id.get(&c.target_id).copied().unwrap_or("");
             ComponentRow {
-                section: c.section_id.and_then(|s| heading_of.get(&s).cloned()),
+                section: c.section_id.and_then(section_of),
                 target_id: c.target_id.to_string(),
                 monitor_name: c.monitor_name.clone(),
                 kind: kind_label(kind),
@@ -454,6 +467,7 @@ pub async fn page_editor(
             heading: s.heading.unwrap_or_default(),
             members: s.members.len(),
             left_off: s.left_off,
+            display: s.member_display.as_db_str(),
             group_name: s.group_name,
         })
         .collect();

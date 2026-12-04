@@ -20,8 +20,7 @@ use uptimepage::domain::{
     NotificationStatus, PagerDutyConfig, TargetAlerts, WebhookConfig, WriteSource,
 };
 use uptimepage::public_status::IncidentStore;
-use uptimepage::storage::group_incidents::{Attach, attach_member};
-use uptimepage::storage::monitor_groups::set_rule;
+use uptimepage::storage::group_incidents::{Attach, CountGap, attach_member, count_gap};
 use uptimepage::storage::{
     Actor, IncidentOpsStore, LifecycleOutcome, MonitorGroupStore, NotificationChannelStore,
     PgNotificationChannelStore, TargetStore,
@@ -143,7 +142,7 @@ impl<'a> Ruled<'a> {
             .unwrap()
             .id;
         assert!(
-            set_rule(&f.pool, f.org, id, self.rule, self.notice)
+            common::set_rule(&f.pool, f.org, id, self.rule, self.notice)
                 .await
                 .unwrap()
         );
@@ -521,7 +520,7 @@ async fn an_edit_of_the_rule_pages_or_recovers_within_a_tick() {
     f.engine.sweep_once().await;
     assert_eq!(f.open_group_incident(group).await, None);
 
-    let rule = |rule| set_rule(&f.pool, f.org, group, rule, true);
+    let rule = |rule| common::set_rule(&f.pool, f.org, group, rule, true);
     assert!(rule(GroupRule::default()).await.unwrap());
     f.engine.sweep_once().await;
     let incident = f.open_group_incident(group).await.expect("any member now");
@@ -1210,14 +1209,20 @@ async fn a_member_paused_or_held_after_it_failed_leaves_the_count_until_a_check_
         .await;
     let ns1 = f.monitor("ns1", "DNS", None).await;
     let ns2 = f.monitor("ns2", "DNS", None).await;
+    let failing = || async {
+        let usage = f.groups.usage(f.org, &[group]).await.unwrap();
+        usage[&group].members.counts.failing
+    };
 
     let d1 = fails(&f, ns1).await;
     let first = f.open_group_incident(group).await.expect("any member");
     assert_eq!(rows(&f, first).await, [sent("opened", ops)]);
+    assert_eq!(failing().await, 1);
 
     let members = [ns1];
     let enabled = |on: bool| f.targets.set_enabled(f.org, &members, on, None);
     enabled(false).await.unwrap();
+    assert_eq!(failing().await, 0, "the lists follow the judge");
     f.engine.sweep_once().await;
     assert_eq!(f.open_group_incident(group).await, None);
     assert_eq!(
@@ -1231,11 +1236,12 @@ async fn a_member_paused_or_held_after_it_failed_leaves_the_count_until_a_check_
     enabled(true).await.unwrap();
     f.engine.sweep_once().await;
     assert_eq!(
-        f.open_group_incident(group).await,
-        None,
+        (f.open_group_incident(group).await, failing().await),
+        (None, 0),
         "back, with no check yet to say it is still failing"
     );
     f.fails_again(d1).await;
+    assert_eq!(failing().await, 1);
     f.engine.sweep_once().await;
     let second = f
         .open_group_incident(group)
@@ -1252,6 +1258,7 @@ async fn a_member_paused_or_held_after_it_failed_leaves_the_count_until_a_check_
         Some(second),
         "the other member still counts"
     );
+    assert_eq!(failing().await, 1);
     assert_eq!(recovers(&f, d2).await, Some(second));
     assert_eq!(
         f.open_group_incident(group).await,
@@ -1549,6 +1556,126 @@ async fn a_member_whose_monitoring_stopped_while_failing_still_counts() {
     assert_eq!(rows(&f, incident).await, [sent("opened", ops)]);
     f.engine.sweep_once().await;
     assert_eq!(f.open_group_incident(group).await, Some(incident));
+    let usage = f.groups.usage(f.org, &[group]).await.unwrap();
+    assert_eq!(usage[&group].members.counts.failing, 1);
+    f.done().await;
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn the_count_gap_names_who_the_judge_leaves_out_and_who_it_keeps() {
+    let Some(f) = Fixture::new("grp_gap").await else {
+        return;
+    };
+    let (ops, _) = delivering(&f, "ops", &[]).await;
+    let group = Ruled::new("DNS", &[ops], at_least(3)).create(&f).await;
+    let ns1 = f.monitor("ns1", "DNS", None).await;
+    let ns2 = f.monitor("ns2", "DNS", None).await;
+    let late = f.monitor("late", "Web", None).await;
+    let gap = || async { count_gap(&f.pool, f.org, group).await.unwrap() };
+    assert_eq!(gap().await, CountGap::default());
+
+    let d1 = fails(&f, ns1).await;
+    assert!(waits(&f, d1).await);
+    assert_eq!(
+        gap().await,
+        CountGap::default(),
+        "a waiting member is counted"
+    );
+
+    f.down(ns2).await;
+    assert_eq!(
+        gap().await,
+        CountGap::default(),
+        "a failure owed its route step is about to be counted"
+    );
+    sql(&f, "UPDATE targets SET enabled = false WHERE id = $1", ns2).await;
+    assert_eq!(
+        gap().await,
+        CountGap::default(),
+        "paused, it is in neither count"
+    );
+    sql(&f, "UPDATE targets SET enabled = true WHERE id = $1", ns2).await;
+
+    sql(&f, "UPDATE targets SET group_id = NULL WHERE id = $1", ns1).await;
+    assert_eq!(
+        gap().await,
+        CountGap {
+            left_out: 0,
+            former: 1
+        }
+    );
+    sql(&f, "UPDATE targets SET enabled = false WHERE id = $1", ns1).await;
+    assert_eq!(
+        gap().await,
+        CountGap::default(),
+        "paused, a former member is counted no longer"
+    );
+    sql(&f, "UPDATE targets SET enabled = true WHERE id = $1", ns1).await;
+
+    fails(&f, late).await;
+    sqlx::query("UPDATE targets SET group_id = $2 WHERE id = $1")
+        .bind(late)
+        .bind(group)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        gap().await,
+        CountGap {
+            left_out: 1,
+            former: 1
+        },
+        "one failing either way, and not the same monitor"
+    );
+    sql(&f, "UPDATE targets SET enabled = false WHERE id = $1", late).await;
+    assert_eq!(
+        gap().await,
+        CountGap {
+            left_out: 0,
+            former: 1
+        },
+        "paused, it is failing for neither count"
+    );
+    sql(&f, "UPDATE targets SET enabled = true WHERE id = $1", late).await;
+    let unconfirmed = "UPDATE incidents SET unconfirmed_since = $2 WHERE target_id = $1";
+    for (since, left_out) in [(Some(Utc::now()), 0), (None, 1)] {
+        sqlx::query(unconfirmed)
+            .bind(late)
+            .bind(since)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            gap().await,
+            CountGap {
+                left_out,
+                former: 1
+            },
+            "back with no check since, it fails for neither count: {since:?}"
+        );
+    }
+
+    recovers(&f, d1).await;
+    assert_eq!(
+        gap().await,
+        CountGap {
+            left_out: 1,
+            former: 0
+        }
+    );
+
+    let api = Ruled::new("API", &[ops], GroupRule::default())
+        .create(&f)
+        .await;
+    let a1 = f.monitor("a1", "API", None).await;
+    fails(&f, a1).await;
+    assert!(f.open_group_incident(api).await.is_some());
+    assert_eq!(
+        count_gap(&f.pool, f.org, api).await.unwrap(),
+        CountGap::default(),
+        "a member attached to the group's incident is counted"
+    );
     f.done().await;
 }
 
