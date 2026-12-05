@@ -25,7 +25,6 @@
             if (ok) clearTimer = setTimeout(() => { result.textContent = ""; }, 4000);
         };
         const policyId = sel.value || null;
-        const focused = document.activeElement;
         sel.disabled = true;
         try {
             const res = await fetch("/api/v1/escalation-policies/default", {
@@ -54,11 +53,6 @@
             show("✗ network error", false);
         } finally {
             sel.disabled = false;
-            // After the combobox re-enables its button, which it does from a
-            // mutation observer.
-            queueMicrotask(() => {
-                if (document.activeElement === document.body) focused?.focus();
-            });
         }
     });
 })();

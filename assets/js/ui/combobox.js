@@ -14,6 +14,17 @@
 (function () {
     let openApi = null;
     let idCounter = 0;
+    // The trigger that lost focus to its own lock: a select that disables
+    // itself while its choice saves disables its button too, and a disabled
+    // button drops focus. Held only until focus, the pointer or the wheel
+    // goes anywhere else, so the unlock never pulls back a user who has
+    // moved on. Keys do not count: with focus gone they were still meant
+    // for this control.
+    let lockedOut = null;
+    const movedOn = () => { lockedOut = null; };
+    for (const type of ["focusin", "pointerdown", "wheel"]) {
+        document.addEventListener(type, movedOn, { capture: true, passive: true });
+    }
 
     function init(select) {
         if (select.dataset.smComboboxInitialized === "1") return;
@@ -106,9 +117,13 @@
         }
         function reflectDisabled() {
             const off = select.disabled;
+            if (off && document.activeElement === trigger) lockedOut = trigger;
             trigger.disabled = off;
             root.classList.toggle("sm-combobox--disabled", off);
             if (off && openApi && openApi.root === root) close();
+            if (off || lockedOut !== trigger) return;
+            lockedOut = null;
+            if (document.activeElement === document.body) trigger.focus();
         }
         rebuildOptions();
         syncLabel();

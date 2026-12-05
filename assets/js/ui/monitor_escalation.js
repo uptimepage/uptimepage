@@ -1,9 +1,9 @@
 // Escalation-policy binding on the monitor edit form and the group settings
 // page. Saves to the select's data-policy-url (PUT .../escalation-policy) on
 // change. value "" clears the binding (it falls back to the org default).
-// Owner-only on the API; a non-owner sees the 403 message in the result span. A refused save puts the
-// saved choice back, so the select never shows a binding the server turned
-// down.
+// Owner-only on the API; a non-owner sees the 403 message in the result span. A save that is refused
+// or never answered puts the saved choice back, so the select never shows a
+// binding the server did not take.
 (function () {
     const sel = document.querySelector("[data-monitor-policy-select]");
     if (!sel) return;
@@ -53,6 +53,7 @@
                 show("✗ " + msg, false);
             }
         } catch (err) {
+            revert();
             show("✗ network error", false);
         } finally {
             sel.disabled = false;
