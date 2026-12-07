@@ -21,6 +21,6 @@ summary = "A monitor group can be down only when all, or at least N, of its memb
 - Public JSON (`/api/public/v1/status`): a section with collapsed or hidden members carries `member_display` and a `summary` with the card's `current_status`, `history` and `uptime_pct`. A hidden section's `components` list is empty, and its members' incidents and maintenance carry the heading as the component name. A section's `status` and `overall.state` keep their values and change only for a group with a rule other than the default, or while a member is paused as described above.
 - Notification webhooks: the notice below the rule arrives with `reason: "below_rule"`. Treat a reason you do not know as informational.
 - MCP: `update_monitor_group` takes the rule, `list_monitor_groups` shows it with the failing count, and `add_status_page_components` and `update_status_page_component` take `member_display`.
-- Terraform: the provider gains these attributes in its next release. An earlier provider leaves a rule set in the app as it is.
+- Terraform: provider 0.23.0 has these attributes. An earlier provider leaves a rule set in the app as it is.
 
 Docs: [monitor groups](/docs/groups#when-a-group-is-down) and [showing a group on a status page](/docs/groups#on-a-status-page).
