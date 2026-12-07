@@ -17,11 +17,20 @@ pub(crate) fn single_line(input: &str) -> String {
 /// Char-boundary-safe cap for transports with a hard message-length limit;
 /// over-limit text ends in `…` within the cap.
 pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
+    truncate_chars_with(s, max_chars, "…")
+}
+
+/// [`truncate_chars`] ending over-limit text in `tail` instead, still within
+/// the cap; a cap too short for the tail is a plain cut.
+pub(crate) fn truncate_chars_with(s: &str, max_chars: usize, tail: &str) -> String {
     if s.chars().count() <= max_chars {
         return s.to_string();
     }
-    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-    out.push('…');
+    let Some(keep) = max_chars.checked_sub(tail.chars().count()) else {
+        return s.chars().take(max_chars).collect();
+    };
+    let mut out: String = s.chars().take(keep).collect();
+    out.push_str(tail);
     out
 }
 
@@ -46,7 +55,7 @@ pub(crate) fn truncate_bytes(s: &str, max_bytes: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{single_line, truncate_bytes, truncate_chars};
+    use super::{single_line, truncate_bytes, truncate_chars, truncate_chars_with};
 
     #[test]
     fn folding_sequences_collapse_into_one_line() {
@@ -70,6 +79,13 @@ mod tests {
         let t = truncate_bytes(&s, 16);
         assert!(t.len() <= 16, "{}", t.len());
         assert!(t.ends_with('…'));
+    }
+
+    #[test]
+    fn truncate_chars_with_keeps_its_tail_inside_the_cap() {
+        assert_eq!(truncate_chars_with("overflowing", 7, "..."), "over...");
+        assert_eq!(truncate_chars_with("short", 7, "..."), "short");
+        assert_eq!(truncate_chars_with("overflowing", 2, "..."), "ov");
     }
 
     #[test]

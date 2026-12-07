@@ -6,7 +6,7 @@ use crate::domain::{
     GROUP_DELETED_MESSAGE, IncidentOrigin, IncidentSeverity, IncidentUrgency,
     MONITOR_DELETED_MESSAGE, NotificationReason,
 };
-use crate::text::{single_line, truncate_chars};
+use crate::text::{single_line, truncate_chars_with};
 
 /// The incident-shaped payload handed to a transport. Serialized as-is for the
 /// generic webhook channel.
@@ -44,13 +44,34 @@ pub struct IncidentNotice {
 }
 
 /// The error is customer-controlled and unbounded in the database, so an
-/// endpoint returning a page of HTML would otherwise fill an SMS on its own and
-/// push everything after it — including the flapping note — past the
-/// transports' truncation.
+/// endpoint returning a page of HTML would otherwise fill a message on its own
+/// and push everything after it, the flapping note included, past the
+/// transports' truncation. An SMS gives it less when the rest needs the room.
 const MAX_ERROR_CHARS: usize = 200;
 /// Room for a source's name on its own line, so a long name cannot crowd a
 /// short message.
 const MAX_SOURCE_CHARS: usize = 60;
+
+/// The punctuation of our own wording. An SMS gets the GSM-7 set, so our text
+/// alone never pushes a message into UCS-2 and its shorter segments; customer
+/// text passes through as written.
+struct Punctuation {
+    dash: &'static str,
+    separator: &'static str,
+    ellipsis: &'static str,
+}
+
+const RICH: Punctuation = Punctuation {
+    dash: "—",
+    separator: " · ",
+    ellipsis: "…",
+};
+
+const GSM7: Punctuation = Punctuation {
+    dash: "-",
+    separator: "; ",
+    ellipsis: "...",
+};
 
 impl IncidentNotice {
     /// Human label: monitor name, else title, else a generic fallback.
@@ -116,9 +137,25 @@ impl IncidentNotice {
     /// party, so a transport whose renderer reads markup in text (Google
     /// Chat, Mattermost) defuses it for its own dialect.
     pub fn plain_text(&self) -> String {
+        self.text(&RICH, MAX_ERROR_CHARS)
+    }
+
+    /// [`Self::plain_text`] in GSM-7 punctuation, capped at `max_chars` after
+    /// it is rendered, so the cap counts what is sent. The error gets only the
+    /// room the rest of the message leaves, so the link and the note arrive
+    /// whole; a message too long without it is cut at the tail.
+    pub fn sms_text(&self, max_chars: usize) -> String {
+        // Measured with no room, the error's ": " ends the line and loses its
+        // space, which the error brings back.
+        let rest = self.text(&GSM7, 0).chars().count() + 1;
+        let room = max_chars.saturating_sub(rest).min(MAX_ERROR_CHARS);
+        truncate_chars_with(&self.text(&GSM7, room), max_chars, GSM7.ellipsis)
+    }
+
+    fn text(&self, p: &Punctuation, error_room: usize) -> String {
         match &self.note {
-            Some(note) => format!("{}\n\n{note}", self.body()),
-            None => self.body(),
+            Some(note) => format!("{}\n\n{note}", self.body(p, error_room)),
+            None => self.body(p, error_room),
         }
     }
 
@@ -127,65 +164,74 @@ impl IncidentNotice {
     /// because a customer's error text reaches a mail header and a paging
     /// summary through here.
     pub fn summary(&self) -> String {
-        single_line(&self.summary_text())
+        single_line(&self.summary_text(&RICH, MAX_ERROR_CHARS))
     }
 
-    fn summary_text(&self) -> String {
+    /// `error_room` caps the error sample, in characters.
+    fn summary_text(&self, p: &Punctuation, error_room: usize) -> String {
+        let dash = p.dash;
+        let err = || {
+            self.error_sample
+                .as_deref()
+                .map(|e| format!(": {}", truncate_chars_with(e, error_room, p.ellipsis)))
+                .unwrap_or_default()
+        };
         match self.reason {
             NotificationReason::Opened
             | NotificationReason::Escalated
             | NotificationReason::Reopened
             | NotificationReason::Reminder
             | NotificationReason::MemberDown => format!(
-                "{label} — {sev} incident {state}{err}",
+                "{label} {dash} {sev} incident {state}{err}",
                 label = self.label(),
                 sev = self.severity.as_db_str(),
                 state = self.open_state(),
-                err = self
-                    .error_sample
-                    .as_deref()
-                    .map(|e| format!(": {}", truncate_chars(e, MAX_ERROR_CHARS)))
-                    .unwrap_or_default(),
+                err = err(),
             ),
             NotificationReason::Resolved => {
                 let dur = self
                     .duration_minutes()
                     .map(|m| format!(" after {m}m"))
                     .unwrap_or_default();
-                format!("{label} — incident RESOLVED{dur}", label = self.label())
+                format!(
+                    "{label} {dash} incident RESOLVED{dur}",
+                    label = self.label()
+                )
             }
             NotificationReason::MonitorDeleted => {
-                format!("{label} — {MONITOR_DELETED_MESSAGE}", label = self.label())
+                format!(
+                    "{label} {dash} {MONITOR_DELETED_MESSAGE}",
+                    label = self.label()
+                )
             }
             NotificationReason::GroupDeleted => {
-                format!("{label} — {GROUP_DELETED_MESSAGE}", label = self.label())
+                format!(
+                    "{label} {dash} {GROUP_DELETED_MESSAGE}",
+                    label = self.label()
+                )
             }
             NotificationReason::NoData => format!(
-                "{label} — NO DATA: monitoring interrupted, no check results received",
+                "{label} {dash} NO DATA: monitoring interrupted, no check results received",
                 label = self.label()
             ),
             NotificationReason::DataResumed => format!(
-                "{label} — monitoring RESUMED, receiving check results again",
+                "{label} {dash} monitoring RESUMED, receiving check results again",
                 label = self.label()
             ),
             NotificationReason::BelowRule => format!(
                 "{label} is {state}{err}",
                 label = self.label(),
                 state = self.member_state(),
-                err = self
-                    .error_sample
-                    .as_deref()
-                    .map(|e| format!(": {}", truncate_chars(e, MAX_ERROR_CHARS)))
-                    .unwrap_or_default(),
+                err = err(),
             ),
         }
     }
 
-    fn body(&self) -> String {
-        let mut out = self.summary();
+    fn body(&self, p: &Punctuation, error_room: usize) -> String {
+        let mut out = single_line(&self.summary_text(p, error_room));
         let open = self.reason.awaits_acknowledgement();
         // Only an open incident names its regions; a resolved one is up everywhere.
-        if open && let Some(regions) = self.region_summary(|r| r.to_string(), " · ") {
+        if open && let Some(regions) = self.region_summary(|r| r.to_string(), p.separator) {
             out.push('\n');
             out.push_str(&regions);
         }
@@ -198,7 +244,11 @@ impl IncidentNotice {
         // to fit an SMS loses this line before the link.
         if open && let Some(source) = self.source.as_deref() {
             out.push_str("\nsent by ");
-            out.push_str(&truncate_chars(&single_line(source), MAX_SOURCE_CHARS));
+            out.push_str(&truncate_chars_with(
+                &single_line(source),
+                MAX_SOURCE_CHARS,
+                p.ellipsis,
+            ));
         }
         out
     }
@@ -307,20 +357,15 @@ mod tests {
         assert!(summary.contains("HTTP 500 <html>"), "text kept: {summary}");
     }
 
-    /// A long error must not push the flapping note past an SMS's budget: the
-    /// note is the only in-band warning that alerts are about to go quiet.
+    /// Every text transport gets at most `MAX_ERROR_CHARS` of the error,
+    /// ellipsis included, however long the endpoint's answer was.
     #[test]
-    fn a_long_error_cannot_crowd_out_the_note() {
+    fn a_long_error_is_capped_in_every_transports_text() {
         let mut n = notice(NotificationReason::Opened);
         n.error_sample = Some("x".repeat(5_000));
-        n.note = Some("Flapping: alerts held".into());
-        let body = n.plain_text();
-
-        assert!(body.ends_with("Flapping: alerts held"));
-        assert!(
-            body.chars().count() < 480,
-            "fits an SMS: {}",
-            body.chars().count()
-        );
+        let text = n.plain_text();
+        let error = text.rsplit_once(": ").unwrap().1;
+        assert_eq!(error.chars().count(), MAX_ERROR_CHARS, "{text}");
+        assert!(error.ends_with('…'), "{text}");
     }
 }

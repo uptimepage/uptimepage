@@ -1,10 +1,22 @@
 use uuid::Uuid;
 
+use crate::config::EscalationConfig;
 use crate::domain::{
     ExternalId, IncidentState, Linked, LinkedApp, NewIncidentNotification, NotificationReason,
     NotificationStatus, OrgId, UserId,
 };
 use crate::storage::{Actor, AppPress};
+
+/// What the alert that starts damping a flapping monitor tells the
+/// recipient, so alerts going quiet is never a surprise.
+pub(crate) fn flap_note(cfg: &EscalationConfig) -> String {
+    format!(
+        "Flapping: {} failures in {}m, further alerts held unless an outage lasts {}m.",
+        cfg.flap_max_opens,
+        cfg.flap_window_secs.div_ceil(60),
+        cfg.flap_hold_secs.div_ceil(60),
+    )
+}
 
 /// One resolved paging destination: a concrete channel plus, when the rung
 /// targeted a person or schedule, the responder it resolved to (recorded on the

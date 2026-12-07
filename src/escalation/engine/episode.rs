@@ -12,8 +12,8 @@ use crate::storage::{Actor, Arming, Attach, ClosingNotice, DueIncident, FanOutKi
 
 use super::rules::{
     DAMPED_TRANSPORT, Damper, FlapState, MAINTENANCE_TRANSPORT, RELEASED_TRANSPORT,
-    UNREACHABLE_TRANSPORT, channel_targets, flap_state, noticed_channels, open_episode_active,
-    opening_reason, resolvable_channels,
+    UNREACHABLE_TRANSPORT, channel_targets, flap_note, flap_state, noticed_channels,
+    open_episode_active, opening_reason, resolvable_channels,
 };
 use super::sweep::{Planned, empty_rung_event};
 
@@ -681,7 +681,7 @@ impl Worker {
             FlapState::Steady => Ok(false),
             FlapState::Crossing => {
                 events.push((IncidentEventKind::Notified, self.flap_engaged_note(name)));
-                *note = Some(self.flap_notice());
+                *note = Some(flap_note(&self.cfg));
                 Ok(false)
             }
             FlapState::Damped => {
@@ -824,17 +824,6 @@ impl Worker {
                 FlapState::Steady
             }
         }
-    }
-
-    /// What the crossing alert tells the recipient, so alerts going quiet is
-    /// never a surprise.
-    fn flap_notice(&self) -> String {
-        format!(
-            "Flapping: {} failures in {}m, further alerts held unless an outage lasts {}m.",
-            self.cfg.flap_max_opens,
-            self.cfg.flap_window_secs.div_ceil(60),
-            self.cfg.flap_hold_secs.div_ceil(60),
-        )
     }
 
     fn flap_engaged_note(&self, name: &str) -> String {

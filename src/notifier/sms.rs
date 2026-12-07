@@ -12,11 +12,10 @@ use crate::http_outbound::{
 };
 use crate::notifier::event::IncidentNotice;
 use crate::notifier::transport::Notifier;
-use crate::text::truncate_chars;
 
-// SMS is billed per 160-char (GSM-7) segment. Cap the body so a long monitor
-// name plus the incident link can't silently fan out into an expensive
-// multi-part message.
+// SMS is billed per GSM-7 segment: 160 chars alone, 153 each once split. Cap
+// the body so a long monitor name plus the incident link can't silently fan
+// out into an expensive multi-part message.
 const SMS_MAX_CHARS: usize = 480;
 
 const TELNYX_URL: &str = "https://api.telnyx.com/v2/messages";
@@ -209,10 +208,14 @@ impl SmsNotifier {
     }
 }
 
+fn sms_body(notice: &IncidentNotice) -> String {
+    notice.sms_text(SMS_MAX_CHARS)
+}
+
 #[async_trait]
 impl Notifier for SmsNotifier {
     async fn notify_incident(&self, notice: &IncidentNotice) -> Result<()> {
-        let text = truncate_chars(&notice.plain_text(), SMS_MAX_CHARS);
+        let text = sms_body(notice);
         match &self.sender {
             Sender::Twilio {
                 send_url,
@@ -309,6 +312,136 @@ impl Notifier for SmsNotifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::NotificationReason;
+    use crate::notifier::card::tests::notice;
+
+    /// The GSM 03.38 basic alphabet: a message made only of these goes out at
+    /// 160 characters a segment rather than UCS-2's 70.
+    const GSM7_BASIC: &str = "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?\
+        ¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà";
+
+    fn outside_gsm7(text: &str) -> Vec<char> {
+        text.chars().filter(|c| !GSM7_BASIC.contains(*c)).collect()
+    }
+
+    /// Our own wording never forces UCS-2: with ASCII customer text the body
+    /// stays in the basic alphabet, cut or not.
+    #[test]
+    fn our_own_wording_keeps_an_sms_in_gsm7() {
+        let mut open = notice(NotificationReason::Opened);
+        open.regions_down = vec!["eu-west".into(), "us-east".into()];
+        open.regions_up = vec!["ap-south".into()];
+        open.error_sample = Some("x".repeat(5_000));
+        open.source = Some("s".repeat(500));
+        open.note = Some("Flapping: alerts held".into());
+        open.url = Some(format!(
+            "https://app.test/incidents/{}?org={}",
+            uuid::Uuid::now_v7(),
+            uuid::Uuid::now_v7()
+        ));
+        let mut resolved = notice(NotificationReason::Resolved);
+        resolved.ended_at = Some(resolved.started_at + chrono::Duration::minutes(95));
+        let mut long = notice(NotificationReason::Opened);
+        long.monitor_name = Some("m".repeat(1_000));
+        for n in [
+            open,
+            resolved,
+            notice(NotificationReason::NoData),
+            notice(NotificationReason::MonitorDeleted),
+            notice(NotificationReason::GroupDeleted),
+            long,
+        ] {
+            let body = sms_body(&n);
+            assert!(
+                outside_gsm7(&body).is_empty(),
+                "{:?}: {body}",
+                outside_gsm7(&body)
+            );
+            assert!(body.chars().count() <= SMS_MAX_CHARS, "{body}");
+        }
+    }
+
+    #[test]
+    fn the_region_breakdown_and_state_still_read_well() {
+        let mut n = notice(NotificationReason::Opened);
+        n.regions_down = vec!["eu-west".into()];
+        n.regions_up = vec!["ap-south".into()];
+        let body = sms_body(&n);
+        assert!(
+            body.starts_with("api-prod - major incident OPEN: HTTP 500\n"),
+            "{body}"
+        );
+        assert!(
+            body.contains("down: eu-west; not confirmed: ap-south"),
+            "{body}"
+        );
+    }
+
+    /// The worst a page carries: a long error, a region breakdown, the link
+    /// naming the org, a source and the flapping note.
+    fn crowded(error: &str) -> (IncidentNotice, String, String) {
+        let mut n = notice(NotificationReason::Opened);
+        n.monitor_name = Some("checkout-api".into());
+        n.error_sample = Some(error.into());
+        n.regions_down = vec!["eu-west".into(), "us-east".into(), "ap-south".into()];
+        n.regions_up = vec!["sa-east".into()];
+        let link = format!(
+            "https://app.uptimepage.dev/incidents/{}?org={}",
+            uuid::Uuid::now_v7(),
+            uuid::Uuid::now_v7()
+        );
+        n.url = Some(link.clone());
+        n.source = Some("s".repeat(500));
+        let note = crate::escalation::engine::rules::flap_note(
+            &crate::config::EscalationConfig::default(),
+        );
+        n.note = Some(note.clone());
+        (n, link, note)
+    }
+
+    /// The error gives way, so the link and the warning that alerts are about
+    /// to go quiet arrive whole.
+    #[test]
+    fn a_long_error_gives_way_to_the_link_and_the_note() {
+        let (n, link, note) = crowded(&"x".repeat(5_000));
+        let body = sms_body(&n);
+        assert_eq!(
+            body.chars().count(),
+            SMS_MAX_CHARS,
+            "the error takes exactly the room left: {body}"
+        );
+        assert!(body.ends_with(&format!("\n\n{note}")), "{body}");
+        assert!(body.contains(&format!("\n{link}\n")), "{body}");
+        assert!(
+            body.contains(": xxx"),
+            "what room is left still shows: {body}"
+        );
+    }
+
+    #[test]
+    fn a_short_error_is_sent_whole() {
+        let (n, _, note) = crowded("HTTP 503 Service Unavailable");
+        let body = sms_body(&n);
+        assert!(
+            body.contains("OPEN: HTTP 503 Service Unavailable\n"),
+            "{body}"
+        );
+        assert!(body.ends_with(&note), "{body}");
+    }
+
+    /// Customer text in another script is the customer's to send, even when it
+    /// costs UCS-2.
+    #[test]
+    fn customer_text_in_another_script_is_sent_as_written() {
+        let mut n = notice(NotificationReason::Opened);
+        n.monitor_name = Some("Каса — оплата".into());
+        n.error_sample = Some("сервер недоступний".into());
+        let body = sms_body(&n);
+        assert!(
+            body.starts_with("Каса — оплата - major incident OPEN: сервер недоступний"),
+            "{body}"
+        );
+    }
 
     fn client() -> OutboundHttpClient {
         crate::http_outbound::build_outbound_client(crate::security::SsrfGuard::relaxed_for_tests())
