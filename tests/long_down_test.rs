@@ -894,7 +894,7 @@ async fn each_owner_gets_one_mail_listing_their_slowed_monitors_once() {
     };
     assert_eq!(
         monitors[0].url.as_deref(),
-        Some(format!("https://app.test/targets/{}", other.id).as_str())
+        Some(format!("https://app.test/targets/{}?org={}", other.id, other.org.0).as_str())
     );
 
     sender.clear();

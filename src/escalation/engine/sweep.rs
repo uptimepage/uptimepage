@@ -89,9 +89,11 @@ impl FailingChannelMail {
     /// `true` once at least one owner has the mail.
     async fn send_to(&self, recipients: &[String]) -> bool {
         let org_name = self.orgs.display_name(self.org).await.ok().flatten();
-        let base = self.base_url.trim_end_matches('/');
-        let channel_url = (!base.is_empty())
-            .then(|| format!("{base}/settings/notifications/{}/edit", self.channel_id));
+        let channel_url = crate::auth::url::org_link(
+            &self.base_url,
+            &format!("/settings/notifications/{}/edit", self.channel_id),
+            self.org,
+        );
         let template = crate::email::EmailTemplate::ChannelFailing {
             channel_name: self.channel_name.clone(),
             transport: self.transport.clone(),
@@ -304,6 +306,7 @@ impl Worker {
             return Ok(());
         };
         let notice = self.notice(
+            d.org,
             &incident,
             subject.page_name(),
             NotificationReason::Reminder,
@@ -396,6 +399,7 @@ impl Worker {
                     return Ok(());
                 }
                 let notice = self.notice(
+                    d.org,
                     &incident,
                     subject.page_name(),
                     NotificationReason::Escalated,

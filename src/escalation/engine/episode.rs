@@ -473,7 +473,7 @@ impl Worker {
                 Attach::Standalone => {}
             }
         }
-        let notice = self.notice(incident, Some(target.name.clone()), reason, note);
+        let notice = self.notice(org, incident, Some(target.name.clone()), reason, note);
         let policy = self.policies.resolve_for_target(org, target.id).await?;
         let Some((mut planned, arm)) = self
             .plan_opening(
@@ -521,7 +521,7 @@ impl Worker {
         };
         let reason = opening_reason(episode);
         let mut events = Vec::new();
-        let notice = self.notice(incident, Some(group.name.clone()), reason, None);
+        let notice = self.notice(org, incident, Some(group.name.clone()), reason, None);
         let policy = self.policies.resolve_for_group(org, group.id).await?;
         let Some((planned, arm)) = self
             .plan_opening(
@@ -601,7 +601,7 @@ impl Worker {
                 return Ok(());
             }
         }
-        let notice = self.notice(incident, None, reason, note);
+        let notice = self.notice(org, incident, None, reason, note);
         let policy = self
             .policies
             .resolve_for_source(org, source.escalation_policy_id)
@@ -955,7 +955,7 @@ impl Worker {
             return Ok(());
         };
         let note = self.closing_note(org, incident, reason).await?;
-        let notice = self.notice(incident, monitor_name, reason, note);
+        let notice = self.notice(org, incident, monitor_name, reason, note);
         let planned = self
             .plan_channels(
                 org,

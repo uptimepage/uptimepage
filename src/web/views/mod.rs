@@ -28,6 +28,7 @@ pub mod on_call;
 pub mod on_call_calendar;
 pub mod on_call_roster;
 pub mod on_call_shifts;
+pub mod org_switch;
 pub mod organizations;
 pub mod page_access;
 pub mod page_branding;

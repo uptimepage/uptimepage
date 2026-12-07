@@ -652,7 +652,7 @@ async fn the_nudge_tells_the_owner_once_about_an_unwired_heartbeat_live_pg() {
     assert_eq!(monitor_name, "stale");
     assert_eq!(
         monitor_url.as_deref(),
-        Some(format!("https://app.test/targets/{stale}").as_str())
+        Some(format!("https://app.test/targets/{stale}?org={}", org_a.0).as_str())
     );
 
     // A second sweep is silent: this is a reminder, not a recurring alert.

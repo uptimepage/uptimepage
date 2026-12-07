@@ -1,0 +1,20 @@
+{% extends "chromeless_base.html" %}
+{% block title %}Switch organization{% endblock %}
+{% block head_scripts %}
+    <script defer src="{{ "js/ui/org_switch.js"|asset }}"></script>
+{% endblock %}
+{% block main %}
+    <main class="mx-auto flex min-h-screen max-w-md flex-col justify-center gap-4 px-6 text-center">
+        <h1 class="page-title justify-center"><span class="page-title__prefix" aria-hidden="true">$</span>switch organization</h1>
+        <p class="font-mono text-body break-words">{{ org_name }}</p>
+        <p class="text-sm text-muted">
+            This link is for {{ org_name }}, and you are working in another
+            organization. Switch to open it there.
+        </p>
+        <div>
+            <a href="{{ target }}" data-switch-org="{{ org_id }}"
+               class="sticker-btn sticker-btn--primary px-3 py-1.5 text-sm font-medium">switch and open</a>
+        </div>
+        <p data-action-result role="status" aria-live="polite" class="flash-text text-sm"></p>
+    </main>
+{% endblock %}

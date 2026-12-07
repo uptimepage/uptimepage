@@ -4,6 +4,7 @@ use std::time::Instant;
 use chrono::Utc;
 use uuid::Uuid;
 
+use crate::auth::url::org_link;
 use crate::domain::{
     EscalationPolicy, EscalationTargetType, IncidentSeverity, IncidentUrgency, NotificationReason,
     NotificationStatus, OpsIncident, OrgId, UserId, members_note, still_down_note,
@@ -115,7 +116,7 @@ impl Worker {
                 Some(note) => Some(note),
                 None => self.closing_note(org, &incident, reason).await?,
             };
-            let notice = self.notice(&incident, incident.group.group_name(), reason, note);
+            let notice = self.notice(org, &incident, incident.group.group_name(), reason, note);
             return Ok(Rebuilt::Ready(Box::new((
                 notice,
                 channel,
@@ -130,7 +131,7 @@ impl Worker {
             let Some(channel) = self.channels.get(org, channel_id).await? else {
                 return Ok(Rebuilt::Gone);
             };
-            let notice = self.notice(&incident, None, reason, None);
+            let notice = self.notice(org, &incident, None, reason, None);
             return Ok(Rebuilt::Ready(Box::new((
                 notice,
                 channel,
@@ -146,7 +147,7 @@ impl Worker {
             let Some(channel) = self.channels.get(org, channel_id).await? else {
                 return Ok(Rebuilt::Gone);
             };
-            let notice = self.notice(&incident, incident.target_name.clone(), reason, None);
+            let notice = self.notice(org, &incident, incident.target_name.clone(), reason, None);
             return Ok(Rebuilt::Ready(Box::new((
                 notice,
                 channel,
@@ -168,8 +169,8 @@ impl Worker {
             _ => None,
         };
         let notice = match below {
-            Some(below) => self.below_rule_notice(&incident, target.name.clone(), &below),
-            None => self.notice(&incident, Some(target.name.clone()), reason, None),
+            Some(below) => self.below_rule_notice(org, &incident, target.name.clone(), &below),
+            None => self.notice(org, &incident, Some(target.name.clone()), reason, None),
         };
         Ok(Rebuilt::Ready(Box::new((
             notice,
@@ -199,12 +200,14 @@ impl Worker {
     /// channels: its own state, how the group stands, and nothing to act on.
     pub(super) fn below_rule_notice(
         &self,
+        org: OrgId,
         incident: &OpsIncident,
         monitor_name: String,
         below: &BelowRule,
     ) -> IncidentNotice {
         let note = format!("{} holds: {}.", below.group_name, below.standing);
         let mut notice = self.notice(
+            org,
             incident,
             Some(monitor_name),
             NotificationReason::BelowRule,
@@ -322,6 +325,7 @@ impl Worker {
 
     pub(super) fn notice(
         &self,
+        org: OrgId,
         inc: &OpsIncident,
         monitor_name: Option<String>,
         reason: NotificationReason,
@@ -342,14 +346,9 @@ impl Worker {
             // The stored split, widened as regions confirm — no per-page region query.
             regions_down: inc.regions_down.clone(),
             regions_up: inc.regions_up.clone(),
-            url: self.deep_link(inc.id),
+            url: org_link(&self.base_url, &format!("/incidents/{}", inc.id), org),
             note,
         }
-    }
-
-    fn deep_link(&self, id: Uuid) -> Option<String> {
-        let base = self.base_url.trim_end_matches('/');
-        (!base.is_empty()).then(|| format!("{base}/incidents/{id}"))
     }
 
     /// Controls for one page, pinned to the incident's current episode so a

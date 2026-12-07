@@ -1659,6 +1659,89 @@ pub async fn open_test_pool(db_url: &str) -> PgPool {
         .expect("open_test_pool: connect to test DB")
 }
 
+/// An org named `name` on an account of its own, nobody in it yet.
+pub async fn insert_org(pool: &PgPool, name: &str) -> OrgId {
+    let (id,): (Uuid,) = sqlx::query_as(
+        "WITH a AS (INSERT INTO accounts DEFAULT VALUES RETURNING id) \
+         INSERT INTO organizations (slug, name, account_id) \
+         SELECT $1, $2, a.id FROM a RETURNING id",
+    )
+    .bind(unique_slug("org"))
+    .bind(name)
+    .fetch_one(pool)
+    .await
+    .expect("insert org");
+    OrgId(id)
+}
+
+/// Make `user` a plain member of `org`.
+pub async fn join_as_member(pool: &PgPool, user: uptimepage::domain::UserId, org: OrgId) {
+    sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'member')")
+        .bind(user.0)
+        .bind(org.0)
+        .execute(pool)
+        .await
+        .expect("membership");
+}
+
+/// The org the session `id_hash` is working in, as stored.
+pub async fn session_active_org(pool: &PgPool, id_hash: &str) -> Option<Uuid> {
+    sqlx::query_scalar("SELECT active_org_id FROM sessions WHERE id_hash = $1")
+        .bind(id_hash)
+        .fetch_one(pool)
+        .await
+        .expect("session row")
+}
+
+/// A Slack channel offering Acknowledge, and Resolve when `resolve_button`.
+pub async fn slack_alert_channel(
+    channels: &dyn NotificationChannelStore,
+    org: OrgId,
+    resolve_button: bool,
+) -> Uuid {
+    channels
+        .create(
+            org,
+            uptimepage::domain::NewNotificationChannel {
+                name: format!("ops-slack-{}", Uuid::now_v7()),
+                config: uptimepage::domain::ChannelConfig::Slack(uptimepage::domain::SlackConfig {
+                    webhook_url: "https://hooks.slack.com/services/T/B/ack".into(),
+                    mention: None,
+                }),
+                enabled: true,
+                auto_bind_tags: Vec::new(),
+                acknowledge_button: true,
+                resolve_button,
+            },
+            WriteSource::Ui,
+            10,
+            None,
+        )
+        .await
+        .expect("slack channel")
+        .id
+}
+
+/// A declared incident with no monitor behind it.
+pub async fn declare_incident(
+    incidents: &dyn uptimepage::storage::IncidentOpsStore,
+    org: OrgId,
+    title: &str,
+) -> Uuid {
+    incidents
+        .declare(
+            org,
+            uptimepage::domain::NewManualIncident {
+                title: title.into(),
+                ..Default::default()
+            },
+            uptimepage::storage::Actor::System,
+        )
+        .await
+        .expect("declare incident")
+        .id
+}
+
 /// Turns a channel's Resolve button on or off, the way a save from the form does.
 pub async fn switch_resolve(state: &AppState, org: OrgId, channel: Uuid, on: bool) {
     state

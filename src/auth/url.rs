@@ -2,6 +2,8 @@
 //! URL, the invitation accept/decline links, and the post-OAuth redirect
 //! query string all agree on encoding (`+` for space, `%2F` for `/`, etc.).
 
+use crate::domain::OrgId;
+
 /// Percent-encodes per `application/x-www-form-urlencoded` rules. The byte
 /// stream comes from `url::form_urlencoded::byte_serialize`, so spaces
 /// become `+` (not `%20`) — matches what `Location` headers and GitHub's
@@ -57,6 +59,23 @@ pub fn safe_redirect_target(raw: &str) -> Option<&str> {
     Some(s)
 }
 
+/// The query parameter an operator page link names its org with, so a member
+/// of several opens it in the org it is about.
+pub const ORG_PARAM: &str = "org";
+
+/// `<path>?org=<uuid>`: an operator page path that names its org.
+pub fn org_path(path: &str, org: OrgId) -> String {
+    format!("{path}?{ORG_PARAM}={}", org.0)
+}
+
+/// [`org_path`] on the app's base URL, for a link sent out of the app in an
+/// alert or a mail. `None` when the base URL is unset, so no half-formed link
+/// is sent.
+pub fn org_link(base: &str, path: &str, org: OrgId) -> Option<String> {
+    let base = base.trim_end_matches('/');
+    (!base.is_empty()).then(|| format!("{base}{}", org_path(path, org)))
+}
+
 /// Build a tokenised action link `<base><path>?token=<urlencoded>`. `base` is
 /// the configured public base URL (trailing slash tolerated); `path` is an
 /// absolute path beginning with `/`. Single owner so the magic-link,
@@ -80,6 +99,17 @@ mod tests {
             token_link("https://x.test", "/auth/magic-link/verify", "tok"),
             "https://x.test/auth/magic-link/verify?token=tok"
         );
+    }
+
+    #[test]
+    fn org_link_names_the_org_and_needs_a_base() {
+        let org = OrgId(uuid::Uuid::from_u128(7));
+        assert_eq!(
+            org_link("https://x.test/", "/incidents/1", org).as_deref(),
+            Some("https://x.test/incidents/1?org=00000000-0000-0000-0000-000000000007")
+        );
+        assert_eq!(org_link("", "/incidents/1", org), None);
+        assert_eq!(org_link("/", "/incidents/1", org), None);
     }
 
     #[test]

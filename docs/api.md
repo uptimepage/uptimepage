@@ -752,7 +752,7 @@ unsigned.
   "error_sample": "connection refused",
   "regions_down": ["eu-west", "us-east"],
   "regions_up": ["ap-south"],
-  "url": "https://app.uptimepage.dev/i/0192a1ce-89b1-7c3a-9e21-4b6e2a9d9f10"
+  "url": "https://app.uptimepage.dev/incidents/0192a1ce-89b1-7c3a-9e21-4b6e2a9d9f10?org=0191f0a2-3b4c-7d5e-8f60-1a2b3c4d5e6f"
 }
 ```
 

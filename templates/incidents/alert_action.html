@@ -68,7 +68,7 @@
         </p>
         {% when Phase::Missing %}
         {% endmatch %}
-        <a href="/incidents/{{ id }}"{% if let Some(o) = switch_org %} data-switch-org="{{ o }}"{% endif %}
+        <a href="{{ view }}"{% if let Some(o) = switch_org %} data-switch-org="{{ o }}"{% endif %}
            class="text-sm text-muted underline decoration-dotted hover:text-body">view incident →</a>
         <p data-action-result role="status" aria-live="polite" class="flash-text text-sm"></p>
         {% endif %}

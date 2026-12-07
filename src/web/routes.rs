@@ -59,16 +59,6 @@ pub fn routes(state: AppState) -> Router {
         .route("/incidents/reports", get(views::incidents::reports))
         .route("/incidents/{id}", get(views::incidents::detail))
         .route("/incidents/{id}/edit", get(views::incidents::edit_form))
-        // An alert's Acknowledge and Resolve buttons: GET shows where the
-        // incident stands, so a prefetch takes nothing; the page's own POST acts.
-        .route(
-            "/incidents/{id}/acknowledge",
-            get(views::incidents::acknowledge_page).post(views::incidents::acknowledge),
-        )
-        .route(
-            "/incidents/{id}/resolve",
-            get(views::incidents::resolve_page).post(views::incidents::resolve),
-        )
         .route(
             "/incidents/{id}/postmortem",
             get(views::incidents::postmortem_form),
@@ -435,6 +425,22 @@ pub fn routes(state: AppState) -> Router {
     }
 
     assets::mount_static(r)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            views::org_switch::gate,
+        ))
+        // An alert's Acknowledge and Resolve buttons: GET shows where the
+        // incident stands, so a prefetch takes nothing; the page's own POST
+        // acts. Outside the org gate: these pages read the alert's org
+        // themselves.
+        .route(
+            "/incidents/{id}/acknowledge",
+            get(views::incidents::acknowledge_page).post(views::incidents::acknowledge),
+        )
+        .route(
+            "/incidents/{id}/resolve",
+            get(views::incidents::resolve_page).post(views::incidents::resolve),
+        )
         .fallback(error::not_found)
         // Inside nav_identity, which leaves the session in the extensions.
         .layer(axum::middleware::from_fn_with_state(

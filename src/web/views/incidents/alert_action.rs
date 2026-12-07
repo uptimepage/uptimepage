@@ -14,12 +14,14 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use crate::app::AppState;
-use crate::domain::{AlertAction, OpsIncident, OrgId, UserId};
+use crate::auth::url::org_path;
+use crate::domain::{AlertAction, OpsIncident};
 use crate::notifier::ack_page::{AlertLink, AlertLinkQuery};
-use crate::request::auth::{Session, login_redirect};
+use crate::request::auth::{Session, login_redirect, return_path};
 use crate::storage::{Actor, LifecycleOutcome};
 use crate::templates::filters;
 use crate::web::error::WebResult;
+use crate::web::views::org_switch::is_member;
 
 use super::actors::{AckList, ack_list};
 use super::{fmt_secs, incident_label, members_map, state_label};
@@ -47,7 +49,6 @@ pub struct AlertActionPage {
     pub phase: Phase,
     /// Whether the button resolves rather than acknowledges.
     pub resolving: bool,
-    pub id: String,
     pub label: String,
     pub severity: &'static str,
     pub state_label: &'static str,
@@ -58,6 +59,9 @@ pub struct AlertActionPage {
     pub acks: AckList,
     /// Where the button posts: this page's own link, rebuilt from its parts.
     pub action: String,
+    /// Where "view incident" leads. It names the alert's org when the viewer
+    /// is working in another one, so a new tab lands on the switch page.
+    pub view: String,
     /// The alert's org when the viewer is working in another one: "view
     /// incident" switches there first, on the click rather than on this GET.
     pub switch_org: Option<String>,
@@ -90,22 +94,6 @@ fn phase(
     } else {
         Phase::Confirm
     }
-}
-
-/// Whether the viewer belongs to the alert's org, which need not be the one
-/// they are working in.
-async fn is_member(
-    state: &AppState,
-    session: &Session,
-    user: UserId,
-    org: OrgId,
-) -> WebResult<bool> {
-    // In-memory stores carry no memberships; the injected session is the
-    // test's word, as it is for `CurrentOrg`.
-    let Some(pool) = state.db.as_ref() else {
-        return Ok(session.active_org_id == Some(org));
-    };
-    Ok(crate::storage::orgs::is_active_member(pool, user, org).await?)
 }
 
 /// Whether the channel the alert came through still offers the button.
@@ -145,8 +133,7 @@ async fn show(
     action: AlertAction,
 ) -> WebResult<Response> {
     let Some(user) = session.user_id() else {
-        let back = uri.path_and_query().map_or(uri.path(), |p| p.as_str());
-        return Ok(login_redirect(back).into_response());
+        return Ok(login_redirect(return_path(&uri)).into_response());
     };
     let Some(link) = q.link() else {
         return Ok(missing());
@@ -174,10 +161,11 @@ async fn show(
     };
     let acks = ack_list(&acks.remove(&id).unwrap_or_default(), user, &members);
     let ongoing = inc.state.is_open();
+    let elsewhere = session.active_org_id != Some(org);
+    let detail = format!("/incidents/{id}");
     Ok(AlertActionPage {
         phase: phase(action, &inc, episode, &link, &acks, offered),
         resolving: action == AlertAction::Resolve,
-        id: id.to_string(),
         label: incident_label(inc.title.clone(), inc.target_name.clone()),
         severity: inc.severity.as_db_str(),
         state_label: state_label(inc.state),
@@ -191,7 +179,12 @@ async fn show(
         monitored: inc.target_id.is_some(),
         acks,
         action: link.path(action, id),
-        switch_org: (session.active_org_id != Some(org)).then(|| org.0.to_string()),
+        view: if elsewhere {
+            org_path(&detail, org)
+        } else {
+            detail
+        },
+        switch_org: elsewhere.then(|| org.0.to_string()),
     }
     .into_response())
 }
@@ -271,7 +264,7 @@ async fn take(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::IncidentState;
+    use crate::domain::{IncidentState, OrgId};
 
     fn incident(state: IncidentState) -> OpsIncident {
         let mut inc = super::super::tests::ops(state);
@@ -408,7 +401,6 @@ mod tests {
         AlertActionPage {
             phase,
             resolving: false,
-            id: "7".into(),
             label: "db unreachable".into(),
             severity: "major",
             state_label: "triggered",
@@ -416,6 +408,7 @@ mod tests {
             monitored: true,
             acks: mine(false),
             action: "/incidents/7/acknowledge?org=1&channel=2&episode=0".into(),
+            view: "/incidents/7".into(),
             switch_org: None,
         }
     }
@@ -506,9 +499,11 @@ mod tests {
     fn view_incident_switches_org_only_when_the_alert_is_from_another() {
         assert!(!page(Phase::Stale).contains("data-switch-org"));
         let mut elsewhere = sample(Phase::Stale);
+        elsewhere.view = "/incidents/7?org=org-b".into();
         elsewhere.switch_org = Some("org-b".into());
         let html = render(elsewhere);
         assert!(html.contains(r#"data-switch-org="org-b""#), "{html}");
+        assert!(html.contains(r#"href="/incidents/7?org=org-b""#), "{html}");
         assert!(html.contains("incident_acknowledge"), "script loaded");
     }
 

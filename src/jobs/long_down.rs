@@ -217,12 +217,13 @@ pub async fn mail_pass(pool: &PgPool, cfg: &OwnerMail) -> Result<u64> {
     #[derive(sqlx::FromRow)]
     struct Row {
         id: Uuid,
+        org_id: Uuid,
         name: String,
         org_name: Option<String>,
         recipient: String,
     }
     let rows: Vec<Row> = sqlx::query_as(&format!(
-        "SELECT t.id, t.name, o.name AS org_name, {RECIPIENT} AS recipient \
+        "SELECT t.id, t.org_id, t.name, o.name AS org_name, {RECIPIENT} AS recipient \
            FROM targets t \
            JOIN organizations o ON o.id = t.org_id AND o.deleted_at IS NULL \
            {RECIPIENT_JOINS} \
@@ -245,7 +246,7 @@ pub async fn mail_pass(pool: &PgPool, cfg: &OwnerMail) -> Result<u64> {
             .map(|r| SlowedMonitor {
                 name: r.name.clone(),
                 org_name: r.org_name.clone(),
-                url: cfg.monitor_url(r.id),
+                url: cfg.monitor_url(OrgId(r.org_id), r.id),
             })
             .collect();
         let template = EmailTemplate::MonitorsSlowed {

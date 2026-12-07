@@ -1648,6 +1648,40 @@ async fn page_and_exhaust(
     }
 }
 
+/// The owners' mail about a dead channel opens its settings in the channel's
+/// org, so an owner of several lands in the right one.
+#[tokio::test]
+async fn a_dead_channel_mail_links_its_settings_in_its_own_org() {
+    let channels = Arc::new(InMemoryNotificationChannelStore::new());
+    let cid = failing_channel(&channels).await;
+    let target = target_with_channel(cid);
+    let tid = target.id;
+    let ops = Arc::new(InMemoryIncidentOpsStore::new());
+    let targets = Arc::new(InMemoryTargetStore::from_vec(vec![target]));
+    let cfg = EscalationConfig {
+        channel_failure_limit: 1,
+        ..Default::default()
+    };
+    let max_attempts = cfg.max_attempts;
+    let (eng, mail) = engine_mailing(ops.clone(), targets, channels, cfg);
+
+    page_and_exhaust(&eng, &ops, tid, max_attempts).await;
+    settle().await;
+    let crate::email::EmailTemplate::ChannelFailing { channel_url, .. } = &mail.sent()[0].template
+    else {
+        panic!("wrong template: {:?}", mail.sent()[0].template);
+    };
+    let edit = format!(
+        "https://app.test/settings/notifications/{cid}/edit?org={}",
+        org().0
+    );
+    assert_eq!(
+        channel_url.as_deref(),
+        Some(edit.as_str()),
+        "opens in the channel's org"
+    );
+}
+
 /// A send that lands restarts the run, so the next outage is its own.
 #[tokio::test]
 async fn a_delivery_that_lands_re_arms_the_alert() {

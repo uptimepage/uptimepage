@@ -215,7 +215,7 @@ impl Worker {
             )
             .await?;
         planned.retain_channels(|c| !c.kind.pages_a_person());
-        let notice = self.below_rule_notice(incident, monitor_name.to_string(), &below);
+        let notice = self.below_rule_notice(org, incident, monitor_name.to_string(), &below);
         let told = self
             .send_fan_out(planned, Vec::new(), FanOutKind::BelowRule, &notice)
             .await?
@@ -301,6 +301,7 @@ impl Worker {
             )
             .await?;
         let notice = self.notice(
+            org,
             &incident,
             incident.group.group_name(),
             NotificationReason::MemberDown,

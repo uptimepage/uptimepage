@@ -36,8 +36,8 @@ pub fn bearer_from_headers(headers: &axum::http::HeaderMap) -> Option<&str> {
 }
 
 use axum::extract::{FromRef, FromRequestParts, OptionalFromRequestParts};
-use axum::http::HeaderName;
 use axum::http::request::Parts;
+use axum::http::{HeaderName, Uri};
 use axum::response::{IntoResponse, Redirect, Response};
 use std::convert::Infallible;
 use tower_cookies::Cookies;
@@ -378,6 +378,12 @@ pub(crate) fn login_redirect(next: &str) -> Redirect {
     Redirect::to(&format!("/login?redirect_after={}", url_encode(next)))
 }
 
+/// Where a visitor signs in back to: the path with its query, so a link's
+/// parameters survive the sign-in.
+pub(crate) fn return_path(uri: &Uri) -> &str {
+    uri.path_and_query().map_or(uri.path(), |pq| pq.as_str())
+}
+
 /// Operator-UI gate for the server-rendered HTML pages. Resolves the cookie
 /// [`Session`]; an unauthenticated browser is redirected to `/login` instead
 /// of being served operator data — unlike [`CurrentUser`], whose 401 JSON
@@ -404,7 +410,7 @@ where
         if session.user_id().is_some() {
             Ok(AuthedBrowser)
         } else {
-            Err(login_redirect(parts.uri.path()).into_response())
+            Err(login_redirect(return_path(&parts.uri)).into_response())
         }
     }
 }

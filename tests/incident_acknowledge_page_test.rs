@@ -12,8 +12,7 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uptimepage::domain::NotificationReason;
 use uptimepage::domain::{
-    AlertAction, ChannelConfig, IncidentState, NewManualIncident, NewNotificationChannel,
-    NotificationChannelUpdate, OrgId, SlackConfig, UserId, WriteSource,
+    AlertAction, IncidentState, NotificationChannelUpdate, OrgId, UserId, WriteSource,
 };
 use uptimepage::escalation::IncidentSignal;
 use uptimepage::notifier::ack_page::AlertLink;
@@ -30,34 +29,6 @@ struct Rig {
     channel_id: Uuid,
 }
 
-async fn slack_channel(
-    channels: &dyn NotificationChannelStore,
-    org: OrgId,
-    resolve_button: bool,
-) -> Uuid {
-    channels
-        .create(
-            org,
-            NewNotificationChannel {
-                name: format!("ops-slack-{}", Uuid::now_v7()),
-                config: ChannelConfig::Slack(SlackConfig {
-                    webhook_url: "https://hooks.slack.com/services/T/B/ack".into(),
-                    mention: None,
-                }),
-                enabled: true,
-                auto_bind_tags: Vec::new(),
-                acknowledge_button: true,
-                resolve_button,
-            },
-            WriteSource::Ui,
-            10,
-            None,
-        )
-        .await
-        .expect("slack channel")
-        .id
-}
-
 async fn rig() -> Rig {
     rig_with(common::build_test_app_state(|_| {})).await
 }
@@ -66,19 +37,9 @@ async fn rig_with(state: uptimepage::app::AppState) -> Rig {
     let ops = state.incident_ops_store.clone();
     let org = common::test_org_id();
     let user = UserId(Uuid::now_v7());
-    let incident = ops
-        .declare(
-            org,
-            NewManualIncident {
-                title: "db unreachable".into(),
-                ..Default::default()
-            },
-            Actor::System,
-        )
-        .await
-        .expect("declare incident");
+    let incident_id = common::declare_incident(ops.as_ref(), org, "db unreachable").await;
     let channels = state.notification_channel_store.clone();
-    let channel_id = slack_channel(channels.as_ref(), org, true).await;
+    let channel_id = common::slack_alert_channel(channels.as_ref(), org, true).await;
     Rig {
         app: common::with_session(
             uptimepage::build_app_router(state, CancellationToken::new()),
@@ -90,7 +51,7 @@ async fn rig_with(state: uptimepage::app::AppState) -> Rig {
         channels,
         org,
         user,
-        incident_id: incident.id,
+        incident_id,
         channel_id,
     }
 }
@@ -303,7 +264,8 @@ async fn a_channel_that_stopped_offering_the_button_withdraws_its_alerts() {
 #[tokio::test]
 async fn a_channel_from_another_org_offers_no_button() {
     let rig = rig().await;
-    let theirs = slack_channel(rig.channels.as_ref(), OrgId(Uuid::now_v7()), true).await;
+    let theirs =
+        common::slack_alert_channel(rig.channels.as_ref(), OrgId(Uuid::now_v7()), true).await;
     let page = AlertLink {
         org: rig.org,
         channel: theirs,
@@ -537,7 +499,7 @@ async fn an_alert_from_before_a_reopen_cannot_resolve_the_outage_that_followed()
 #[tokio::test]
 async fn resolve_is_off_until_the_channel_turns_it_on() {
     let rig = rig().await;
-    let channel = slack_channel(rig.channels.as_ref(), rig.org, false).await;
+    let channel = common::slack_alert_channel(rig.channels.as_ref(), rig.org, false).await;
     let page = AlertLink {
         org: rig.org,
         channel,
@@ -620,36 +582,6 @@ async fn another_orgs_incident_cannot_be_resolved() {
     assert_eq!(rig.state().await, IncidentState::Triggered);
 }
 
-async fn insert_org(pool: &sqlx::PgPool) -> OrgId {
-    let (id,): (Uuid,) = sqlx::query_as(
-        "WITH a AS (INSERT INTO accounts DEFAULT VALUES RETURNING id) \
-         INSERT INTO organizations (slug, name, account_id) \
-         SELECT $1, 'Other Org', a.id FROM a RETURNING id",
-    )
-    .bind(common::unique_slug("ack"))
-    .fetch_one(pool)
-    .await
-    .expect("insert org");
-    OrgId(id)
-}
-
-async fn join(pool: &sqlx::PgPool, user: UserId, org: OrgId) {
-    sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'member')")
-        .bind(user.0)
-        .bind(org.0)
-        .execute(pool)
-        .await
-        .expect("membership");
-}
-
-async fn active_org(pool: &sqlx::PgPool, hash: &str) -> Option<Uuid> {
-    sqlx::query_scalar("SELECT active_org_id FROM sessions WHERE id_hash = $1")
-        .bind(hash)
-        .fetch_one(pool)
-        .await
-        .expect("session row")
-}
-
 /// A member of several orgs acts in the one the alert is about without being
 /// moved there: opening the page changes nothing, and "view incident" offers
 /// the switch. An org they do not belong to reads as not found.
@@ -660,35 +592,21 @@ async fn an_alert_from_another_of_the_members_orgs_acts_there_pg() {
         return;
     };
     let (app, home, state) = common::build_test_app_with_pg_state(pool.clone(), |_| {}).await;
-    let alerted = insert_org(&pool).await;
-    let stranger = insert_org(&pool).await;
+    let alerted = common::insert_org(&pool, "Other Org").await;
+    let stranger = common::insert_org(&pool, "Other Org").await;
     let user = common::make_user(&pool, "ackpage").await;
-    join(&pool, user, home).await;
-    join(&pool, user, alerted).await;
+    common::join_as_member(&pool, user, home).await;
+    common::join_as_member(&pool, user, alerted).await;
     let hash = format!("ack-page-{}", Uuid::now_v7());
     common::seed_session(&pool, &hash, user, Some(home)).await;
     let app = common::with_session(app, user, Some(home), Some(&hash));
-    let declare = |org| {
-        let ops = state.incident_ops_store.clone();
-        async move {
-            ops.declare(
-                org,
-                NewManualIncident {
-                    title: "db unreachable".into(),
-                    ..Default::default()
-                },
-                Actor::System,
-            )
-            .await
-            .expect("declare")
-            .id
-        }
-    };
+    let declare =
+        |org| common::declare_incident(state.incident_ops_store.as_ref(), org, "db unreachable");
     let channels = state.notification_channel_store.clone();
     let rig = Rig {
         app: app.clone(),
         ops: state.incident_ops_store.clone(),
-        channel_id: slack_channel(channels.as_ref(), alerted, true).await,
+        channel_id: common::slack_alert_channel(channels.as_ref(), alerted, true).await,
         channels,
         org: alerted,
         user,
@@ -712,7 +630,7 @@ async fn an_alert_from_another_of_the_members_orgs_acts_there_pg() {
         .unwrap()
         .unwrap();
     assert_eq!(taken.acknowledged_by, Some(user));
-    assert_eq!(active_org(&pool, &hash).await, Some(home.0));
+    assert_eq!(common::session_active_org(&pool, &hash).await, Some(home.0));
 
     let theirs = Rig {
         org: stranger,
@@ -723,6 +641,6 @@ async fn an_alert_from_another_of_the_members_orgs_acts_there_pg() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = theirs.send(&app, "POST", &theirs.page(0)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(active_org(&pool, &hash).await, Some(home.0));
+    assert_eq!(common::session_active_org(&pool, &hash).await, Some(home.0));
     assert_eq!(theirs.state().await, IncidentState::Triggered);
 }

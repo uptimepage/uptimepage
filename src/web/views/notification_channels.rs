@@ -16,6 +16,7 @@
 use askama::Template;
 use askama_web::WebTemplate;
 use axum::extract::{Path, State};
+use axum::http::Uri;
 use axum::response::{IntoResponse, Response};
 use uuid::Uuid;
 
@@ -27,6 +28,7 @@ use crate::domain::{
 use crate::error::AppError;
 use crate::error::codes;
 use crate::request::CurrentOrg;
+use crate::request::auth::return_path;
 use crate::storage::NotificationChannelStore;
 use crate::storage::traits::TargetFilter;
 use crate::templates::filters;
@@ -498,8 +500,9 @@ pub async fn edit_form(
     State(state): State<AppState>,
     org: Result<CurrentOrg, AppError>,
     Path(id): Path<Uuid>,
+    uri: Uri,
 ) -> WebResult<Response> {
-    let org = match resolve_org(org, &format!("/settings/notifications/{id}/edit")) {
+    let org = match resolve_org(org, return_path(&uri)) {
         Ok(o) => o,
         Err(resp) => return Ok(*resp),
     };

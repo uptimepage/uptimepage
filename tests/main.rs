@@ -108,6 +108,7 @@ mod on_call_test;
 mod openapi_test;
 mod operator_incidents_test;
 mod operator_maintenance_test;
+mod org_link_test;
 mod org_match_triggers_test;
 mod orgs_api_test;
 mod orgs_storage_test;

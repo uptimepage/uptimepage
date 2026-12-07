@@ -179,7 +179,7 @@ blurb = "The /api/v1 surface: monitors, incidents, channels, status pages, and t
 section = "reference"
 scope = "everyone"
 created = 2026-07-22
-lastmod = 2026-12-06
+lastmod = 2026-12-07
 
 [[page]]
 slug = "terraform"

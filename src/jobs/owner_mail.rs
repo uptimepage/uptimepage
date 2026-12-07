@@ -3,6 +3,8 @@
 
 use uuid::Uuid;
 
+use crate::auth::url::org_link;
+use crate::domain::OrgId;
 use crate::email::{EmailAddress, EmailTemplate, TransactionalEmail};
 use crate::notifier::EmailDelivery;
 
@@ -34,9 +36,8 @@ pub struct OwnerMail {
 }
 
 impl OwnerMail {
-    pub(crate) fn monitor_url(&self, target_id: Uuid) -> Option<String> {
-        let base = self.public_base_url.trim_end_matches('/');
-        (!base.is_empty()).then(|| format!("{base}/targets/{target_id}"))
+    pub(crate) fn monitor_url(&self, org: OrgId, target_id: Uuid) -> Option<String> {
+        org_link(&self.public_base_url, &format!("/targets/{target_id}"), org)
     }
 
     pub(crate) fn to(&self, recipient: &str, template: EmailTemplate) -> TransactionalEmail {

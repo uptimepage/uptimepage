@@ -3,37 +3,12 @@
 // now stands.
 // When the alert belongs to another of the viewer's orgs, "view incident"
 // switches to it on the click, never on opening the page.
+import { fail, headers, switchOrgOnClick } from "./_switch_org.js";
+
 (function () {
     "use strict";
 
-    const headers = { "X-Requested-With": "uptimepage" };
-    const result = document.querySelector("[data-action-result]");
-
-    function fail(message) {
-        result.textContent = message;
-        result.classList.add("flash-text--bad");
-    }
-
-    const view = document.querySelector("[data-switch-org]");
-    if (view) {
-        view.addEventListener("click", async function (ev) {
-            ev.preventDefault();
-            try {
-                const r = await fetch("/api/v1/me/active-org", {
-                    method: "POST",
-                    headers: { ...headers, "Content-Type": "application/json" },
-                    body: JSON.stringify({ org_id: view.dataset.switchOrg }),
-                });
-                if (r.status === 204) {
-                    window.location.href = view.href;
-                    return;
-                }
-                fail("Could not open it in that organization: HTTP " + r.status);
-            } catch (err) {
-                fail("Could not open it in that organization: " + err.message);
-            }
-        });
-    }
+    switchOrgOnClick();
 
     const holder = document.querySelector("[data-alert-action]");
     if (!holder) return;

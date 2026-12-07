@@ -4,6 +4,7 @@
 use serde::Deserialize;
 use uuid::Uuid;
 
+use crate::auth::url::ORG_PARAM;
 use crate::domain::{AlertAction, OrgId};
 
 /// The org rides along so a member of several lands in the one the alert is
@@ -20,7 +21,7 @@ pub struct AlertLink {
 impl AlertLink {
     pub fn path(&self, action: AlertAction, incident_id: Uuid) -> String {
         format!(
-            "/incidents/{incident_id}/{}?org={}&channel={}&episode={}",
+            "/incidents/{incident_id}/{}?{ORG_PARAM}={}&channel={}&episode={}",
             action.as_path(),
             self.org.0,
             self.channel,

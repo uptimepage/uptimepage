@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::domain::OrgId;
 use crate::email::{EmailError, EmailTemplate, SendClass};
 use crate::jobs::owner_mail::{OwnerMail, RECIPIENT, RECIPIENT_JOINS, StampFailures};
 
@@ -89,7 +90,7 @@ async fn send_one(c: &Candidate, cfg: &OwnerMail) -> Result<(), EmailError> {
     let template = EmailTemplate::HeartbeatNeverPinged {
         monitor_name: c.monitor_name.clone(),
         waiting_secs: (Utc::now() - c.created_at).num_seconds().max(0),
-        monitor_url: cfg.monitor_url(c.target_id),
+        monitor_url: cfg.monitor_url(OrgId(c.org_id), c.target_id),
         docs_url: cfg.docs_url.clone(),
         org_name: c.org_name.clone(),
     };

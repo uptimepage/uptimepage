@@ -66,6 +66,25 @@ async fn an_alert_mail_links_the_resolve_page_only_once_the_channel_switches_it_
     assert!(!resolved.contains("/resolve"), "{resolved}");
 }
 
+/// The alert's own link names the incident's org, so a member of several opens
+/// it there.
+#[tokio::test]
+async fn an_alert_links_the_incident_in_its_own_org() {
+    let channels = Arc::new(InMemoryNotificationChannelStore::new());
+    let cid = verified_mail_channel(&channels, true).await;
+    let target = target_with_channel(cid);
+    let ops = Arc::new(InMemoryIncidentOpsStore::new());
+    let id = seed_incident(&ops, Some(target.id));
+    let targets = Arc::new(InMemoryTargetStore::from_vec(vec![target]));
+    let (eng, mail) = engine_mailing(ops, targets, channels, EscalationConfig::default());
+    eng.page(org(), id, NotificationReason::Opened)
+        .await
+        .unwrap();
+    let text = mail.sent()[0].template.render("Uptimepage").text_body;
+    let link = format!("\nhttps://app.test/incidents/{id}?org={}\n", org().0);
+    assert!(text.contains(&link), "{text}");
+}
+
 /// Every kind that offers a control gets one only while its switch is on,
 /// the bearer ones included: an ntfy link or a bot button lets anyone reading
 /// the room take the incident. Resolve has a switch of its own, off by default,
