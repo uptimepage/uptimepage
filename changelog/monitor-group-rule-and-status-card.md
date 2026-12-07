@@ -1,5 +1,5 @@
 +++
-title = "A rule for when a monitor group is down, and one status card per group"
+title = "A rule for when a monitor group is down, and one card per group"
 date = "2026-12-06"
 summary = "A monitor group can be down only when all, or at least N, of its members fail. A status page can show the group as one card."
 +++
