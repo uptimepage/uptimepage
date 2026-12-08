@@ -14,7 +14,8 @@ use super::result::CheckStatus;
 use super::user::UserId;
 
 /// How often the incident writer scans check results: a failure confirmed just
-/// after a scan opens its incident up to this much later.
+/// after a scan opens its incident up to this much later. Fixed, because the
+/// below-rule notice's grace is built from it.
 pub const INCIDENT_SCAN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// A contiguous period during which a target was `down` or `error`. Two

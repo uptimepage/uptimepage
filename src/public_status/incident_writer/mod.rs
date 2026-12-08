@@ -164,9 +164,6 @@ pub struct NewOpenIncident {
 
 #[derive(Debug, Clone)]
 pub struct IncidentWriterConfig {
-    /// Scan cadence. Must stay below `lookback` or consecutive scans leave a
-    /// blind gap; set at the fastest check interval so detection isn't tick-bound.
-    pub tick_interval: Duration,
     /// Floor for the per-target lookback window (it grows with each target's
     /// interval; see `lookback_for`) so fast monitors still carry enough history.
     pub lookback: ChronoDuration,
@@ -194,7 +191,6 @@ pub struct IncidentWriterConfig {
 impl Default for IncidentWriterConfig {
     fn default() -> Self {
         Self {
-            tick_interval: INCIDENT_SCAN_INTERVAL,
             lookback: ChronoDuration::minutes(10),
             flap_threshold: 2,
             max_results_per_tick: 1_000,
@@ -229,8 +225,8 @@ impl IncidentWriter {
     ) -> Self {
         debug_assert!(
             cfg.lookback
-                > ChronoDuration::from_std(cfg.tick_interval).unwrap_or(ChronoDuration::MAX),
-            "lookback must exceed tick_interval or scans leave a blind gap"
+                > ChronoDuration::from_std(INCIDENT_SCAN_INTERVAL).unwrap_or(ChronoDuration::MAX),
+            "lookback must exceed the scan interval or scans leave a blind gap"
         );
         Self {
             targets,
@@ -272,7 +268,7 @@ impl IncidentWriter {
     /// Drives the writer until `shutdown` fires. Errors during a tick are
     /// logged but never abort the loop — the next tick retries from scratch.
     pub async fn run(&self, shutdown: CancellationToken) {
-        let mut ticker = interval(self.cfg.tick_interval);
+        let mut ticker = interval(INCIDENT_SCAN_INTERVAL);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         // First tick fires immediately; useful so unit tests don't have to
         // sleep through the interval to observe one cycle.

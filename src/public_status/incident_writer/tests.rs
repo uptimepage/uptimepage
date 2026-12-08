@@ -1873,7 +1873,6 @@ fn writer(
     incidents: Arc<InMemoryIncidentStore>,
 ) -> IncidentWriter {
     let cfg = IncidentWriterConfig {
-        tick_interval: StdDuration::from_secs(1),
         lookback: ChronoDuration::days(1),
         flap_threshold: 2,
         max_results_per_tick: 10_000,
@@ -1896,7 +1895,6 @@ fn writer_with_lookback(
     lookback: ChronoDuration,
 ) -> IncidentWriter {
     let cfg = IncidentWriterConfig {
-        tick_interval: StdDuration::from_secs(1),
         lookback,
         flap_threshold: 2,
         max_results_per_tick: 10_000,

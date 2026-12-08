@@ -39,7 +39,7 @@ blurb = "How checks are scheduled, executed, batched, and stored across Postgres
 section = "start"
 scope = "everyone"
 created = 2026-07-22
-lastmod = 2026-11-16
+lastmod = 2026-12-08
 
 [[page]]
 slug = "ui"
