@@ -8,12 +8,13 @@ use crate::domain::{
     NotificationStatus, OpsIncident, OrgId, Subject, Target, TargetAlerts, next_step, wait_after,
 };
 use crate::error::Result;
+use crate::notifier::card::flap_note;
 use crate::storage::{Actor, Arming, Attach, ClosingNotice, DueIncident, FanOutKind, OwedPage};
 
 use super::rules::{
     DAMPED_TRANSPORT, Damper, FlapState, MAINTENANCE_TRANSPORT, RELEASED_TRANSPORT,
-    UNREACHABLE_TRANSPORT, channel_targets, flap_note, flap_state, noticed_channels,
-    open_episode_active, opening_reason, resolvable_channels,
+    UNREACHABLE_TRANSPORT, channel_targets, flap_state, noticed_channels, open_episode_active,
+    opening_reason, resolvable_channels,
 };
 use super::sweep::{Planned, empty_rung_event};
 

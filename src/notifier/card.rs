@@ -6,6 +6,7 @@
 
 use chrono::{DateTime, Utc};
 
+use crate::config::EscalationConfig;
 use crate::domain::{
     GROUP_DELETED_MESSAGE, IncidentOrigin, IncidentSeverity, MONITOR_DELETED_MESSAGE,
     NotificationReason,
@@ -29,6 +30,17 @@ pub const MAX_TITLE_CHARS: usize = 200;
 /// URL is operator config, so an acknowledge or resolve link past it is dropped rather
 /// than costing the message.
 pub const MAX_ACK_LINK_CHARS: usize = 512;
+
+/// What the alert that starts damping a flapping monitor tells the
+/// recipient, so alerts going quiet is never a surprise.
+pub(crate) fn flap_note(cfg: &EscalationConfig) -> String {
+    format!(
+        "Flapping: {} failures in {}m, further alerts held unless an outage lasts {}m.",
+        cfg.flap_max_opens,
+        cfg.flap_window_secs.div_ceil(60),
+        cfg.flap_hold_secs.div_ceil(60),
+    )
+}
 
 /// How loud the card should look. Each transport maps this to what it has:
 /// an emoji, a colour bar, a themed text block.

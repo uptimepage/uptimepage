@@ -392,9 +392,7 @@ mod tests {
         );
         n.url = Some(link.clone());
         n.source = Some("s".repeat(500));
-        let note = crate::escalation::engine::rules::flap_note(
-            &crate::config::EscalationConfig::default(),
-        );
+        let note = crate::notifier::card::flap_note(&crate::config::EscalationConfig::default());
         n.note = Some(note.clone());
         (n, link, note)
     }
