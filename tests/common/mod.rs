@@ -446,17 +446,13 @@ pub const FIXTURE_MAX_ORGS: i32 = 25;
 /// plan allows one org, so any test that wants several for one user says so
 /// here rather than depending on a plan's number.
 pub async fn allow_orgs(pool: &PgPool, user: uptimepage::domain::UserId, max_orgs: i32) {
+    let account = owner_account(pool, user).await;
     sqlx::query(
-        "WITH a AS ( \
-             INSERT INTO accounts (owner_user_id) VALUES ($1) \
-             ON CONFLICT (owner_user_id) WHERE owner_user_id IS NOT NULL \
-             DO UPDATE SET owner_user_id = EXCLUDED.owner_user_id \
-             RETURNING id) \
-         INSERT INTO plan_overrides (account_id, override_json, reason) \
-         SELECT a.id, jsonb_build_object('max_orgs', $2::int), 'test fixture' FROM a \
+        "INSERT INTO plan_overrides (account_id, override_json, reason) \
+         VALUES ($1, jsonb_build_object('max_orgs', $2::int), 'test fixture') \
          ON CONFLICT (account_id) DO UPDATE SET override_json = EXCLUDED.override_json",
     )
-    .bind(user.0)
+    .bind(account.0)
     .bind(max_orgs)
     .execute(pool)
     .await

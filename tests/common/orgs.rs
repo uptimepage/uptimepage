@@ -27,16 +27,27 @@ pub async fn insert_org_in(pool: &PgPool, account: AccountId, name: &str) -> Org
 
 /// `owner`'s account, opened if they have none, now on `plan`.
 pub async fn account_on_plan(pool: &PgPool, owner: UserId, plan: &str) -> AccountId {
+    let account = owner_account(pool, owner).await;
+    sqlx::query("UPDATE accounts SET plan_id = $2 WHERE id = $1")
+        .bind(account.0)
+        .bind(plan)
+        .execute(pool)
+        .await
+        .expect("account on plan");
+    account
+}
+
+/// `owner`'s account, opened if they have none.
+pub async fn owner_account(pool: &PgPool, owner: UserId) -> AccountId {
     let id = sqlx::query_scalar(
-        "INSERT INTO accounts (owner_user_id, plan_id) VALUES ($1, $2) \
+        "INSERT INTO accounts (owner_user_id) VALUES ($1) \
          ON CONFLICT (owner_user_id) WHERE owner_user_id IS NOT NULL \
-         DO UPDATE SET plan_id = excluded.plan_id RETURNING id",
+         DO UPDATE SET owner_user_id = EXCLUDED.owner_user_id RETURNING id",
     )
     .bind(owner.0)
-    .bind(plan)
     .fetch_one(pool)
     .await
-    .expect("account on plan");
+    .expect("owner account");
     AccountId(id)
 }
 
