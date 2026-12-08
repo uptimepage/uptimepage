@@ -1,9 +1,8 @@
-//! SQL fragments for a query that aliases a status page `sp`, and the
-//! [`PageRow`] they select.
+//! SQL fragments for status page queries, and the [`PageRow`] they select.
 
 use uuid::Uuid;
 
-use crate::storage::subscriber_notices::EMAIL;
+use crate::domain::SubscriberChannel;
 
 /// A literal, so `page_served!` can build on it with `concat!`.
 macro_rules! page_not_held {
@@ -68,7 +67,29 @@ pub(crate) fn page_has_email_subscriber() -> String {
     format!(
         "EXISTS (SELECT 1 FROM status_page_subscribers b \
                  WHERE b.status_page_id = sp.id AND b.org_id = sp.org_id \
-                   AND b.channel = '{EMAIL}' AND b.verified_at IS NOT NULL)"
+                   AND b.channel = '{email}' AND b.verified_at IS NOT NULL)",
+        email = SubscriberChannel::Email.as_db_str(),
+    )
+}
+
+/// The name a page gives a monitor in public, for a query that aliases the
+/// page row `row` and its monitor `target`: the row's own, or its section's
+/// heading when the section hides its members. NULL when either is missing.
+pub(crate) fn public_name_sql(row: &str, target: &str) -> String {
+    public_name_under_sql(row, target, &format!("{target}.group_id"))
+}
+
+/// [`public_name_sql`] for a monitor shown under `group`, an expression, which
+/// a monitor that has just left its group is no longer in.
+pub(crate) fn public_name_under_sql(row: &str, target: &str, group: &str) -> String {
+    format!(
+        "COALESCE((SELECT COALESCE(hs.heading, hg.name) \
+                   FROM status_page_sections hs \
+                   JOIN monitor_groups hg ON hg.id = hs.group_id AND hg.org_id = hs.org_id \
+                   WHERE hs.status_page_id = {row}.status_page_id \
+                     AND hs.org_id = {target}.org_id AND hs.group_id = {group} \
+                     AND hs.member_display = 'hidden'), \
+                  NULLIF({row}.public_name, ''), {target}.name)"
     )
 }
 

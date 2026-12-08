@@ -13,6 +13,10 @@ use super::public::{
 use super::result::CheckStatus;
 use super::user::UserId;
 
+/// How often the incident writer scans check results: a failure confirmed just
+/// after a scan opens its incident up to this much later.
+pub const INCIDENT_SCAN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// A contiguous period during which a target was `down` or `error`. Two
 /// consecutive bad checks separated by one `up` count as separate incidents.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

@@ -33,8 +33,8 @@ use crate::error::Result;
 use crate::i18n::Tr;
 use crate::security::Cipher;
 use crate::storage::capability_token;
+use crate::storage::group_incidents::decode_rule;
 use crate::storage::maintenance::{started_sql, window_spans_sql};
-use crate::storage::monitor_groups::decode_rule;
 use crate::storage::status_pages::{COMPONENT_ORDER, SECTION_JOIN};
 
 use super::cache::{HistoryMarker, MarkerKind, PageSettings};

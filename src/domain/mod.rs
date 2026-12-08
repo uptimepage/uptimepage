@@ -82,11 +82,11 @@ pub use escalation_policy::{
 pub use group_choice::{GroupChoice, normalize_group_name};
 pub use heartbeat::{CadenceAdvice, HeartbeatPingRecord, ObservedCadence, Ping, PingSignal};
 pub use incident::{
-    ActionItem, AlertSourceLink, GROUP_DELETED_MESSAGE, GeneratedUpdate, Incident,
-    IncidentAcknowledgement, IncidentAlertLink, IncidentAlertSourceRef, IncidentAlertState,
-    IncidentEvent, IncidentEventKind, IncidentGroupLink, IncidentGroupRef, IncidentMetrics,
-    IncidentNarrationUpdate, IncidentNotification, IncidentOrigin, IncidentPostmortem,
-    IncidentState, IncidentTransition, IncidentUrgency, IncidentVisibility,
+    ActionItem, AlertSourceLink, GROUP_DELETED_MESSAGE, GeneratedUpdate, INCIDENT_SCAN_INTERVAL,
+    Incident, IncidentAcknowledgement, IncidentAlertLink, IncidentAlertSourceRef,
+    IncidentAlertState, IncidentEvent, IncidentEventKind, IncidentGroupLink, IncidentGroupRef,
+    IncidentMetrics, IncidentNarrationUpdate, IncidentNotification, IncidentOrigin,
+    IncidentPostmortem, IncidentState, IncidentTransition, IncidentUrgency, IncidentVisibility,
     MONITOR_DELETED_MESSAGE, MetricBucket, MonitorIncidentCount, NewIncidentNotification,
     NewIncidentUpdate, NewManualIncident, NotificationOutcome, NotificationReason,
     NotificationStatus, OpsIncident, PostmortemUpsert, TransitionError, coalesce_incidents,

@@ -35,7 +35,9 @@ use tokio::time::{MissedTickBehavior, interval};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::domain::{CheckOutcome, CheckStatus, NotificationReason, OrgId, Recovered, Target};
+use crate::domain::{
+    CheckOutcome, CheckStatus, INCIDENT_SCAN_INTERVAL, NotificationReason, OrgId, Recovered, Target,
+};
 use crate::error::Result;
 use crate::escalation::IncidentSignal;
 use crate::storage::RecentOutcomes;
@@ -160,10 +162,6 @@ pub struct NewOpenIncident {
     pub regions_up: Vec<String>,
 }
 
-/// How often the writer scans check results: a failure confirmed just after a
-/// scan opens its incident up to this much later.
-pub const SCAN_INTERVAL: Duration = Duration::from_secs(30);
-
 #[derive(Debug, Clone)]
 pub struct IncidentWriterConfig {
     /// Scan cadence. Must stay below `lookback` or consecutive scans leave a
@@ -196,7 +194,7 @@ pub struct IncidentWriterConfig {
 impl Default for IncidentWriterConfig {
     fn default() -> Self {
         Self {
-            tick_interval: SCAN_INTERVAL,
+            tick_interval: INCIDENT_SCAN_INTERVAL,
             lookback: ChronoDuration::minutes(10),
             flap_threshold: 2,
             max_results_per_tick: 1_000,

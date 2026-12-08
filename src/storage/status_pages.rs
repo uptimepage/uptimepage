@@ -222,27 +222,6 @@ pub(crate) const SECTION_JOIN: &str = "LEFT JOIN status_page_sections sec \
      ON sec.status_page_id = spc.status_page_id AND sec.org_id = spc.org_id \
      AND sec.group_id = t.group_id";
 
-/// The name a page gives a monitor in public, for a query that aliases the
-/// page row `row` and its monitor `target`: the row's own, or its section's
-/// heading when the section hides its members. NULL when either is missing.
-pub(crate) fn public_name_sql(row: &str, target: &str) -> String {
-    public_name_under_sql(row, target, &format!("{target}.group_id"))
-}
-
-/// [`public_name_sql`] for a monitor shown under `group`, an expression, which
-/// a monitor that has just left its group is no longer in.
-pub(crate) fn public_name_under_sql(row: &str, target: &str, group: &str) -> String {
-    format!(
-        "COALESCE((SELECT COALESCE(hs.heading, hg.name) \
-                   FROM status_page_sections hs \
-                   JOIN monitor_groups hg ON hg.id = hs.group_id AND hg.org_id = hs.org_id \
-                   WHERE hs.status_page_id = {row}.status_page_id \
-                     AND hs.org_id = {target}.org_id AND hs.group_id = {group} \
-                     AND hs.member_display = 'hidden'), \
-                  NULLIF({row}.public_name, ''), {target}.name)"
-    )
-}
-
 /// Whether the page row `row` is in a section that hides its members, which
 /// takes it off the page as a component of its own.
 pub(crate) fn hidden_row_sql(row: &str) -> String {

@@ -432,7 +432,7 @@ impl MaintenanceStore for PgMaintenanceStore {
                    {keep}"#,
                 started = started_sql("mw.", "now()"),
                 keep = keep_started_windows_sql("leaving", "$2", Some("$1")),
-                public_name = crate::storage::status_pages::public_name_sql("c", "t"),
+                public_name = crate::storage::page_sql::public_name_sql("c", "t"),
             ))
             .bind(id)
             .bind(org.0)

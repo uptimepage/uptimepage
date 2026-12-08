@@ -152,7 +152,7 @@ pub async fn candidates(conn: &mut sqlx::PgConnection) -> Result<Vec<CandidateRo
         ),
         page = page_row_columns(),
         told = crate::storage::incidents::ever_public_sql("i", "i.org_id"),
-        public_name = crate::storage::status_pages::public_name_sql("c", "t"),
+        public_name = crate::storage::page_sql::public_name_sql("c", "t"),
     );
     let sql = format!(
         "{select}

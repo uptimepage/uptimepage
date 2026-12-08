@@ -636,7 +636,7 @@ async fn close_incidents_of_deleted_targets(
            SELECT count(*) FROM closed"#,
         ever_public = crate::storage::incidents::ever_public_sql("o", "$2"),
         keep_windows = crate::storage::maintenance::keep_started_windows_sql("leaving", "$2", None),
-        public_name = crate::storage::status_pages::public_name_sql("c", "t"),
+        public_name = crate::storage::page_sql::public_name_sql("c", "t"),
     ))
     .bind(ids)
     .bind(org.0)

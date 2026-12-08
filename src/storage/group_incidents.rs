@@ -9,18 +9,18 @@
 //! and no close can slip past each other. A path that locks more than one
 //! member holds the group row first.
 
+use anyhow::anyhow;
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::domain::{
-    GroupRule, GroupStanding, GroupTally, IncidentEventKind, MemberCounts, NotificationReason,
-    OrgId,
+    DownRule, GroupRule, GroupStanding, GroupTally, IncidentEventKind, MemberCounts,
+    NotificationReason, OrgId,
 };
-use crate::error::Result;
+use crate::error::{AppError, Result};
 use crate::storage::db;
 use crate::storage::locks::{advisory_xact_lock, incident_lock_key};
-use crate::storage::monitor_groups::decode_rule;
 
 /// What a member incident's route step did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +135,17 @@ pub(crate) async fn lock_incident(
     .await
     .map_err(db("lock incident"))?;
     Ok(open == Some(true))
+}
+
+/// A rule this build cannot read is an error, never the default: read as
+/// "any member", a group set to wait for all of them would page on the first.
+pub(crate) fn decode_rule(down_rule: &str, down_count: i32) -> Result<GroupRule> {
+    let rule = DownRule::from_db_str(down_rule)
+        .ok_or_else(|| AppError::Other(anyhow!("unknown group rule {down_rule:?}")))?;
+    Ok(GroupRule {
+        rule,
+        count: down_count.max(1) as u32,
+    })
 }
 
 /// Takes the group row and reads its rule. `None` when the group is gone.

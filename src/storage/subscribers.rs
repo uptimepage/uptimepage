@@ -520,7 +520,7 @@ pub async fn pending_update_notices(
          ORDER BY u.posted_at
          LIMIT $1",
         page = page_row_columns(),
-        public_name = crate::storage::status_pages::public_name_sql("c", "t"),
+        public_name = crate::storage::page_sql::public_name_sql("c", "t"),
     );
     let rows = sqlx::query_as::<_, UpdateNoticeRow>(&sql)
         .bind(limit)

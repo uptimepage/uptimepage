@@ -26,7 +26,9 @@ use crate::storage::channel_bindings::{
     set_bindings,
 };
 use crate::storage::db;
-use crate::storage::group_incidents::{lock_group, lock_incident, retire_unsent_notices};
+use crate::storage::group_incidents::{
+    decode_rule, lock_group, lock_incident, retire_unsent_notices,
+};
 use crate::storage::incident_ops::may_page_predicate;
 use crate::storage::locks::{account_lock_key, advisory_xact_lock, incident_lock_key};
 use crate::storage::orgs::record_audit_tx;
@@ -82,17 +84,6 @@ impl GroupRow {
             updated_by: self.updated_by.map(UserId),
         })
     }
-}
-
-/// A rule this build cannot read is an error, never the default: read as
-/// "any member", a group set to wait for all of them would page on the first.
-pub(crate) fn decode_rule(down_rule: &str, down_count: i32) -> Result<GroupRule> {
-    let rule = DownRule::from_db_str(down_rule)
-        .ok_or_else(|| AppError::Other(anyhow!("unknown group rule {down_rule:?}")))?;
-    Ok(GroupRule {
-        rule,
-        count: down_count.max(1) as u32,
-    })
 }
 
 /// Whether the group aliased `group` goes by the default rule.

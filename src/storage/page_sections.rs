@@ -347,7 +347,7 @@ pub(crate) async fn delete_rows(
         keep_windows = crate::storage::maintenance::keep_started_windows_sql("leaving", "$3", None),
         ever_public = crate::storage::incidents::ever_public_sql("i", "$3"),
         kept_days = crate::storage::maintenance::PAGE_HISTORY_DAYS,
-        public_name = crate::storage::status_pages::public_name_under_sql(
+        public_name = crate::storage::page_sql::public_name_under_sql(
             "r",
             "t",
             "COALESCE(r.left_group, t.group_id)"

@@ -1,7 +1,8 @@
 use uuid::Uuid;
 
 use crate::domain::{
-    IncidentEventKind, IncidentOrigin, NotificationReason, OpsIncident, OrgId, Subject,
+    INCIDENT_SCAN_INTERVAL, IncidentEventKind, IncidentOrigin, NotificationReason, OpsIncident,
+    OrgId, Subject,
 };
 use crate::error::Result;
 use crate::storage::notification_channels::paging_channel_ids;
@@ -127,8 +128,8 @@ impl Worker {
     /// no notice before it.
     pub(super) async fn tell_below_rule_due(&self) {
         let limit = self.cfg.max_pages_per_tick.max(1) as usize;
-        let grace = self.cfg.tick_interval_secs.max(1) as i64
-            + crate::public_status::incident_writer::SCAN_INTERVAL.as_secs() as i64;
+        let grace =
+            self.cfg.tick_interval_secs.max(1) as i64 + INCIDENT_SCAN_INTERVAL.as_secs() as i64;
         let due = match self.ops.due_below_rule_notices(grace, limit).await {
             Ok(d) => d,
             Err(err) => {
