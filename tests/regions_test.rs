@@ -23,20 +23,6 @@ fn check_spec() -> serde_json::Value {
     })
 }
 
-async fn seed_org(pool: &PgPool) -> Uuid {
-    let slug = format!("rg{}", &Uuid::new_v4().simple().to_string()[..12]);
-    let (org_id,): (Uuid,) = sqlx::query_as(
-        "WITH a AS (INSERT INTO accounts DEFAULT VALUES RETURNING id) \
-         INSERT INTO organizations (slug, name, account_id) \
-         SELECT $1, 's', a.id FROM a RETURNING id",
-    )
-    .bind(&slug)
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    org_id
-}
-
 async fn seed_target(pool: &PgPool, org_id: Uuid) -> Uuid {
     let (id,): (Uuid,) = sqlx::query_as(
         "INSERT INTO targets (org_id, name, check_spec, interval_secs, enabled) \
@@ -106,7 +92,7 @@ async fn reconcile_upserts_region_and_backfills_unassigned() {
     MIGRATOR.run(&pool).await.unwrap();
 
     let region = "eu-reconcile";
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "s").await.0;
     // Seeded directly (not via the store) so it carries no region assignment.
     let orphan = seed_target(&pool, org).await;
 
@@ -149,7 +135,7 @@ async fn region_source_returns_only_that_region() {
     };
     ensure_region(&pool, "eu-rgtest2").await;
     ensure_region(&pool, "eu-rgother").await;
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "s").await.0;
     let eu = seed_target(&pool, org).await;
     let other = seed_target(&pool, org).await;
     assign(&pool, eu, "eu-rgtest2").await;
@@ -178,7 +164,7 @@ async fn pull_etag_reflects_membership_swap_at_equal_count() {
         return;
     };
     ensure_region(&pool, "eu-rgetag").await;
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "s").await.0;
     let a = seed_target(&pool, org).await;
     let b = seed_target(&pool, org).await;
     assign(&pool, a, "eu-rgetag").await;
@@ -216,7 +202,7 @@ async fn assigned_targets_map_carries_authoritative_org() {
         return;
     };
     ensure_region(&pool, "eu-rgtest3").await;
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "s").await.0;
     let t = seed_target(&pool, org).await;
     assign(&pool, t, "eu-rgtest3").await;
 
@@ -244,7 +230,7 @@ async fn set_and_read_target_regions_honours_enabled_and_org() {
         .execute(&pool)
         .await
         .unwrap();
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "s").await.0;
     let target = seed_target(&pool, org).await;
     let store = PostgresTargetStore::from_pool(pool.clone(), None);
 
@@ -266,7 +252,7 @@ async fn set_and_read_target_regions_honours_enabled_and_org() {
     );
 
     // Cross-org: a foreign org reading this target sees not-found, not data.
-    let other = seed_org(&pool).await;
+    let other = common::insert_org(&pool, "s").await.0;
     assert_eq!(
         store
             .regions_for_target(OrgId(other), target)
@@ -292,8 +278,8 @@ async fn set_target_regions_moves_updated_at_for_the_owner_only() {
         return;
     };
     ensure_region(&pool, "eu-touch").await;
-    let org = seed_org(&pool).await;
-    let other = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "s").await.0;
+    let other = common::insert_org(&pool, "s").await.0;
     let target = seed_target(&pool, org).await;
     let store = PostgresTargetStore::from_pool(pool.clone(), None);
     let (stale,): (chrono::DateTime<chrono::Utc>,) = sqlx::query_as(

@@ -13,11 +13,13 @@ use crate::common;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::{
-    body_json, build_test_app_with_pg, drop_test_db, fresh_test_db, open_test_pool, with_session,
+    body_json, build_test_app_with_pg, drop_test_db, fresh_test_db, insert_membership,
+    insert_org_with_slug, open_test_pool, with_session,
 };
 use serde_json::json;
 use tower::ServiceExt;
 use uptimepage::auth::account;
+use uptimepage::domain::{OrgId, Role, UserId};
 use uptimepage::error::AppError;
 use uptimepage::error::codes;
 use uuid::Uuid;
@@ -50,33 +52,9 @@ async fn seed_user(pool: &sqlx::PgPool, email: &str, name: &str) -> Uuid {
 }
 
 async fn seed_org(pool: &sqlx::PgPool, slug: &str, owner: Uuid) -> Uuid {
-    let (id,): (Uuid,) = sqlx::query_as(
-        "WITH a AS (INSERT INTO accounts DEFAULT VALUES RETURNING id) \
-         INSERT INTO organizations (slug, name, account_id) \
-         SELECT $1, $2, a.id FROM a RETURNING id",
-    )
-    .bind(slug)
-    .bind(slug)
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'owner')")
-        .bind(owner)
-        .bind(id)
-        .execute(pool)
-        .await
-        .unwrap();
-    id
-}
-
-async fn add_member(pool: &sqlx::PgPool, org: Uuid, user: Uuid, role: &str) {
-    sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, $3)")
-        .bind(user)
-        .bind(org)
-        .bind(role)
-        .execute(pool)
-        .await
-        .unwrap();
+    let org = insert_org_with_slug(pool, slug, slug).await;
+    insert_membership(pool, UserId(owner), org, Role::Owner).await;
+    org.0
 }
 
 async fn is_deleted(pool: &sqlx::PgPool, table: &str, id: Uuid) -> bool {
@@ -109,7 +87,7 @@ async fn deletion_blocked_when_solely_owning_org_with_other_members() {
     let owner = seed_user(&pool, "owner@example.test", "Owner").await;
     let other = seed_user(&pool, "member@example.test", "Member").await;
     let org = seed_org(&pool, "shared", owner).await;
-    add_member(&pool, org, other, "member").await;
+    insert_membership(&pool, UserId(other), OrgId(org), Role::Member).await;
 
     let err = account::request_deletion(&pool, uptimepage::domain::UserId(owner), 30)
         .await
@@ -153,7 +131,7 @@ async fn deletion_blocked_while_a_co_owned_org_bills_to_the_account() {
     .unwrap()
     .unwrap()
     .id;
-    add_member(&pool, org.0, co_owner, "owner").await;
+    insert_membership(&pool, UserId(co_owner), org, Role::Owner).await;
 
     let err = account::request_deletion(&pool, uptimepage::domain::UserId(payer), 30)
         .await
@@ -400,7 +378,7 @@ async fn data_export_redacts_credentials_and_excludes_other_emails() {
     let owner = seed_user(&pool, "exporter@example.test", "Exporter").await;
     let other = seed_user(&pool, "coworker-secret@example.test", "Coworker").await;
     let org = seed_org(&pool, "export-org", owner).await;
-    add_member(&pool, org, other, "member").await;
+    insert_membership(&pool, UserId(other), OrgId(org), Role::Member).await;
 
     // Target carrying credentials, stored at rest (no KEK in the test state →
     // plaintext-at-rest, the case redaction must also cover).

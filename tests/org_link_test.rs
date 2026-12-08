@@ -12,7 +12,7 @@ use axum::http::{Request, StatusCode, header};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
-use uptimepage::domain::{AlertAction, OrgId, UserId};
+use uptimepage::domain::{AlertAction, OrgId, Role, UserId};
 use uptimepage::notifier::ack_page::AlertLink;
 use uuid::Uuid;
 
@@ -146,8 +146,8 @@ async fn a_member_of_another_org_switches_on_the_click_not_on_the_link() {
     let org_b = common::insert_org(&pool, "Acme Payments").await;
     let org_c = common::insert_org(&pool, "Someone Else").await;
     let user = common::make_user(&pool, "orglink").await;
-    common::join_as_member(&pool, user, org_a).await;
-    common::join_as_member(&pool, user, org_b).await;
+    common::insert_membership(&pool, user, org_a, Role::Member).await;
+    common::insert_membership(&pool, user, org_b, Role::Member).await;
     let cfg = common::test_config(|_| {});
     let created =
         uptimepage::auth::session::create(&pool, &cfg.auth.session, user, Some(org_a), None, None)

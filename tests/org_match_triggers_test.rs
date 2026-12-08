@@ -15,26 +15,10 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 async fn seed_two_orgs(pool: &PgPool) -> (Uuid, Uuid) {
-    let suffix = Uuid::new_v4().simple().to_string();
-    let a: (Uuid,) = sqlx::query_as(
-        "WITH a AS (INSERT INTO accounts DEFAULT VALUES RETURNING id) \
-         INSERT INTO organizations (slug, name, account_id) \
-         SELECT $1, 'a', a.id FROM a RETURNING id",
+    (
+        common::insert_org(pool, "a").await.0,
+        common::insert_org(pool, "b").await.0,
     )
-    .bind(format!("orgtrig-a-{}", &suffix[..8]))
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    let b: (Uuid,) = sqlx::query_as(
-        "WITH a AS (INSERT INTO accounts DEFAULT VALUES RETURNING id) \
-         INSERT INTO organizations (slug, name, account_id) \
-         SELECT $1, 'b', a.id FROM a RETURNING id",
-    )
-    .bind(format!("orgtrig-b-{}", &suffix[..8]))
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    (a.0, b.0)
 }
 
 async fn seed_target(pool: &PgPool, org: Uuid, name: &str) -> Uuid {

@@ -85,21 +85,6 @@ async fn seed_page_with_target(pool: &PgPool, org: OrgId, target_id: Uuid) -> St
     page.id
 }
 
-async fn seed_org(pool: &sqlx::PgPool, prefix: &str) -> uptimepage::domain::OrgId {
-    let slug = format!("{prefix}-{}", Uuid::now_v7().simple());
-    let slug = &slug[..slug.len().min(30)];
-    let (id,): (Uuid,) = sqlx::query_as(
-        "WITH a AS (INSERT INTO accounts DEFAULT VALUES RETURNING id) \
-         INSERT INTO organizations (slug, name, account_id) \
-         SELECT $1, 'Agg Test', a.id FROM a RETURNING id",
-    )
-    .bind(slug)
-    .fetch_one(pool)
-    .await
-    .expect("insert agg-test org");
-    uptimepage::domain::OrgId(id)
-}
-
 fn public_target(name: &str) -> NewTarget {
     let url = Url::parse("https://example.com/").unwrap();
     NewTarget {
@@ -183,7 +168,7 @@ async fn rendered_groups_follow_the_stored_order() {
         return;
     };
 
-    let org_id = seed_org(&pool, "agg-order").await;
+    let org_id = common::insert_org(&pool, "Agg Test").await;
     let store = Arc::new(PostgresTargetStore::from_pool(pool.clone(), None));
     let pages = PgStatusPageStore::new(pool.clone());
     let mut ids = Vec::new();
@@ -272,7 +257,7 @@ async fn a_deleted_monitors_incident_stays_on_its_page() {
     };
     purge_prefix(&pool, "agg-gone-").await;
 
-    let org_id = seed_org(&pool, "agg-del").await;
+    let org_id = common::insert_org(&pool, "Agg Test").await;
     let store = PostgresTargetStore::from_pool(pool.clone(), None);
     let target = store
         .create(
@@ -334,7 +319,7 @@ async fn build_round_trips_seeded_data() {
 
     purge_prefix(&pool, "agg-test-").await;
 
-    let org_id = seed_org(&pool, "agg-a").await;
+    let org_id = common::insert_org(&pool, "Agg Test").await;
     let unique = format!("agg-test-{}", Uuid::now_v7());
     let store = Arc::new(PostgresTargetStore::from_pool(pool.clone(), None));
     let target = store
@@ -394,7 +379,7 @@ async fn detail_link_renders_only_for_a_live_share() {
         eprintln!("skipped: CLICKHOUSE_URL not set");
         return;
     };
-    let org_id = seed_org(&pool, "agg-dl").await;
+    let org_id = common::insert_org(&pool, "Agg Test").await;
     let targets = PostgresTargetStore::from_pool(pool.clone(), None);
     let target = targets
         .create(
@@ -501,7 +486,7 @@ async fn a_component_that_recorded_nothing_is_no_data_not_operational() {
 
     purge_prefix(&pool, "agg-silent-").await;
 
-    let org_id = seed_org(&pool, "agg-silent").await;
+    let org_id = common::insert_org(&pool, "Agg Test").await;
     let unique = format!("agg-silent-{}", Uuid::now_v7());
     let store = Arc::new(PostgresTargetStore::from_pool(pool.clone(), None));
     let target = store
@@ -561,7 +546,7 @@ async fn a_paused_monitors_open_incident_keeps_its_component_down() {
 
     purge_prefix(&pool, "agg-paused-").await;
 
-    let org_id = seed_org(&pool, "agg-paused").await;
+    let org_id = common::insert_org(&pool, "Agg Test").await;
     let unique = format!("agg-paused-{}", Uuid::now_v7());
     let store = Arc::new(PostgresTargetStore::from_pool(pool.clone(), None));
     let target = store
@@ -624,7 +609,7 @@ async fn component_history_returns_strip_for_public_target() {
 
     purge_prefix(&pool, "hist-test-").await;
 
-    let org_id = seed_org(&pool, "agg-b").await;
+    let org_id = common::insert_org(&pool, "Agg Test").await;
     let unique = format!("hist-test-{}", Uuid::now_v7());
     let store = Arc::new(PostgresTargetStore::from_pool(pool.clone(), None));
     let target = store
@@ -679,7 +664,7 @@ async fn build_excludes_internal_incidents() {
     };
     purge_prefix(&pool, "agg-vis-").await;
 
-    let org_id = seed_org(&pool, "agg-vis").await;
+    let org_id = common::insert_org(&pool, "Agg Test").await;
     let store = Arc::new(PostgresTargetStore::from_pool(pool.clone(), None));
     let mk_target = |role: &str| public_target(&format!("agg-vis-{role}-{}", Uuid::now_v7()));
     // The unique open-incident index forbids two open incidents on one target,
@@ -796,7 +781,7 @@ async fn build_component_state_follows_confirmed_incidents() {
     };
     purge_prefix(&pool, "agg-conf-").await;
 
-    let org_id = seed_org(&pool, "agg-conf").await;
+    let org_id = common::insert_org(&pool, "Agg Test").await;
     let store = Arc::new(PostgresTargetStore::from_pool(pool.clone(), None));
     let mk_target = |role: &str| public_target(&format!("agg-conf-{role}-{}", Uuid::now_v7()));
     let partial_target = store
@@ -1021,7 +1006,7 @@ async fn internal_auto_incident_paints_strip_manual_stays_hidden() {
     };
     purge_prefix(&pool, "agg-auto-").await;
 
-    let org_id = seed_org(&pool, "agg-auto").await;
+    let org_id = common::insert_org(&pool, "Agg Test").await;
     let store = Arc::new(PostgresTargetStore::from_pool(pool.clone(), None));
     let mk_target = |role: &str| public_target(&format!("agg-auto-{role}-{}", Uuid::now_v7()));
     let auto_target = store
@@ -1159,7 +1144,7 @@ async fn a_published_declaration_paints_only_when_it_counts() {
     };
     purge_prefix(&pool, "agg-decl-").await;
 
-    let org_id = seed_org(&pool, "agg-decl").await;
+    let org_id = common::insert_org(&pool, "Agg Test").await;
     let store = Arc::new(PostgresTargetStore::from_pool(pool.clone(), None));
     let mk_target = |role: &str| public_target(&format!("agg-decl-{role}-{}", Uuid::now_v7()));
     let notice_target = store
@@ -1313,7 +1298,7 @@ async fn published_postmortem_surfaces_on_public_incident() {
     };
     purge_prefix(&pool, "agg-pm-").await;
 
-    let org_id = seed_org(&pool, "agg-pm").await;
+    let org_id = common::insert_org(&pool, "Agg Test").await;
     let unique = format!("agg-pm-{}", Uuid::now_v7());
     let store = Arc::new(PostgresTargetStore::from_pool(pool.clone(), None));
     let target = store
@@ -1390,7 +1375,7 @@ async fn a_page_incident_shows_only_on_the_pages_it_names() {
     };
     purge_prefix(&pool, "agg-pgi-").await;
 
-    let org_id = seed_org(&pool, "agg-pgi").await;
+    let org_id = common::insert_org(&pool, "Agg Test").await;
     let store = Arc::new(PostgresTargetStore::from_pool(pool.clone(), None));
     let target = store
         .create(
@@ -1532,7 +1517,7 @@ async fn a_page_is_named_by_its_display_name_else_its_org() {
     };
     purge_prefix(&pool, "agg-name-").await;
 
-    let org_id = seed_org(&pool, "agg-name").await;
+    let org_id = common::insert_org(&pool, "Agg Test").await;
     let target = PostgresTargetStore::from_pool(pool.clone(), None)
         .create(
             org_id,

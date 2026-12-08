@@ -12,11 +12,11 @@ use crate::common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use common::{make_user, unique_slug};
+use common::{insert_membership, make_user, unique_slug};
 use sqlx::PgPool;
 use tower::ServiceExt;
 use uptimepage::domain::{
-    NewOnCallLayer, NewOnCallOverride, NewOnCallParticipant, NewOnCallSchedule, OrgId,
+    NewOnCallLayer, NewOnCallOverride, NewOnCallParticipant, NewOnCallSchedule, OrgId, Role,
     RotationType, UserId,
 };
 use uptimepage::storage::{
@@ -37,12 +37,7 @@ async fn seed_org(pool: &PgPool, prefix: &str) -> (OrgId, UserId) {
 
 async fn add_member(pool: &PgPool, org: OrgId, prefix: &str) -> UserId {
     let user = make_user(pool, prefix).await;
-    sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'member')")
-        .bind(user.0)
-        .bind(org.0)
-        .execute(pool)
-        .await
-        .expect("add member");
+    insert_membership(pool, user, org, Role::Member).await;
     user
 }
 
@@ -546,12 +541,7 @@ async fn a_removed_member_is_paged_no_more_pg() {
     let leaver = add_member(&pool, org, "ocleaver").await;
     // The same person on call in a second org, which they do not leave.
     let (kept_org, kept_owner) = seed_org(&pool, "ockept").await;
-    sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'member')")
-        .bind(leaver.0)
-        .bind(kept_org.0)
-        .execute(&pool)
-        .await
-        .unwrap();
+    insert_membership(&pool, leaver, kept_org, Role::Member).await;
     let on_call = PgOnCallStore::new(pool.clone());
     let sched = on_call
         .create(org, schedule("primary", "UTC", vec![owner, leaver]), 10)

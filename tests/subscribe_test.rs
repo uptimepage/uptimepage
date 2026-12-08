@@ -40,15 +40,7 @@ async fn rig() -> Option<Rig> {
 
 async fn rig_with_secret(secret: &str) -> Option<Rig> {
     let pool = pg_pool_from_env().await?;
-    let (org,): (Uuid,) = sqlx::query_as(
-        "WITH a AS (INSERT INTO accounts DEFAULT VALUES RETURNING id) \
-         INSERT INTO organizations (slug, name, account_id) \
-         SELECT $1, 'Acme', a.id FROM a RETURNING id",
-    )
-    .bind(unique_slug("sub-org"))
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let org = common::insert_org(&pool, "Acme").await.0;
     let slug = unique_slug("subs");
     let (page,): (Uuid,) = sqlx::query_as(
         "INSERT INTO status_pages (org_id, slug, name, enabled) \

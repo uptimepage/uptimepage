@@ -8,7 +8,6 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use common::{
     body_json, build_test_app_with_pg_store, default_http_check, make_user, pg_pool_from_env,
-    unique_slug,
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -50,30 +49,13 @@ async fn account_with_targets(
     n: usize,
 ) -> (AccountId, OrgId, Vec<Uuid>, UserId) {
     let user = make_user(pool, "assign").await;
-    let (account,): (Uuid,) = sqlx::query_as(
-        "INSERT INTO accounts (owner_user_id, plan_id) VALUES ($1, $2) \
-         ON CONFLICT (owner_user_id) WHERE owner_user_id IS NOT NULL \
-         DO UPDATE SET plan_id = excluded.plan_id RETURNING id",
-    )
-    .bind(user.0)
-    .bind(plan)
-    .fetch_one(pool)
-    .await
-    .expect("account");
-    let (org,): (Uuid,) = sqlx::query_as(
-        "INSERT INTO organizations (slug, name, account_id) VALUES ($1, $2, $3) RETURNING id",
-    )
-    .bind(unique_slug("asg"))
-    .bind("Assigned")
-    .bind(account)
-    .fetch_one(pool)
-    .await
-    .expect("org");
+    let account = common::account_on_plan(pool, user, plan).await;
+    let org = common::insert_org_in(pool, account, "Assigned").await;
     let mut ids = Vec::new();
     for i in 0..n {
-        ids.push(add_target(pool, OrgId(org), &format!("m{i}"), i as i64).await);
+        ids.push(add_target(pool, org, &format!("m{i}"), i as i64).await);
     }
-    (AccountId(account), OrgId(org), ids, user)
+    (account, org, ids, user)
 }
 
 async fn add_target(pool: &PgPool, org: OrgId, name: &str, age: i64) -> Uuid {

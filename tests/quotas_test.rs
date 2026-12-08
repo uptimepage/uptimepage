@@ -117,18 +117,8 @@ async fn seed_org_on_plan(
     .execute(pool)
     .await
     .expect("seed plan");
-    let slug = format!("qs{}", Uuid::now_v7().simple());
-    let (oid,): (Uuid,) = sqlx::query_as(
-        "WITH a AS (INSERT INTO accounts (plan_id) VALUES ($2) RETURNING id) \
-         INSERT INTO organizations (slug, name, account_id) \
-         SELECT $1, 'seeded', a.id FROM a RETURNING id",
-    )
-    .bind(&slug[..slug.len().min(30)])
-    .bind(&pid)
-    .fetch_one(pool)
-    .await
-    .expect("seed org");
-    (pid, OrgId(oid))
+    let org = common::insert_org_on_plan(pool, &pid, "seeded").await;
+    (pid, org)
 }
 
 /// The shipping `free` plan's target cap, read from the seeded row so cap
@@ -151,13 +141,9 @@ async fn seed_member(pool: &PgPool, org: OrgId) -> UserId {
     .fetch_one(pool)
     .await
     .expect("seed user");
-    sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'member')")
-        .bind(uid)
-        .bind(org.0)
-        .execute(pool)
-        .await
-        .expect("seed membership");
-    UserId(uid)
+    let user = UserId(uid);
+    common::insert_membership(pool, user, org, Role::Member).await;
+    user
 }
 
 /// Insert a `plan_overrides` row for the account behind `org`. `expired`
@@ -811,18 +797,8 @@ fn merged_write_subrouters_are_rate_limited() {
 /// A second org on the *same account* as `org` — the shape that used to hand a
 /// customer a second full set of caps.
 async fn seed_sibling_org(pool: &PgPool, org: OrgId) -> OrgId {
-    let slug = format!("qsib{}", Uuid::now_v7().simple());
-    let (oid,): (Uuid,) = sqlx::query_as(
-        "INSERT INTO organizations (slug, name, account_id) \
-         SELECT $1, 'sibling', account_id FROM organizations WHERE id = $2 \
-         RETURNING id",
-    )
-    .bind(&slug[..slug.len().min(30)])
-    .bind(org.0)
-    .fetch_one(pool)
-    .await
-    .expect("seed sibling org");
-    OrgId(oid)
+    let account = common::account_of(pool, org).await;
+    common::insert_org_in(pool, account, "sibling").await
 }
 
 /// Insert `n` monitors straight into `org`, bypassing the cap the test is
@@ -956,12 +932,7 @@ async fn one_person_in_two_orgs_holds_one_seat() {
     let svc = QuotaService::new(&cfg, Some(pool.clone()));
 
     let user = seed_member(&pool, org_a).await;
-    sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'member')")
-        .bind(user.0)
-        .bind(org_b.0)
-        .execute(&pool)
-        .await
-        .expect("second membership");
+    common::insert_membership(&pool, user, org_b, Role::Member).await;
 
     let usage = svc.account_usage(org_a).await.expect("usage");
     assert_eq!(usage.members, 1, "two memberships, one person, one seat");
@@ -988,15 +959,7 @@ async fn a_new_org_inherits_the_accounts_plan() {
         return;
     };
     let user = make_user(&pool, "inherit").await;
-    sqlx::query(
-        "INSERT INTO accounts (owner_user_id, plan_id) VALUES ($1, 'pro') \
-         ON CONFLICT (owner_user_id) WHERE owner_user_id IS NOT NULL \
-         DO UPDATE SET plan_id = 'pro'",
-    )
-    .bind(user.0)
-    .execute(&pool)
-    .await
-    .expect("account on pro");
+    common::account_on_plan(&pool, user, "pro").await;
 
     let org = uptimepage::storage::create_org_with_owner(&pool, user, &unique_slug("inh"), "Inh")
         .await

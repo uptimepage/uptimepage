@@ -12,7 +12,9 @@ use common::{
 use sqlx::PgPool;
 use uptimepage::config::AppConfig;
 use uptimepage::domain::quota::RegionCaps;
-use uptimepage::domain::{CheckResult, CheckSpec, CheckStatus, ExpectedStatus, OrgId, UserId};
+use uptimepage::domain::{
+    CheckResult, CheckSpec, CheckStatus, ExpectedStatus, OrgId, Role, UserId,
+};
 use uptimepage::email::{EmailSender, EmailTemplate, InMemoryEmailSender, TransactionalEmail};
 use uptimepage::jobs::long_down::{mail_pass, restore_pass, slow_pass};
 use uptimepage::jobs::owner_mail::OwnerMail;
@@ -42,31 +44,15 @@ impl Monitor {
 
     async fn watching(pool: &PgPool, check: serde_json::Value, interval_secs: i32) -> Self {
         let user = make_user(pool, "longdown").await;
-        let (account,): (Uuid,) = sqlx::query_as(
-            "INSERT INTO accounts (owner_user_id, plan_id) VALUES ($1, 'team') \
-             ON CONFLICT (owner_user_id) WHERE owner_user_id IS NOT NULL \
-             DO UPDATE SET plan_id = excluded.plan_id RETURNING id",
-        )
-        .bind(user.0)
-        .fetch_one(pool)
-        .await
-        .expect("account");
-        let (org,): (Uuid,) = sqlx::query_as(
-            "INSERT INTO organizations (slug, name, account_id) VALUES ($1, 'Long down', $2) \
-             RETURNING id",
-        )
-        .bind(unique_slug("ld"))
-        .bind(account)
-        .fetch_one(pool)
-        .await
-        .expect("org");
+        let account = common::account_on_plan(pool, user, "team").await;
+        let org = common::insert_org_in(pool, account, "Long down").await;
         let (id,): (Uuid,) = sqlx::query_as(
             "INSERT INTO targets (org_id, name, check_spec, interval_secs, enabled, \
                                   created_at, updated_at) \
              VALUES ($1, 'switched off', $2, $3, true, \
                      now() - interval '4 days', now() - interval '4 days') RETURNING id",
         )
-        .bind(org)
+        .bind(org.0)
         .bind(check)
         .bind(interval_secs)
         .fetch_one(pool)
@@ -75,7 +61,7 @@ impl Monitor {
         let cfg = AppConfig::load().expect("config");
         Self {
             pool: pool.clone(),
-            org: OrgId(org),
+            org,
             user,
             id,
             results: InMemorySink::new(),
@@ -204,12 +190,7 @@ impl Monitor {
 
     /// Makes the account's user the org's owner, the one the mail goes to.
     async fn owned(&self) -> String {
-        sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'owner')")
-            .bind(self.user.0)
-            .bind(self.org.0)
-            .execute(&self.pool)
-            .await
-            .expect("membership");
+        common::insert_membership(&self.pool, self.user, self.org, Role::Owner).await;
         sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
             .bind(self.user.0)
             .fetch_one(&self.pool)

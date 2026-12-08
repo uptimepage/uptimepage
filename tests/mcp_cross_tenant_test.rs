@@ -28,7 +28,7 @@ use uptimepage::auth::scope::ScopeSet;
 use uptimepage::domain::target::{MAX_TAG_LEN, MAX_TAGS_PER_TARGET};
 use uptimepage::domain::{
     CheckSpec, ExpectedStatus, NewMaintenanceWindow, NewStatusPage, NewStatusPageComponent,
-    NewTarget, OrgId, StatusPageId, UserId, WriteSource,
+    NewTarget, OrgId, Role, StatusPageId, UserId, WriteSource,
 };
 use uptimepage::storage::{
     MaintenanceStore, PgMaintenanceStore, PgStatusPageStore, PostgresTargetStore, StatusPageStore,
@@ -1153,12 +1153,7 @@ async fn status_pages_are_written_only_by_an_owner_with_the_scope() {
     seed_page(&pool, org_a, &slug).await;
 
     let member = make_user(&pool, "mcpmember").await;
-    sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'member')")
-        .bind(member.0)
-        .bind(org_a.0)
-        .execute(&pool)
-        .await
-        .expect("seed member");
+    common::insert_membership(&pool, member, org_a, Role::Member).await;
     let as_member = connector(app.clone(), &pool, member, org_a, &["full_access"]).await;
     let read_only = connector(app, &pool, owner, org_a, &["status_page:read"]).await;
 

@@ -23,7 +23,7 @@ use tower::ServiceExt;
 use uptimepage::app::AppState;
 use uptimepage::auth::api_tokens;
 use uptimepage::auth::scope::ScopeSet;
-use uptimepage::domain::{AccountId, NotificationReason, OrgId, UserId};
+use uptimepage::domain::{AccountId, NotificationReason, OrgId, Role, UserId};
 use uptimepage::escalation::IncidentSignal;
 use uptimepage::pagination::AlertEventCursor;
 use uptimepage::quotas::holds::reconcile_after_change;
@@ -480,12 +480,7 @@ async fn only_the_owner_binds_a_source_to_a_policy() {
     .await
     .unwrap();
     let member = make_user(&fx.pool, "srcapi-member").await;
-    sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'member')")
-        .bind(member.0)
-        .bind(fx.org.0)
-        .execute(&fx.pool)
-        .await
-        .unwrap();
+    common::insert_membership(&fx.pool, member, fx.org, Role::Member).await;
     let as_member = token_for(&fx.pool, member, fx.org, &ScopeSet::full_access()).await;
     let new = json!({"name": "ladder", "kind": "generic", "escalation_policy_id": policy});
 

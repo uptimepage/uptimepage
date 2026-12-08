@@ -12,9 +12,8 @@ use uptimepage::domain::{
 use uptimepage::security::Cipher;
 use uptimepage::storage::{PostgresTargetStore, TargetStore};
 use url::Url;
-use uuid::Uuid;
 
-use crate::common::{default_http_check, test_cipher};
+use crate::common::{default_http_check, insert_org, test_cipher};
 
 /// Provision a fresh org with a unique slug and return a store paired with
 /// the new org's id. Each test gets its own org so parallel test runs don't
@@ -23,18 +22,7 @@ async fn store_with_default_org(
     pool: PgPool,
     cipher: Option<Arc<Cipher>>,
 ) -> (PostgresTargetStore, uptimepage::domain::OrgId) {
-    let slug = format!("bulk-{}", Uuid::now_v7().simple());
-    let slug = &slug[..slug.len().min(30)];
-    let (id,): (Uuid,) = sqlx::query_as(
-        "WITH a AS (INSERT INTO accounts DEFAULT VALUES RETURNING id) \
-         INSERT INTO organizations (slug, name, account_id) \
-         SELECT $1, 'Bulk Test', a.id FROM a RETURNING id",
-    )
-    .bind(slug)
-    .fetch_one(&pool)
-    .await
-    .expect("insert bulk-test org");
-    let org_id = uptimepage::domain::OrgId(id);
+    let org_id = insert_org(&pool, "Bulk Test").await;
     let store = PostgresTargetStore::from_pool(pool, cipher);
     (store, org_id)
 }
@@ -370,18 +358,7 @@ async fn legacy_plaintext_row_decrypts_passthrough(pool: PgPool) {
         "basic_auth": ["legacy", "old-pass"],
         "bearer_token": null
     });
-    let slug = format!("bulk-{}", Uuid::now_v7().simple());
-    let slug = &slug[..slug.len().min(30)];
-    let (org_uuid,): (Uuid,) = sqlx::query_as(
-        "WITH a AS (INSERT INTO accounts DEFAULT VALUES RETURNING id) \
-         INSERT INTO organizations (slug, name, account_id) \
-         SELECT $1, 'Bulk Test', a.id FROM a RETURNING id",
-    )
-    .bind(slug)
-    .fetch_one(&pool)
-    .await
-    .expect("insert bulk-test org");
-    let org_id = uptimepage::domain::OrgId(org_uuid);
+    let org_id = insert_org(&pool, "Bulk Test").await;
     let id = uuid::Uuid::now_v7();
     sqlx::query(
         "INSERT INTO targets (id, org_id, name, check_spec, interval_secs, enabled, tags) \

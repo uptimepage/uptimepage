@@ -57,18 +57,8 @@ async fn org_keeping_raw_for(pool: &PgPool, raw_days: i32) -> (Uuid, String) {
     .execute(pool)
     .await
     .expect("insert plan");
-    let slug = common::unique_slug("raw-window");
-    let (org,): (Uuid,) = sqlx::query_as(
-        "WITH a AS (INSERT INTO accounts (plan_id) VALUES ($1) RETURNING id) \
-         INSERT INTO organizations (slug, name, account_id) \
-         SELECT $2, 'Raw window', a.id FROM a RETURNING id",
-    )
-    .bind(&plan)
-    .bind(&slug)
-    .fetch_one(pool)
-    .await
-    .expect("insert org");
-    (org, plan)
+    let org = common::insert_org_on_plan(pool, &plan, "Raw window").await;
+    (org.0, plan)
 }
 
 async fn drop_org_and_plan(pool: &PgPool, org: Uuid, plan: &str) {

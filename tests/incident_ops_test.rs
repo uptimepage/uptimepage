@@ -13,7 +13,7 @@ use common::{make_user, unique_slug};
 use sqlx::PgPool;
 use uptimepage::domain::{
     ActorType, IncidentEventKind, IncidentState, LinkedApp, NewIncidentNotification,
-    NewManualIncident, NotificationOutcome, NotificationReason, NotificationStatus, OrgId,
+    NewManualIncident, NotificationOutcome, NotificationReason, NotificationStatus, OrgId, Role,
 };
 use uptimepage::storage::{
     Actor, AppPress, FanOut, FanOutKind, InMemoryIncidentOpsStore, IncidentOpsStore,
@@ -2389,12 +2389,7 @@ async fn every_member_who_acknowledges_is_listed_once_pg() {
     };
     let (org, dev, id) = seed(&pool, "incacklist").await;
     let manager = make_user(&pool, "incacklistmgr").await;
-    sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'member')")
-        .bind(manager.0)
-        .bind(org.0)
-        .execute(&pool)
-        .await
-        .expect("add the manager to the org");
+    common::insert_membership(&pool, manager, org, Role::Member).await;
     let store = PgIncidentOpsStore::new(pool.clone());
 
     for actor in [
@@ -2450,12 +2445,7 @@ async fn an_app_acknowledgement_names_only_a_linked_member_pg() {
     };
     let (org, _, id) = seed(&pool, "incackapp").await;
     let olena = make_user(&pool, "incackappmember").await;
-    sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'member')")
-        .bind(olena.0)
-        .bind(org.0)
-        .execute(&pool)
-        .await
-        .expect("add olena to the org");
+    common::insert_membership(&pool, olena, org, Role::Member).await;
     let store = PgIncidentOpsStore::new(pool.clone());
     let listed = |actor| {
         let store = &store;

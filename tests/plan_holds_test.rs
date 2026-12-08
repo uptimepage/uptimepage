@@ -14,7 +14,7 @@ use common::{
 use sqlx::PgPool;
 use tower::ServiceExt;
 use uptimepage::config::AppConfig;
-use uptimepage::domain::{AccountId, CheckSpec, ExpectedStatus, OrgId, Plan, UserId};
+use uptimepage::domain::{AccountId, CheckSpec, ExpectedStatus, OrgId, Plan, Role, UserId};
 use uptimepage::quotas::QuotaService;
 use uptimepage::quotas::holds::{
     PlanSource, accounts_needing_reconcile, list_held, reconcile_account,
@@ -41,30 +41,13 @@ async fn account_with_targets(
     n: usize,
 ) -> (AccountId, OrgId, Vec<Uuid>, UserId) {
     let user = make_user(pool, "holds").await;
-    let (account,): (Uuid,) = sqlx::query_as(
-        "INSERT INTO accounts (owner_user_id, plan_id) VALUES ($1, $2) \
-         ON CONFLICT (owner_user_id) WHERE owner_user_id IS NOT NULL \
-         DO UPDATE SET plan_id = excluded.plan_id RETURNING id",
-    )
-    .bind(user.0)
-    .bind(plan)
-    .fetch_one(pool)
-    .await
-    .expect("account");
-    let (org,): (Uuid,) = sqlx::query_as(
-        "INSERT INTO organizations (slug, name, account_id) VALUES ($1, $2, $3) RETURNING id",
-    )
-    .bind(unique_slug("hold"))
-    .bind("Held")
-    .bind(account)
-    .fetch_one(pool)
-    .await
-    .expect("org");
+    let account = common::account_on_plan(pool, user, plan).await;
+    let org = common::insert_org_in(pool, account, "Held").await;
     let mut ids = Vec::new();
     for i in 0..n {
-        ids.push(add_target(pool, OrgId(org), &format!("m{i}"), i as i64, false).await);
+        ids.push(add_target(pool, org, &format!("m{i}"), i as i64, false).await);
     }
-    (AccountId(account), OrgId(org), ids, user)
+    (account, org, ids, user)
 }
 
 /// `age` orders creation explicitly: the reconcile ranks on `created_at`, and
@@ -798,28 +781,12 @@ async fn an_org_owner_who_is_not_the_account_owner_cannot_touch_the_pool() {
     // ownership of the first org to somebody else, which is a membership role
     // any org owner can grant.
     let (account, first, _, owner) = account_with_targets(&pool, "free", 1).await;
-    let (second,): (Uuid,) = sqlx::query_as(
-        "INSERT INTO organizations (slug, name, account_id) VALUES ($1, $2, $3) RETURNING id",
-    )
-    .bind(unique_slug("sib"))
-    .bind("Sibling")
-    .bind(account.0)
-    .fetch_one(&pool)
-    .await
-    .expect("sibling org");
-    let secret = add_target(&pool, OrgId(second), "sibling-only", 5, false).await;
+    let second = common::insert_org_in(&pool, account, "Sibling").await;
+    let secret = add_target(&pool, second, "sibling-only", 5, false).await;
 
     let delegate = make_user(&pool, "delegate").await;
-    for (u, o) in [(owner, first.0), (delegate, first.0)] {
-        sqlx::query(
-            "INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'owner') \
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(u.0)
-        .bind(o)
-        .execute(&pool)
-        .await
-        .expect("membership");
+    for user in [owner, delegate] {
+        common::insert_membership(&pool, user, first, Role::Owner).await;
     }
 
     let plan = Plan {

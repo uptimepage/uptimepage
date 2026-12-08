@@ -7,7 +7,7 @@ use crate::common;
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use uptimepage::domain::{OrgId, UserId};
+use uptimepage::domain::{OrgId, Role, UserId};
 use uptimepage::storage::create_org_with_owner;
 use uuid::Uuid;
 
@@ -528,12 +528,7 @@ async fn only_the_owner_puts_copies_on_a_ladder() {
         .await
         .unwrap();
     let member = common::make_user(&rig.pool, "dup_member").await;
-    sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'member')")
-        .bind(member.0)
-        .bind(rig.org.0)
-        .execute(&rig.pool)
-        .await
-        .unwrap();
+    common::insert_membership(&rig.pool, member, rig.org, Role::Member).await;
     let as_member = Rig {
         router: common::with_session(
             common::build_saas_router_with_pg_targets(rig.pool.clone()).await,

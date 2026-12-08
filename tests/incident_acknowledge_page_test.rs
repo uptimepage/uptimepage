@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uptimepage::domain::NotificationReason;
 use uptimepage::domain::{
-    AlertAction, IncidentState, NotificationChannelUpdate, OrgId, UserId, WriteSource,
+    AlertAction, IncidentState, NotificationChannelUpdate, OrgId, Role, UserId, WriteSource,
 };
 use uptimepage::escalation::IncidentSignal;
 use uptimepage::notifier::ack_page::AlertLink;
@@ -595,8 +595,8 @@ async fn an_alert_from_another_of_the_members_orgs_acts_there_pg() {
     let alerted = common::insert_org(&pool, "Other Org").await;
     let stranger = common::insert_org(&pool, "Other Org").await;
     let user = common::make_user(&pool, "ackpage").await;
-    common::join_as_member(&pool, user, home).await;
-    common::join_as_member(&pool, user, alerted).await;
+    common::insert_membership(&pool, user, home, Role::Member).await;
+    common::insert_membership(&pool, user, alerted, Role::Member).await;
     let hash = format!("ack-page-{}", Uuid::now_v7());
     common::seed_session(&pool, &hash, user, Some(home)).await;
     let app = common::with_session(app, user, Some(home), Some(&hash));

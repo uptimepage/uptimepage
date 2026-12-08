@@ -11,13 +11,13 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::{
-    body_json, build_test_app_with_pg_store, build_test_app_with_pg_store_anon, make_user,
-    pg_pool_from_env, with_session,
+    body_json, build_test_app_with_pg_store, build_test_app_with_pg_store_anon, insert_membership,
+    insert_org, make_user, pg_pool_from_env, with_session,
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
-use uptimepage::domain::{OrgId, UserId};
+use uptimepage::domain::Role;
 
 fn http_target(name: &str, url: &str) -> Value {
     json!({
@@ -66,38 +66,6 @@ async fn wait_for_abuse_rows(pool: &PgPool, more_than: i64) -> bool {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     false
-}
-
-async fn make_owner(pool: &PgPool, org: OrgId) -> UserId {
-    let user = make_user(pool, "usage").await;
-    sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'owner')")
-        .bind(user.0)
-        .bind(org.0)
-        .execute(pool)
-        .await
-        .expect("seed owner membership");
-    user
-}
-
-async fn make_signup_org(pool: &PgPool, user: UserId, prefix: &str) -> OrgId {
-    let slug = format!("{prefix}-{}", uuid::Uuid::now_v7().simple());
-    let slug = &slug[..slug.len().min(30)];
-    let (id,): (uuid::Uuid,) = sqlx::query_as(
-        "WITH a AS (INSERT INTO accounts DEFAULT VALUES RETURNING id) \
-         INSERT INTO organizations (slug, name, account_id) \
-         SELECT $1, 'Stranger Org', a.id FROM a RETURNING id",
-    )
-    .bind(slug)
-    .fetch_one(pool)
-    .await
-    .expect("insert stranger org");
-    sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'owner')")
-        .bind(user.0)
-        .bind(id)
-        .execute(pool)
-        .await
-        .expect("seed stranger owner membership");
-    OrgId(id)
 }
 
 /// The shipped `config/default.toml` `[abuse].url_patterns_denied` and the
@@ -174,7 +142,8 @@ async fn org_usage_reports_accurate_counts_and_limits() {
         return;
     };
     let (app, org) = build_test_app_with_pg_store_anon(pool.clone(), |_| {}).await;
-    let user = make_owner(&pool, org).await;
+    let user = make_user(&pool, "usage").await;
+    insert_membership(&pool, user, org, Role::Owner).await;
     let app = with_session(app, user, Some(org), None);
 
     assert_eq!(
@@ -227,7 +196,8 @@ async fn org_usage_requires_membership() {
     // signup org. CurrentOrg requires an `active_org_id`; give them one
     // they own so the request reaches the org-not-found gate we're testing.
     let stranger = make_user(&pool, "stranger").await;
-    let stranger_org = make_signup_org(&pool, stranger, "stranger-org").await;
+    let stranger_org = insert_org(&pool, "Stranger Org").await;
+    insert_membership(&pool, stranger, stranger_org, Role::Owner).await;
     let app = with_session(app, stranger, Some(stranger_org), None);
     let resp = app
         .oneshot(

@@ -13,8 +13,8 @@ use crate::common;
 use std::time::Duration;
 
 use uptimepage::domain::{
-    CheckSpec, ExpectedStatus, HeartbeatCheck, NewTarget, OrgId, PingSignal, TargetUpdate, UserId,
-    WriteSource,
+    CheckSpec, ExpectedStatus, HeartbeatCheck, NewTarget, OrgId, PingSignal, Role, TargetUpdate,
+    UserId, WriteSource,
 };
 use uptimepage::scheduler::sources::PassiveTargetSource;
 use uptimepage::storage::admin::{AdminRepo, EnabledTargetSource};
@@ -24,7 +24,7 @@ use uptimepage::storage::{
 };
 use uuid::Uuid;
 
-use common::{default_http_check, make_user, pg_pool_from_env, unique_slug};
+use common::{default_http_check, insert_membership, make_user, pg_pool_from_env, unique_slug};
 
 async fn two_orgs(pool: &sqlx::PgPool, tag: &str) -> (OrgId, OrgId, UserId, UserId) {
     let user_a = make_user(pool, tag).await;
@@ -79,15 +79,6 @@ async fn make_heartbeat_target(pool: &sqlx::PgPool, org: OrgId, name: &str, enab
         .await
         .expect("create target")
         .id
-}
-
-async fn join_org(pool: &sqlx::PgPool, org: OrgId, user: UserId) {
-    sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'member')")
-        .bind(user.0)
-        .bind(org.0)
-        .execute(pool)
-        .await
-        .expect("join org");
 }
 
 async fn email_of(pool: &sqlx::PgPool, user: UserId) -> String {
@@ -584,7 +575,7 @@ async fn the_nudge_tells_the_owner_once_about_an_unwired_heartbeat_live_pg() {
 
     // The monitor names an owner of its own; the org owner must not be used.
     let monitor_owner = make_user(&pool, "hb-nudge-owner").await;
-    join_org(&pool, org_a, monitor_owner).await;
+    insert_membership(&pool, monitor_owner, org_a, Role::Member).await;
     let owner_email = email_of(&pool, monitor_owner).await;
 
     let stale = make_heartbeat_target(&pool, org_a, "stale", true).await;
@@ -1070,7 +1061,7 @@ async fn the_nudge_reaches_the_org_after_the_owner_leaves_live_pg() {
     let (org_a, _org_b, user_a, _user_b) = two_orgs(&pool, "hb-nudge-left").await;
     let store = PgHeartbeatStore::new(pool.clone(), None);
     let leaver = make_user(&pool, "hb-nudge-leaver").await;
-    join_org(&pool, org_a, leaver).await;
+    insert_membership(&pool, leaver, org_a, Role::Member).await;
     let leaver_email = email_of(&pool, leaver).await;
     let org_owner_email = email_of(&pool, user_a).await;
 

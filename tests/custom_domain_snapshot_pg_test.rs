@@ -21,25 +21,10 @@ struct Page {
 
 async fn verified_page_on(pool: &PgPool, plan: &str) -> Page {
     let user = make_user(pool, "cdom").await;
-    let (account,): (Uuid,) = sqlx::query_as(
-        "INSERT INTO accounts (owner_user_id, plan_id) VALUES ($1, $2) \
-         ON CONFLICT (owner_user_id) WHERE owner_user_id IS NOT NULL \
-         DO UPDATE SET plan_id = excluded.plan_id RETURNING id",
-    )
-    .bind(user.0)
-    .bind(plan)
-    .fetch_one(pool)
-    .await
-    .expect("account");
-    let (org,): (Uuid,) = sqlx::query_as(
-        "INSERT INTO organizations (slug, name, account_id) VALUES ($1, $2, $3) RETURNING id",
-    )
-    .bind(unique_slug("cdom"))
-    .bind("Custom Domain Org")
-    .bind(account)
-    .fetch_one(pool)
-    .await
-    .expect("org");
+    let account = common::account_on_plan(pool, user, plan).await;
+    let org = common::insert_org_in(pool, account, "Custom Domain Org")
+        .await
+        .0;
     let domain = format!("status.{}.test", unique_slug("cd"));
     let (page,): (Uuid,) = sqlx::query_as(
         "INSERT INTO status_pages (org_id, slug, name, enabled, custom_domain, \

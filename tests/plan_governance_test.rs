@@ -16,7 +16,7 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uptimepage::config::AppConfig;
 use uptimepage::domain::quota::RegionCaps;
-use uptimepage::domain::{CheckSpec, ExpectedStatus, HeartbeatCheck, OrgId, Target, UserId};
+use uptimepage::domain::{CheckSpec, ExpectedStatus, HeartbeatCheck, OrgId, Role, Target, UserId};
 use uptimepage::quotas::effective::{plan_digest, region_targets, resolve_plans};
 use uptimepage::quotas::{PlanGoverned, QuotaService, governed_interval};
 use uptimepage::storage::admin::{AdminRepo, EnabledTargetStream};
@@ -39,37 +39,20 @@ async fn org_on_plan_watching(
     check: CheckSpec,
 ) -> (OrgId, Uuid, UserId) {
     let user = make_user(pool, "govern").await;
-    let (account,): (Uuid,) = sqlx::query_as(
-        "INSERT INTO accounts (owner_user_id, plan_id) VALUES ($1, $2) \
-         ON CONFLICT (owner_user_id) WHERE owner_user_id IS NOT NULL \
-         DO UPDATE SET plan_id = excluded.plan_id RETURNING id",
-    )
-    .bind(user.0)
-    .bind(plan)
-    .fetch_one(pool)
-    .await
-    .expect("account");
-    let (org,): (Uuid,) = sqlx::query_as(
-        "INSERT INTO organizations (slug, name, account_id) VALUES ($1, $2, $3) RETURNING id",
-    )
-    .bind(unique_slug("gov"))
-    .bind("Governed")
-    .bind(account)
-    .fetch_one(pool)
-    .await
-    .expect("org");
+    let account = common::account_on_plan(pool, user, plan).await;
+    let org = common::insert_org_in(pool, account, "Governed").await;
     let (target,): (Uuid,) = sqlx::query_as(
         "INSERT INTO targets (org_id, name, check_spec, interval_secs, enabled) \
          VALUES ($1, 'probe', $2, $3, true) RETURNING id",
     )
-    .bind(org)
+    .bind(org.0)
     // decode_targets_skipping silently drops a row whose spec will not parse.
     .bind(serde_json::to_value(check).expect("check spec"))
     .bind(interval_secs)
     .fetch_one(pool)
     .await
     .expect("target");
-    (OrgId(org), target, user)
+    (org, target, user)
 }
 
 async fn cleanup(pool: &PgPool, org: OrgId, user: UserId) {
@@ -1083,12 +1066,7 @@ async fn dropping_one_of_two_contacts_works_without_the_on_call_tier() {
         return;
     };
     let (org, _target, user) = org_on_plan(&pool, "free", 60).await;
-    sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'owner')")
-        .bind(user.0)
-        .bind(org.0)
-        .execute(&pool)
-        .await
-        .expect("membership");
+    common::insert_membership(&pool, user, org, Role::Owner).await;
     let a = seed_contact(&pool, org, user, "ca").await;
     let b = seed_contact(&pool, org, user, "cb").await;
 

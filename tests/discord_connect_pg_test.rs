@@ -9,11 +9,14 @@ use crate::common;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use common::{build_test_app_with_pg, make_user, pg_pool_from_env, unique_slug, with_session};
+use common::{
+    build_test_app_with_pg, insert_membership, insert_org, make_user, pg_pool_from_env,
+    with_session,
+};
 use tower::ServiceExt;
 use uptimepage::auth::oauth_state;
-use uptimepage::domain::OrgId;
 use uptimepage::domain::credential::DISCORD_CONNECT_PROVIDER;
+use uptimepage::domain::{OrgId, Role};
 
 fn discord_cfg(cfg: &mut uptimepage::config::AppConfig) {
     cfg.discord_oauth.client_id = "1234567890".into();
@@ -50,12 +53,7 @@ async fn get(app: &Router, path: &str) -> (StatusCode, Option<String>, String) {
 async fn member_app(pool: &sqlx::PgPool) -> (Router, OrgId) {
     let (app, org) = build_test_app_with_pg(pool.clone(), discord_cfg).await;
     let user = make_user(pool, "discord").await;
-    sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'owner')")
-        .bind(user.0)
-        .bind(org.0)
-        .execute(pool)
-        .await
-        .expect("seed membership");
+    insert_membership(pool, user, org, Role::Owner).await;
     (
         with_session(app, user, Some(org), Some("discord-session")),
         org,
@@ -150,15 +148,7 @@ async fn callback_rejects_cross_provider_and_foreign_org_states() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "cross-provider state");
 
-    let (foreign_org,): (uuid::Uuid,) = sqlx::query_as(
-        "WITH a AS (INSERT INTO accounts DEFAULT VALUES RETURNING id) \
-         INSERT INTO organizations (slug, name, account_id) \
-         SELECT $1, 'Foreign', a.id FROM a RETURNING id",
-    )
-    .bind(unique_slug("discf"))
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let foreign_org = insert_org(&pool, "Foreign").await.0;
     let s = oauth_state::generate_state();
     oauth_state::insert(
         &pool,

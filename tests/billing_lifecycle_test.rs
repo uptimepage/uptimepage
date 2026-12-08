@@ -13,7 +13,7 @@ use chrono::{DateTime, Duration, Utc};
 use common::{
     body_json, build_test_app_with_pg_store_anon_tweaked, build_test_app_with_pg_store_tweaked,
     default_http_check, drop_test_db, fresh_test_db, make_user, open_test_pool, pg_pool_from_env,
-    unique_slug, with_session,
+    with_session,
 };
 use common::{body_text, metric_value, metrics_handle};
 use serde_json::{Value, json};
@@ -29,7 +29,7 @@ use uptimepage::billing::provider::{
 use uptimepage::billing::{Actor, Billing, PlanRequest, set_plan};
 use uptimepage::config::AppConfig;
 use uptimepage::domain::{
-    AccountId, BillingStatus, CheckSpec, ExpectedStatus, Landing, OrgId, UserId,
+    AccountId, BillingStatus, CheckSpec, ExpectedStatus, Landing, OrgId, Role, UserId,
 };
 use uptimepage::email::{EmailTemplate, InMemoryEmailSender};
 use uptimepage::notifier::EmailDelivery;
@@ -128,25 +128,8 @@ async fn seed_prices(pool: &PgPool) {
 /// An account on `plan` with one org and `n` monitors.
 async fn account(pool: &PgPool, plan: &str, n: usize) -> (AccountId, OrgId, UserId) {
     let user = make_user(pool, "bill").await;
-    let (account,): (Uuid,) = sqlx::query_as(
-        "INSERT INTO accounts (owner_user_id, plan_id) VALUES ($1, $2) \
-         ON CONFLICT (owner_user_id) WHERE owner_user_id IS NOT NULL \
-         DO UPDATE SET plan_id = excluded.plan_id RETURNING id",
-    )
-    .bind(user.0)
-    .bind(plan)
-    .fetch_one(pool)
-    .await
-    .expect("account");
-    let (org,): (Uuid,) = sqlx::query_as(
-        "INSERT INTO organizations (slug, name, account_id) VALUES ($1, $2, $3) RETURNING id",
-    )
-    .bind(unique_slug("bil"))
-    .bind("Billed")
-    .bind(account)
-    .fetch_one(pool)
-    .await
-    .expect("org");
+    let account = common::account_on_plan(pool, user, plan).await;
+    let org = common::insert_org_in(pool, account, "Billed").await;
     let spec = serde_json::to_value(CheckSpec::Http(default_http_check(
         "https://example.com".parse().expect("url"),
         ExpectedStatus::Exact(200),
@@ -157,7 +140,7 @@ async fn account(pool: &PgPool, plan: &str, n: usize) -> (AccountId, OrgId, User
             "INSERT INTO targets (org_id, name, check_spec, interval_secs, enabled, created_at) \
              VALUES ($1, $2, $3, 300, true, now() - make_interval(secs => $4))",
         )
-        .bind(org)
+        .bind(org.0)
         .bind(format!("m{i}"))
         .bind(&spec)
         .bind((1000 - i) as f64)
@@ -165,7 +148,7 @@ async fn account(pool: &PgPool, plan: &str, n: usize) -> (AccountId, OrgId, User
         .await
         .expect("target");
     }
-    (AccountId(account), OrgId(org), user)
+    (account, org, user)
 }
 
 fn snapshot(
@@ -3228,24 +3211,10 @@ async fn only_the_payer_sees_or_moves_the_subscription() {
     )
     .await;
     let owner = make_user(&pool, "payer").await;
-    sqlx::query(
-        "UPDATE organizations SET account_id = a.id FROM accounts a \
-         WHERE organizations.id = $1 AND a.owner_user_id = $2",
-    )
-    .bind(org.0)
-    .bind(owner.0)
-    .execute(&pool)
-    .await
-    .expect("point the org at the payer's account");
+    common::move_to_account_of(&pool, org, owner).await;
     let member = make_user(&pool, "member").await;
-    for (user, role) in [(owner, "owner"), (member, "owner")] {
-        sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, $3)")
-            .bind(user.0)
-            .bind(org.0)
-            .bind(role)
-            .execute(&pool)
-            .await
-            .expect("membership");
+    for user in [owner, member] {
+        common::insert_membership(&pool, user, org, Role::Owner).await;
     }
 
     let as_member = with_session(app.clone(), member, Some(org), None);
@@ -3757,12 +3726,7 @@ async fn a_blocked_deletion_leaves_the_subscription_alone() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let member = make_user(&pool, "member").await;
-    sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'member')")
-        .bind(member.0)
-        .bind(org.0)
-        .execute(&pool)
-        .await
-        .expect("membership");
+    common::insert_membership(&pool, member, org, Role::Member).await;
     let before = row(&pool, account).await;
 
     let resp = app
@@ -3861,12 +3825,7 @@ async fn the_billing_page_shows_the_plans_and_only_the_payers_controls() {
 
     // A member of the org sees where it stands, not the buttons.
     let member = make_user(&pool, "member").await;
-    sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'member')")
-        .bind(member.0)
-        .bind(org.0)
-        .execute(&pool)
-        .await
-        .expect("membership");
+    common::insert_membership(&pool, member, org, Role::Member).await;
     let (anon, _) = build_test_app_with_pg_store_anon_tweaked(
         pool.clone(),
         |_| {},

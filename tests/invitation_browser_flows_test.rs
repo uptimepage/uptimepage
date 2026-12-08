@@ -18,7 +18,7 @@ use uptimepage::domain::{ChannelKind, OrgId, Role, UserId, generate_signup_slug}
 use uptimepage::storage::orgs::create_signup_org_with_owner_in_tx;
 use uuid::Uuid;
 
-use crate::common::MIGRATOR;
+use crate::common::{MIGRATOR, latest_session_active_org, session_active_org};
 
 async fn fresh_pg() -> Option<(String, String)> {
     common::fresh_test_db("inv_flows").await
@@ -107,16 +107,6 @@ async fn role_and_signup_org(pool: &sqlx::PgPool, email: &str) -> (String, Optio
     .fetch_one(pool)
     .await
     .expect("the account exists")
-}
-
-async fn active_org_of_latest_session(pool: &sqlx::PgPool, user: UserId) -> Option<Uuid> {
-    sqlx::query_scalar(
-        "SELECT active_org_id FROM sessions WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1",
-    )
-    .bind(user.0)
-    .fetch_one(pool)
-    .await
-    .unwrap()
 }
 
 async fn membership_count(pool: &sqlx::PgPool, org: OrgId, user: UserId) -> i64 {
@@ -360,13 +350,7 @@ async fn magic_verify_existing_user_auto_accepts_and_lands_in_org() {
     );
     assert_eq!(membership_count(&pool, org, invitee).await, 1);
     // Session row carries the joined org as active.
-    let active: Option<Uuid> = sqlx::query_scalar(
-        "SELECT active_org_id FROM sessions WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1",
-    )
-    .bind(invitee.0)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let active = latest_session_active_org(&pool, invitee).await;
     assert_eq!(active, Some(org.0));
 
     common::drop_test_db(&name).await;
@@ -559,7 +543,7 @@ async fn magic_verify_plain_login_resolves_active_org() {
     assert!(status.is_redirection());
     // Regression pin: magic sessions used to be minted with NULL active_org,
     // which CurrentOrg rejects.
-    assert_eq!(active_org_of_latest_session(&pool, user).await, Some(org.0));
+    assert_eq!(latest_session_active_org(&pool, user).await, Some(org.0));
     assert!(
         seeded_channels(&state, org).await.is_empty(),
         "a returning sign-in opens nothing, so it seeds nothing"
@@ -600,7 +584,7 @@ async fn magic_verify_orgless_user_opens_a_personal_org_with_its_alert_channel()
     let (role, _) = role_and_signup_org(&pool, "orphan11@example.test").await;
     assert_eq!(role, "owner", "an org of their own");
     let org = OrgId(
-        active_org_of_latest_session(&pool, user)
+        latest_session_active_org(&pool, user)
             .await
             .expect("opens in it"),
     );
@@ -772,12 +756,7 @@ async fn get_accept_rotates_session_active_org() {
     )
     .await;
     assert!(status.is_redirection());
-    let active: Option<Uuid> =
-        sqlx::query_scalar("SELECT active_org_id FROM sessions WHERE id_hash = $1")
-            .bind(&id_hash)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let active = session_active_org(&pool, &id_hash).await;
     assert_eq!(active, Some(org.0), "session must open in the joined org");
 
     common::drop_test_db(&name).await;

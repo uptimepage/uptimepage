@@ -11,20 +11,6 @@ use uptimepage::storage::{
 };
 use uuid::Uuid;
 
-async fn seed_org(pool: &PgPool) -> OrgId {
-    let slug = format!("ma{}", Uuid::now_v7().simple());
-    let (id,): (Uuid,) = sqlx::query_as(
-        "WITH a AS (INSERT INTO accounts (plan_id) VALUES ('free') RETURNING id) \
-         INSERT INTO organizations (slug, name, account_id) \
-         SELECT $1, 'seeded', a.id FROM a RETURNING id",
-    )
-    .bind(&slug[..slug.len().min(30)])
-    .fetch_one(pool)
-    .await
-    .expect("seed org");
-    OrgId(id)
-}
-
 async fn seed_target(pool: &PgPool, org: OrgId) -> Uuid {
     let (id,): (Uuid,) = sqlx::query_as(
         "INSERT INTO targets (org_id, name, check_spec, interval_secs) \
@@ -62,7 +48,7 @@ async fn lifecycle_records_who_did_what() {
     let Some(pool) = pg_pool_from_env().await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "seeded").await;
     let author = make_user(&pool, "author").await;
     let editor = make_user(&pool, "editor").await;
     let store = PgMaintenanceStore::new(pool.clone());
@@ -156,7 +142,7 @@ async fn a_cancelled_window_leaves_every_live_view() {
     let Some(pool) = pg_pool_from_env().await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "seeded").await;
     let target = seed_target(&pool, org).await;
     let store = PgMaintenanceStore::new(pool.clone());
 
@@ -221,7 +207,7 @@ async fn past_is_ordered_by_when_a_window_became_history() {
     let Some(pool) = pg_pool_from_env().await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "seeded").await;
     let store = PgMaintenanceStore::new(pool.clone());
     let window = |from_hours: i64, to_hours: i64| NewMaintenanceWindow {
         title: "w".into(),
@@ -302,8 +288,8 @@ async fn published_targets_follow_page_and_monitor_holds() {
     let Some(pool) = pg_pool_from_env().await else {
         return;
     };
-    let org = seed_org(&pool).await;
-    let other_org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "seeded").await;
+    let other_org = common::insert_org(&pool, "seeded").await;
     let shown = seed_target(&pool, org).await;
     let on_draft_page = seed_target(&pool, org).await;
     let on_held_page = seed_target(&pool, org).await;
@@ -339,7 +325,7 @@ async fn listing_loads_each_windows_components() {
     let Some(pool) = pg_pool_from_env().await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "seeded").await;
     let (a, b) = (seed_target(&pool, org).await, seed_target(&pool, org).await);
     let store = PgMaintenanceStore::new(pool.clone());
     let both = store
@@ -389,7 +375,7 @@ async fn closing_a_running_window_is_audited_and_cannot_repeat() {
     let Some(pool) = pg_pool_from_env().await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "seeded").await;
     let actor = make_user(&pool, "ender").await;
     let store = PgMaintenanceStore::new(pool.clone());
     let running = store
@@ -448,7 +434,7 @@ async fn a_finished_window_cannot_be_cancelled_and_upcoming_lists_soonest_first(
     let Some(pool) = pg_pool_from_env().await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "seeded").await;
     let store = PgMaintenanceStore::new(pool.clone());
     let over = store
         .create(org, running_window(vec![]), WriteSource::Ui, None)

@@ -5,8 +5,10 @@
 use crate::common;
 
 use chrono::{DateTime, Utc};
-use common::{drop_test_db, fresh_test_db, open_test_pool};
-use uptimepage::domain::UserId;
+use common::{
+    drop_test_db, fresh_test_db, insert_membership, insert_org_with_slug, open_test_pool,
+};
+use uptimepage::domain::{Role, UserId};
 use uuid::Uuid;
 
 use crate::common::MIGRATOR;
@@ -24,22 +26,9 @@ async fn seed_user_with_org(pool: &sqlx::PgPool, email: &str, slug: &str) -> (Uu
     .fetch_one(pool)
     .await
     .unwrap();
-    let (org_id,): (Uuid,) = sqlx::query_as(
-        "WITH a AS (INSERT INTO accounts DEFAULT VALUES RETURNING id) \
-         INSERT INTO organizations (slug, name, account_id) \
-         SELECT $1, 'Test Org', a.id FROM a RETURNING id",
-    )
-    .bind(slug)
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'owner')")
-        .bind(user_id)
-        .bind(org_id)
-        .execute(pool)
-        .await
-        .unwrap();
-    (user_id, org_id)
+    let org = insert_org_with_slug(pool, slug, "Test Org").await;
+    insert_membership(pool, UserId(user_id), org, Role::Owner).await;
+    (user_id, org.0)
 }
 
 #[tokio::test]

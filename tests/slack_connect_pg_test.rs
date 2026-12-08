@@ -9,11 +9,14 @@ use crate::common;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use common::{build_test_app_with_pg, make_user, pg_pool_from_env, unique_slug, with_session};
+use common::{
+    build_test_app_with_pg, insert_membership, insert_org, make_user, pg_pool_from_env,
+    unique_slug, with_session,
+};
 use tower::ServiceExt;
 use uptimepage::auth::oauth_state;
-use uptimepage::domain::OrgId;
 use uptimepage::domain::credential::SLACK_CONNECT_PROVIDER;
+use uptimepage::domain::{OrgId, Role};
 
 fn slack_cfg(cfg: &mut uptimepage::config::AppConfig) {
     cfg.slack_oauth.client_id = "123.456".into();
@@ -50,12 +53,7 @@ async fn get(app: &Router, path: &str) -> (StatusCode, Option<String>, String) {
 async fn member_app(pool: &sqlx::PgPool) -> (Router, OrgId) {
     let (app, org) = build_test_app_with_pg(pool.clone(), slack_cfg).await;
     let user = make_user(pool, "slack").await;
-    sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'owner')")
-        .bind(user.0)
-        .bind(org.0)
-        .execute(pool)
-        .await
-        .expect("seed membership");
+    insert_membership(pool, user, org, Role::Owner).await;
     (
         with_session(app, user, Some(org), Some("slack-session")),
         org,
@@ -156,15 +154,7 @@ async fn callback_rejects_state_minted_for_a_foreign_org() {
     };
     let (app, _org) = member_app(&pool).await;
 
-    let (foreign_org,): (uuid::Uuid,) = sqlx::query_as(
-        "WITH a AS (INSERT INTO accounts DEFAULT VALUES RETURNING id) \
-         INSERT INTO organizations (slug, name, account_id) \
-         SELECT $1, 'Foreign', a.id FROM a RETURNING id",
-    )
-    .bind(unique_slug("slackf"))
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let foreign_org = insert_org(&pool, "Foreign").await.0;
 
     let s = oauth_state::generate_state();
     oauth_state::insert(

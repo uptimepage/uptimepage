@@ -34,20 +34,6 @@ use uuid::Uuid;
 
 use crate::common::default_http_check;
 
-async fn seed_org(pool: &PgPool) -> OrgId {
-    let slug = format!("mh-{}", Uuid::now_v7().simple());
-    let (id,): (Uuid,) = sqlx::query_as(
-        "WITH a AS (INSERT INTO accounts DEFAULT VALUES RETURNING id) \
-         INSERT INTO organizations (slug, name, account_id) \
-         SELECT $1, 'Maintenance history', a.id FROM a RETURNING id",
-    )
-    .bind(&slug[..30])
-    .fetch_one(pool)
-    .await
-    .expect("insert org");
-    OrgId(id)
-}
-
 async fn seed_target(pool: &PgPool, org: OrgId, name: &str) -> Uuid {
     let store = PostgresTargetStore::from_pool(pool.clone(), None);
     let url = Url::parse("https://example.com/").unwrap();
@@ -213,7 +199,7 @@ async fn a_page_lists_the_windows_that_ran_on_its_components() {
     let Some(ch) = common::ch_client_from_env().await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "Maintenance history").await;
     with_org_cleanup(&pool, org, async {
         let on_page = seed_target(&pool, org, "mh-on-page").await;
         let elsewhere = seed_target(&pool, org, "mh-elsewhere").await;
@@ -294,7 +280,7 @@ async fn the_merged_history_pages_through_both_kinds_without_a_gap() {
     let Some(ch) = common::ch_client_from_env().await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "Maintenance history").await;
     with_org_cleanup(&pool, org, async {
         let target = seed_target(&pool, org, "mh-merge").await;
         let page = seed_page(&pool, org, target).await;
@@ -391,7 +377,7 @@ async fn a_page_keeps_what_it_showed_after_the_monitor_leaves_it() {
     let Some(ch) = common::ch_client_from_env().await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "Maintenance history").await;
     with_org_cleanup(&pool, org, async {
         let removed = seed_target(&pool, org, "mh-removed").await;
         let deleted = seed_target(&pool, org, "mh-deleted").await;
@@ -506,7 +492,7 @@ async fn a_window_day_reads_as_maintenance_and_the_page_carries_its_updates() {
     let Some(ch) = common::ch_client_from_env().await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "Maintenance history").await;
     with_org_cleanup(&pool, org, async {
         let target = seed_target(&pool, org, "mh-planned").await;
         let page = seed_page(&pool, org, target).await;
@@ -576,7 +562,7 @@ async fn an_incident_under_a_running_window_leaves_the_banner_to_the_window() {
     let Some(ch) = common::ch_client_from_env().await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "Maintenance history").await;
     with_org_cleanup(&pool, org, async {
         let target = seed_target(&pool, org, "mh-held").await;
         let page = seed_page(&pool, org, target).await;
@@ -617,7 +603,7 @@ async fn a_running_window_that_drops_a_monitor_stays_in_that_page_history() {
     let Some(ch) = common::ch_client_from_env().await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "Maintenance history").await;
     with_org_cleanup(&pool, org, async {
         let on_page = seed_target(&pool, org, "mh-dropped").await;
         let elsewhere = seed_target(&pool, org, "mh-still-covered").await;
@@ -702,7 +688,7 @@ async fn a_monitor_counts_as_under_maintenance_only_while_it_was_in_the_window()
     let Some(ch) = common::ch_client_from_env().await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "Maintenance history").await;
     with_org_cleanup(&pool, org, async {
         let on_page = seed_target(&pool, org, "mh-rejoined").await;
         let elsewhere = seed_target(&pool, org, "mh-stays").await;
@@ -812,7 +798,7 @@ async fn a_page_lists_a_window_its_monitor_left_before_the_page_had_it() {
     let Some(ch) = common::ch_client_from_env().await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "Maintenance history").await;
     with_org_cleanup(&pool, org, async {
         let dropped = seed_target(&pool, org, "mh-dropped-first").await;
         let stays = seed_target(&pool, org, "mh-stays-in").await;
@@ -897,7 +883,7 @@ async fn deleting_a_monitor_while_a_window_drops_it_lets_both_finish() {
     let Some(pool) = common::pg_pool_from_env().await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "Maintenance history").await;
     with_org_cleanup(&pool, org, async {
         let doomed = seed_target(&pool, org, "mh-doomed").await;
         let stays = seed_target(&pool, org, "mh-survivor").await;
@@ -1002,7 +988,7 @@ async fn deleting_a_monitor_another_edit_just_added_lets_both_finish() {
     let Some(pool) = common::pg_pool_from_env().await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "Maintenance history").await;
     with_org_cleanup(&pool, org, async {
         let added = seed_target(&pool, org, "mh-added").await;
         let stays = seed_target(&pool, org, "mh-kept").await;
@@ -1124,7 +1110,7 @@ async fn deleting_a_monitor_while_a_page_removes_it_lets_both_finish() {
     let Some(pool) = common::pg_pool_from_env().await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "Maintenance history").await;
     with_org_cleanup(&pool, org, async {
         let doomed = seed_target(&pool, org, "mh-removed-and-deleted").await;
         let page = seed_page(&pool, org, doomed).await;
@@ -1199,7 +1185,7 @@ async fn a_change_to_a_kept_incident_reaches_the_page_that_kept_it() {
     let Some(pool) = common::pg_pool_from_env().await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "Maintenance history").await;
     with_org_cleanup(&pool, org, async {
         let target = seed_target(&pool, org, "mh-kept-incident").await;
         let page = seed_page(&pool, org, target).await;
@@ -1239,7 +1225,7 @@ async fn the_archive_lists_a_window_that_ran_into_its_span() {
     let Some(ch) = common::ch_client_from_env().await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "Maintenance history").await;
     with_org_cleanup(&pool, org, async {
         let target = seed_target(&pool, org, "mh-long-window").await;
         let page = seed_page(&pool, org, target).await;
@@ -1277,7 +1263,7 @@ async fn a_page_keeps_a_window_that_ran_into_its_span_when_the_monitor_leaves() 
     let Some(ch) = common::ch_client_from_env().await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "Maintenance history").await;
     with_org_cleanup(&pool, org, async {
         let target = seed_target(&pool, org, "mh-long-kept").await;
         let page = seed_page(&pool, org, target).await;

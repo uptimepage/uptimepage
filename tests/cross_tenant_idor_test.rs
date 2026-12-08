@@ -19,7 +19,7 @@ use common::{
     build_saas_router_with_pg_targets, default_http_check, make_user, unique_slug, with_session,
 };
 use tower::ServiceExt;
-use uptimepage::domain::{CheckSpec, ExpectedStatus, NewStatusPage, NewTarget, WriteSource};
+use uptimepage::domain::{CheckSpec, ExpectedStatus, NewStatusPage, NewTarget, Role, WriteSource};
 use uptimepage::storage::{
     PgStatusPageStore, PostgresTargetStore, StatusPageStore, TargetStore, create_org_with_owner,
 };
@@ -323,12 +323,7 @@ async fn non_owner_member_cannot_mutate_status_pages() {
         .expect("org")
         .id;
     // An active, non-owner membership for the same org.
-    sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'member')")
-        .bind(member.0)
-        .bind(org.0)
-        .execute(&pool)
-        .await
-        .expect("seed member");
+    common::insert_membership(&pool, member, org, Role::Member).await;
 
     let page = PgStatusPageStore::new(pool.clone())
         .create(

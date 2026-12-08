@@ -8,7 +8,7 @@ use crate::common;
 
 use std::time::Duration;
 
-use common::{default_http_check, make_user, unique_slug};
+use common::{default_http_check, insert_membership, make_user, session_active_org, unique_slug};
 use uptimepage::domain::{
     CheckSpec, ExpectedStatus, NewStatusPage, NewTarget, OrgId, Role, UserId, WriteSource,
 };
@@ -362,12 +362,7 @@ async fn remove_member_refuses_the_owner_of_the_paying_account() {
         .await
         .unwrap()
         .unwrap();
-    sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'owner')")
-        .bind(other.0)
-        .bind(org.id.0)
-        .execute(&pool)
-        .await
-        .unwrap();
+    insert_membership(&pool, other, org.id, Role::Owner).await;
 
     assert_eq!(
         remove_member(&pool, org.id, payer, payer).await.unwrap(),
@@ -404,12 +399,7 @@ async fn remove_member_succeeds_when_other_owners_exist() {
         .unwrap()
         .unwrap();
     // Manually add `b` as a second owner (no public API yet).
-    sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'owner')")
-        .bind(b.0)
-        .bind(org.id.0)
-        .execute(&pool)
-        .await
-        .unwrap();
+    insert_membership(&pool, b, org.id, Role::Owner).await;
 
     let outcome = remove_member(&pool, org.id, a, b).await.unwrap();
     assert_eq!(outcome, RemoveOutcome::Removed);
@@ -460,12 +450,7 @@ async fn removing_a_member_clears_the_monitors_they_owned() {
         .await
         .unwrap()
         .unwrap();
-    sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'member')")
-        .bind(member.0)
-        .bind(org.id.0)
-        .execute(&pool)
-        .await
-        .unwrap();
+    insert_membership(&pool, member, org.id, Role::Member).await;
 
     let store = PostgresTargetStore::from_pool(pool.clone(), None);
     let theirs = store
@@ -1166,21 +1151,11 @@ async fn deleting_an_org_repoints_sessions_pinned_to_it() {
     soft_delete_org(&pool, doomed.id, user).await.unwrap();
 
     // Otherwise the session names a tombstone and every page 403s.
-    let (moved,): (Option<Uuid>,) =
-        sqlx::query_as("SELECT active_org_id FROM sessions WHERE id_hash = $1")
-            .bind(&live)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let moved = session_active_org(&pool, &live).await;
     assert_eq!(moved, Some(keep.id.0));
 
     // An expired session can never be presented.
-    let (untouched,): (Option<Uuid>,) =
-        sqlx::query_as("SELECT active_org_id FROM sessions WHERE id_hash = $1")
-            .bind(&expired)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let untouched = session_active_org(&pool, &expired).await;
     assert_eq!(untouched, Some(doomed.id.0));
 
     sqlx::query("DELETE FROM users WHERE id = $1")
@@ -1291,12 +1266,7 @@ async fn restore_readopts_sessions_the_delete_orphaned() {
     soft_delete_org_for_user(&pool, shared.id, owner)
         .await
         .unwrap();
-    let (orphaned,): (Option<Uuid>,) =
-        sqlx::query_as("SELECT active_org_id FROM sessions WHERE id_hash = $1")
-            .bind(&hash)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let orphaned = session_active_org(&pool, &hash).await;
     assert_eq!(orphaned, None);
 
     // Or the member keeps failing `CurrentOrg` until they sign in again.
@@ -1312,12 +1282,7 @@ async fn restore_readopts_sessions_the_delete_orphaned() {
         .unwrap(),
         RestoreOutcome::Restored(_)
     ));
-    let (readopted,): (Option<Uuid>,) =
-        sqlx::query_as("SELECT active_org_id FROM sessions WHERE id_hash = $1")
-            .bind(&hash)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let readopted = session_active_org(&pool, &hash).await;
     assert_eq!(readopted, Some(shared.id.0));
 
     sqlx::query("DELETE FROM users WHERE id = ANY($1)")

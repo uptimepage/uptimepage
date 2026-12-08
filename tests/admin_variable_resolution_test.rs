@@ -5,7 +5,6 @@
 
 use crate::common;
 
-use sqlx::PgPool;
 use uptimepage::domain::{CheckSpec, NewVariable, OrgId};
 use uptimepage::storage::{AdminRepo, CreateVariableOutcome, PgVariableStore, VariableStore};
 use uuid::Uuid;
@@ -26,19 +25,6 @@ fn var_check_spec() -> serde_json::Value {
         "headers": {"x-api-key": "{{api_key}}"},
         "verify_tls": true,
     })
-}
-
-async fn seed_org(pool: &PgPool, slug: &str) -> Uuid {
-    let (org_id,): (Uuid,) = sqlx::query_as(
-        "WITH a AS (INSERT INTO accounts DEFAULT VALUES RETURNING id) \
-         INSERT INTO organizations (slug, name, account_id) \
-         SELECT $1, 's', a.id FROM a RETURNING id",
-    )
-    .bind(slug)
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    org_id
 }
 
 fn http(check: &CheckSpec) -> &uptimepage::domain::HttpCheck {
@@ -63,11 +49,7 @@ async fn region_pull_resolves_variables_and_etag_tracks_them() {
         .execute(&pool)
         .await
         .unwrap();
-    let org = seed_org(
-        &pool,
-        &format!("avar-{}", &Uuid::new_v4().simple().to_string()[..8]),
-    )
-    .await;
+    let org = common::insert_org(&pool, "s").await.0;
 
     let store = PgVariableStore::new(pool.clone(), Some(test_cipher()));
     store

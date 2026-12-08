@@ -42,19 +42,6 @@ pub(crate) async fn done(pool: PgPool, name: &str) {
     drop_test_db(name).await;
 }
 
-async fn seed_org(pool: &PgPool) -> Uuid {
-    let slug = unique_slug("sub-org");
-    sqlx::query_scalar(
-        "WITH a AS (INSERT INTO accounts DEFAULT VALUES RETURNING id) \
-         INSERT INTO organizations (slug, name, account_id) \
-         SELECT $1, 'sub', a.id FROM a RETURNING id",
-    )
-    .bind(slug)
-    .fetch_one(pool)
-    .await
-    .unwrap()
-}
-
 async fn seed_target(pool: &PgPool, org: Uuid, name: &str) -> Uuid {
     sqlx::query_scalar(
         r#"INSERT INTO targets (org_id, name, check_spec, interval_secs)
@@ -243,7 +230,7 @@ async fn subscribe_confirm_unsubscribe_roundtrip() {
     let Some(pool) = pg_pool_from_env().await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "sub").await.0;
     let page = seed_page(&pool, org).await;
     let email = format!("{}@example.com", unique_slug("rt"));
     let new = || NewSubscriber {
@@ -293,7 +280,7 @@ async fn an_update_reaches_verified_subscribers_inside_the_lookback_once() {
     let Some((pool, name)) = isolated("subfresh").await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "sub").await.0;
     let target = seed_target(&pool, org, "mon").await;
     let page = seed_page(&pool, org).await;
     add_component(&pool, org, page, target).await;
@@ -355,7 +342,7 @@ async fn a_mail_links_the_custom_domain_only_once_it_is_activated_on_a_plan_that
     let Some((pool, name)) = isolated("subcd").await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "sub").await.0;
     let target = seed_target(&pool, org, "mon").await;
     let page = seed_page(&pool, org).await;
     add_component(&pool, org, page, target).await;
@@ -422,7 +409,7 @@ async fn a_page_incident_reaches_only_the_subscribers_of_its_pages() {
     let Some((pool, name)) = isolated("subposted").await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "sub").await.0;
     let posted_page = seed_page(&pool, org).await;
     let other_page = seed_page(&pool, org).await;
     let told = confirmed_subscriber(&pool, org, posted_page, "told@example.com").await;
@@ -467,7 +454,7 @@ async fn an_unpublished_incident_tells_only_its_resolved_closer() {
     let Some((pool, name)) = isolated("subunpub").await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "sub").await.0;
     let target = seed_target(&pool, org, "mon").await;
     let page = seed_page(&pool, org).await;
     add_component(&pool, org, page, target).await;
@@ -532,7 +519,7 @@ async fn maintenance_tells_scheduled_and_completed_inside_the_lookback_and_never
     let Some((pool, name)) = isolated("submaint").await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "sub").await.0;
     let target = seed_target(&pool, org, "mon").await;
     let page = seed_page(&pool, org).await;
     add_component(&pool, org, page, target).await;
@@ -584,7 +571,7 @@ async fn a_page_that_is_not_served_mails_its_subscribers_nothing() {
     let Some((pool, name)) = isolated("subquiet").await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "sub").await.0;
     let target = seed_target(&pool, org, "mon").await;
     let page = seed_page(&pool, org).await;
     add_component(&pool, org, page, target).await;
@@ -660,7 +647,7 @@ async fn a_german_page_mails_its_subscribers_in_german() {
     let Some((pool, name)) = isolated("subde").await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "sub").await.0;
     let target = seed_target(&pool, org, "mon").await;
     let page = seed_page(&pool, org).await;
     sqlx::query("UPDATE status_pages SET public_locale = 'de' WHERE id = $1")
@@ -700,7 +687,7 @@ async fn a_page_with_a_zone_states_its_maintenance_window_in_that_zone() {
     let Some((pool, name)) = isolated("subtz").await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "sub").await.0;
     let target = seed_target(&pool, org, "mon").await;
     let page = seed_page(&pool, org).await;
     sqlx::query("UPDATE status_pages SET public_timezone = 'Asia/Tokyo' WHERE id = $1")
@@ -741,7 +728,7 @@ async fn the_mail_carries_the_credit_only_where_the_plan_keeps_the_badge() {
     let Some((pool, name)) = isolated("subcr").await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "sub").await.0;
     let target = seed_target(&pool, org, "mon").await;
     let page = seed_page(&pool, org).await;
     sqlx::query("UPDATE status_pages SET public_show_powered_by = false WHERE id = $1")
@@ -789,7 +776,7 @@ async fn a_webhook_subscriber_gets_every_update_including_the_platforms_own() {
     let Some((pool, name)) = isolated("subhook").await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "sub").await.0;
     let target = seed_target(&pool, org, "mon").await;
     let page = seed_page(&pool, org).await;
     add_component(&pool, org, page, target).await;
@@ -856,7 +843,7 @@ async fn a_late_update_reaches_a_page_whose_monitor_left_the_window_before_the_p
     let Some((pool, name)) = isolated("subleft").await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "sub").await.0;
     let target = seed_target(&pool, org, "mon").await;
     let page = seed_page(&pool, org).await;
     let sub = confirmed_subscriber(&pool, org, page, "left@example.com").await;
@@ -893,7 +880,7 @@ async fn a_maintenance_update_reaches_each_subscriber_once_and_keeps_reaching_a_
     let Some((pool, name)) = isolated("subkeptmw").await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "sub").await.0;
     let target = seed_target(&pool, org, "mon").await;
     let page = seed_page(&pool, org).await;
     add_component(&pool, org, page, target).await;
@@ -979,7 +966,7 @@ async fn a_page_that_kept_an_incident_hears_how_it_ended() {
     let Some((pool, name)) = isolated("subkept").await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "sub").await.0;
     let target = seed_target(&pool, org, "mon").await;
     let page = seed_page(&pool, org).await;
     let sub = confirmed_subscriber(&pool, org, page, "kept@example.com").await;
@@ -1049,7 +1036,7 @@ async fn a_later_resolved_update_does_not_hide_the_closing_one_from_a_kept_page(
     let Some((pool, name)) = isolated("subrestate").await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "sub").await.0;
     let target = seed_target(&pool, org, "mon").await;
     let page = seed_page(&pool, org).await;
     let sub = confirmed_subscriber(&pool, org, page, "late@example.com").await;
@@ -1119,7 +1106,7 @@ struct Outage {
 }
 
 async fn five_down(pool: &PgPool, opened_mins_ago: i32) -> Outage {
-    let org = seed_org(pool).await;
+    let org = common::insert_org(pool, "sub").await.0;
     let page = seed_page(pool, org).await;
     let mut incidents = Vec::new();
     for name in ["Website", "API", "Dashboard", "Checkout", "Webhooks"] {
@@ -1328,7 +1315,7 @@ async fn two_instances_fan_out_one_notice_once() {
     let Some((pool, name)) = isolated("subfan").await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "sub").await.0;
     let target = seed_target(&pool, org, "mon").await;
     let page = seed_page(&pool, org).await;
     add_component(&pool, org, page, target).await;
@@ -1395,7 +1382,7 @@ async fn two_instances_with_a_sender_slower_than_the_lease_send_each_delivery_on
     let Some((pool, name)) = isolated("sublease").await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "sub").await.0;
     let page = seed_page(&pool, org).await;
     let emails = subscribers_for(&pool, org, page, 3).await;
     for i in 0..4 {
@@ -1444,7 +1431,7 @@ async fn a_stopped_workers_rows_go_to_another_and_its_late_write_changes_nothing
     let Some((pool, name)) = isolated("substopped").await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "sub").await.0;
     let target = seed_target(&pool, org, "mon").await;
     let page = seed_page(&pool, org).await;
     add_component(&pool, org, page, target).await;
@@ -1500,7 +1487,7 @@ async fn concurrent_claims_never_split_one_notice() {
     let Some((pool, name)) = isolated("subsplit").await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "sub").await.0;
     let target = seed_target(&pool, org, "mon").await;
     let page = seed_page(&pool, org).await;
     add_component(&pool, org, page, target).await;
@@ -1577,7 +1564,7 @@ async fn a_send_held_back_by_pacing_uses_no_attempt() {
     let Some((pool, name)) = isolated("subpaced").await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "sub").await.0;
     let target = seed_target(&pool, org, "mon").await;
     let page = seed_page(&pool, org).await;
     add_component(&pool, org, page, target).await;
@@ -1710,7 +1697,7 @@ impl EmailSender for Flaky {
 }
 
 async fn one_update_to(pool: &PgPool, subscribers: usize) -> (Uuid, Uuid) {
-    let org = seed_org(pool).await;
+    let org = common::insert_org(pool, "sub").await.0;
     let target = seed_target(pool, org, "mon").await;
     let page = seed_page(pool, org).await;
     add_component(pool, org, page, target).await;
@@ -2095,7 +2082,7 @@ async fn receiver(answers: Vec<(u16, Option<&'static str>)>) -> String {
 /// A page whose one subscriber is a webhook at a receiver answering with
 /// `answers`, with one update to tell it.
 async fn update_to_receiver(pool: &PgPool, answers: Vec<(u16, Option<&'static str>)>) -> Uuid {
-    let org = seed_org(pool).await;
+    let org = common::insert_org(pool, "sub").await.0;
     let target = seed_target(pool, org, "mon").await;
     let page = seed_page(pool, org).await;
     add_component(pool, org, page, target).await;
@@ -2197,7 +2184,7 @@ async fn the_cutover_sends_nothing_already_told_and_still_ends_what_is_open() {
     confirmed_subscriber(&pool, closed.org, closed.page, "closed@example.com").await;
     let open = five_down(&pool, 3).await;
     confirmed_subscriber(&pool, open.org, open.page, "open@example.com").await;
-    let manual = seed_org(&pool).await;
+    let manual = common::insert_org(&pool, "sub").await.0;
     let manual_page = seed_page(&pool, manual).await;
     confirmed_subscriber(&pool, manual, manual_page, "manual@example.com").await;
     let declared: Uuid = sqlx::query_scalar(
@@ -2283,7 +2270,7 @@ async fn a_pages_first_subscriber_gets_no_backlog() {
     let Some((pool, name)) = isolated("subfirst").await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "sub").await.0;
     let target = seed_target(&pool, org, "mon").await;
     let page = seed_page(&pool, org).await;
     add_component(&pool, org, page, target).await;
@@ -2317,7 +2304,7 @@ async fn a_monitor_that_flapped_back_in_is_one_component() {
     let Some((pool, name)) = isolated("subflap").await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "sub").await.0;
     let page = seed_page(&pool, org).await;
     let target = seed_target(&pool, org, "API").await;
     add_component(&pool, org, page, target).await;
@@ -2441,7 +2428,7 @@ async fn a_page_that_kept_a_monitor_incident_mails_its_automatic_closer() {
     let Some((pool, name)) = isolated("subkeptauto").await else {
         return;
     };
-    let org = seed_org(&pool).await;
+    let org = common::insert_org(&pool, "sub").await.0;
     let target = seed_target(&pool, org, "mon").await;
     let page = seed_page(&pool, org).await;
     let sub = confirmed_subscriber(&pool, org, page, "keptauto@example.com").await;

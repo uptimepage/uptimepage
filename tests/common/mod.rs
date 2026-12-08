@@ -20,7 +20,7 @@ use uptimepage::config::{
     SchedulerConfig, SecurityConfig, TransactionalEmailConfig,
 };
 use uptimepage::domain::{
-    CheckSpec, ExpectedStatus, HttpCheck, HttpMethod, OrgId, PageRef, Target, WriteSource,
+    CheckSpec, ExpectedStatus, HttpCheck, HttpMethod, OrgId, PageRef, Role, Target, WriteSource,
 };
 use uptimepage::email::{EmailSender, build_email_sender};
 use uptimepage::http_client::{HttpClients, build_clients};
@@ -39,6 +39,9 @@ use uptimepage::worker::host_throttle::HostThrottle;
 use uptimepage::worker::rdap::RdapClient;
 use uptimepage::worker::rdap_singleflight::RdapSingleflight;
 use uptimepage::worker::{ResultFanout, WorkerPool};
+
+mod orgs;
+pub use orgs::*;
 
 /// Default `DomainExpiryRuntime` for test routers. Wraps an in-memory state
 /// store + a permissive host throttle + a real RDAP client (never invoked
@@ -476,18 +479,7 @@ pub async fn build_test_app_with_pg_state(
     mutate: impl FnOnce(&mut AppConfig),
 ) -> (Router, OrgId, AppState) {
     let cfg = test_config(mutate);
-    let slug = format!("test-{}", uuid::Uuid::now_v7().simple());
-    let slug = &slug[..slug.len().min(30)];
-    let (org_uuid,): (uuid::Uuid,) = sqlx::query_as(
-        "WITH a AS (INSERT INTO accounts DEFAULT VALUES RETURNING id) \
-         INSERT INTO organizations (slug, name, account_id) \
-         SELECT $1, 'Test Org', a.id FROM a RETURNING id",
-    )
-    .bind(slug)
-    .fetch_one(&pool)
-    .await
-    .expect("insert test org");
-    let provisioned_org = OrgId(org_uuid);
+    let provisioned_org = insert_org(&pool, "Test Org").await;
     let target_store = Arc::new(InMemoryTargetStore::new());
     let sink = Arc::new(InMemorySink::new());
     let results_store: Arc<dyn ResultsStore> = sink.clone();
@@ -558,25 +550,12 @@ pub async fn build_test_app_with_pg_store_tweaked(
 ) -> (Router, OrgId) {
     let (app, org) = build_test_app_with_pg_store_anon_tweaked(pool.clone(), mutate, tweak).await;
     let owner = make_user(&pool, "owner").await;
-    sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'owner')")
-        .bind(owner.0)
-        .bind(org.0)
-        .execute(&pool)
-        .await
-        .expect("seed owner membership");
+    insert_membership(&pool, owner, org, Role::Owner).await;
     // Signup hangs the org off the owner's own account; the anon builder had
     // nobody to hang it off yet, so repoint it now. Both accounts are on the
     // free plan, so no cap moves. Without this the org's account is ownerless
     // and `/me/usage` reports the owner holding zero orgs.
-    sqlx::query(
-        "UPDATE organizations SET account_id = a.id FROM accounts a \
-         WHERE organizations.id = $1 AND a.owner_user_id = $2",
-    )
-    .bind(org.0)
-    .bind(owner.0)
-    .execute(&pool)
-    .await
-    .expect("point the seeded org at the owner's account");
+    move_to_account_of(&pool, org, owner).await;
     let app = with_session(app, owner, Some(org), Some("default-owner-session"));
     (app, org)
 }
@@ -597,18 +576,7 @@ pub async fn build_test_app_with_pg_store_anon_tweaked(
     tweak: impl FnOnce(AppState) -> AppState,
 ) -> (Router, OrgId) {
     let cfg = test_config(mutate);
-    let slug = format!("qt{}", uuid::Uuid::now_v7().simple());
-    let slug = &slug[..slug.len().min(30)];
-    let (org_uuid,): (uuid::Uuid,) = sqlx::query_as(
-        "WITH a AS (INSERT INTO accounts (plan_id) VALUES ('free') RETURNING id) \
-         INSERT INTO organizations (slug, name, account_id) \
-         SELECT $1, 'Quota Test', a.id FROM a RETURNING id",
-    )
-    .bind(slug)
-    .fetch_one(&pool)
-    .await
-    .expect("insert quota-test org");
-    let provisioned_org = OrgId(org_uuid);
+    let provisioned_org = insert_org_on_plan(&pool, "free", "Quota Test").await;
     let app = assemble_pg_router_tweaked(pool, cfg, tweak);
     (app, provisioned_org)
 }
@@ -1657,40 +1625,6 @@ pub async fn open_test_pool(db_url: &str) -> PgPool {
         .connect(db_url)
         .await
         .expect("open_test_pool: connect to test DB")
-}
-
-/// An org named `name` on an account of its own, nobody in it yet.
-pub async fn insert_org(pool: &PgPool, name: &str) -> OrgId {
-    let (id,): (Uuid,) = sqlx::query_as(
-        "WITH a AS (INSERT INTO accounts DEFAULT VALUES RETURNING id) \
-         INSERT INTO organizations (slug, name, account_id) \
-         SELECT $1, $2, a.id FROM a RETURNING id",
-    )
-    .bind(unique_slug("org"))
-    .bind(name)
-    .fetch_one(pool)
-    .await
-    .expect("insert org");
-    OrgId(id)
-}
-
-/// Make `user` a plain member of `org`.
-pub async fn join_as_member(pool: &PgPool, user: uptimepage::domain::UserId, org: OrgId) {
-    sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'member')")
-        .bind(user.0)
-        .bind(org.0)
-        .execute(pool)
-        .await
-        .expect("membership");
-}
-
-/// The org the session `id_hash` is working in, as stored.
-pub async fn session_active_org(pool: &PgPool, id_hash: &str) -> Option<Uuid> {
-    sqlx::query_scalar("SELECT active_org_id FROM sessions WHERE id_hash = $1")
-        .bind(id_hash)
-        .fetch_one(pool)
-        .await
-        .expect("session row")
 }
 
 /// A Slack channel offering Acknowledge, and Resolve when `resolve_button`.

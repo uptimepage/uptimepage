@@ -42,16 +42,8 @@ fn flow_check_spec() -> serde_json::Value {
     })
 }
 
-async fn seed_org_with_target(pool: &PgPool, slug: &str) -> (Uuid, Uuid) {
-    let (org_id,): (Uuid,) = sqlx::query_as(
-        "WITH a AS (INSERT INTO accounts DEFAULT VALUES RETURNING id) \
-         INSERT INTO organizations (slug, name, account_id) \
-         SELECT $1, 's', a.id FROM a RETURNING id",
-    )
-    .bind(slug)
-    .fetch_one(pool)
-    .await
-    .unwrap();
+async fn seed_org_with_target(pool: &PgPool) -> (Uuid, Uuid) {
+    let org_id = common::insert_org(pool, "s").await.0;
     let (target_id,): (Uuid,) = sqlx::query_as(
         r#"INSERT INTO targets (org_id, name, check_spec, interval_secs, enabled)
            VALUES ($1, 't', $2::jsonb, 60, true)
@@ -120,19 +112,6 @@ async fn bind_to_new_page(pool: &PgPool, org_id: Uuid, target_id: Uuid) {
     .execute(pool)
     .await
     .unwrap();
-}
-
-async fn seed_org(pool: &PgPool, slug: &str) -> Uuid {
-    let (org_id,): (Uuid,) = sqlx::query_as(
-        "WITH a AS (INSERT INTO accounts DEFAULT VALUES RETURNING id) \
-         INSERT INTO organizations (slug, name, account_id) \
-         SELECT $1, 's', a.id FROM a RETURNING id",
-    )
-    .bind(slug)
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    org_id
 }
 
 /// Valid HTTP target in an existing org (no page binding), returning its id.
@@ -206,11 +185,7 @@ async fn region_list_skips_undecodable_row() {
         .execute(&pool)
         .await
         .unwrap();
-    let org = seed_org(
-        &pool,
-        &format!("admrg-{}", &Uuid::new_v4().simple().to_string()[..8]),
-    )
-    .await;
+    let org = common::insert_org(&pool, "s").await.0;
     let good = seed_good_target(&pool, org).await;
     let bad = seed_bad_target(&pool, org).await;
     for t in [good, bad] {
@@ -257,7 +232,7 @@ async fn region_list_filters_flow_by_capability() {
         .execute(&pool)
         .await
         .unwrap();
-    let org = seed_org(&pool, "flow-cap").await;
+    let org = common::insert_org(&pool, "s").await.0;
     let http = seed_good_target(&pool, org).await;
     let (flow,): (Uuid,) = sqlx::query_as(
         "INSERT INTO targets (org_id, name, check_spec, interval_secs, enabled) \
@@ -317,11 +292,7 @@ async fn paginator_skips_trailing_undecodable_and_completes() {
     let pool = common::open_test_pool(&db_url).await;
     MIGRATOR.run(&pool).await.unwrap();
 
-    let org = seed_org(
-        &pool,
-        &format!("admpg-{}", &Uuid::new_v4().simple().to_string()[..8]),
-    )
-    .await;
+    let org = common::insert_org(&pool, "s").await.0;
     // Pinned ids so `bad` deterministically sorts LAST in the keyset.
     let g1 = Uuid::from_u128(1);
     let g2 = Uuid::from_u128(2);
@@ -369,11 +340,7 @@ async fn paginator_advances_past_all_bad_page() {
     let pool = common::open_test_pool(&db_url).await;
     MIGRATOR.run(&pool).await.unwrap();
 
-    let org = seed_org(
-        &pool,
-        &format!("admpg2-{}", &Uuid::new_v4().simple().to_string()[..8]),
-    )
-    .await;
+    let org = common::insert_org(&pool, "s").await.0;
     // Pinned ids so `bad` deterministically sorts FIRST — it fills the first
     // page_size=1 page, forcing the skip-and-advance path.
     let bad = Uuid::from_u128(1);
@@ -405,8 +372,7 @@ async fn enabled_targets_excludes_soft_deleted_orgs() {
     };
     let pool = common::open_test_pool(&db_url).await;
     MIGRATOR.run(&pool).await.unwrap();
-    let slug = format!("admrep-{}", &Uuid::new_v4().simple().to_string()[..8]);
-    let (org_id, target_id) = seed_org_with_target(&pool, &slug).await;
+    let (org_id, target_id) = seed_org_with_target(&pool).await;
 
     let repo = AdminRepo::new(pool.clone(), None, "test");
     let before = repo.list_all_enabled_targets().await.unwrap();
@@ -448,15 +414,11 @@ async fn enabled_target_pagination_includes_all_and_skips_dead_org() {
     };
     let pool = common::open_test_pool(&db_url).await;
     MIGRATOR.run(&pool).await.unwrap();
-    let suffix = &Uuid::new_v4().simple().to_string()[..8];
-    let slug_live = format!("pubpg-{suffix}-l");
-    let slug_dead = format!("pubpg-{suffix}-d");
-
     // Live org with one public + one private target.
-    let (org_live, private_target) = seed_org_with_target(&pool, &slug_live).await;
+    let (org_live, private_target) = seed_org_with_target(&pool).await;
     let public_target = seed_public_target(&pool, org_live).await;
     // Dead org with a public target — must be skipped.
-    let (org_dead, _) = seed_org_with_target(&pool, &slug_dead).await;
+    let (org_dead, _) = seed_org_with_target(&pool).await;
     let dead_public = seed_public_target(&pool, org_dead).await;
     sqlx::query("UPDATE organizations SET deleted_at = now() WHERE id = $1")
         .bind(org_dead)
@@ -529,8 +491,7 @@ async fn target_on_multiple_pages_emitted_once() {
     };
     let pool = common::open_test_pool(&db_url).await;
     MIGRATOR.run(&pool).await.unwrap();
-    let suffix = &Uuid::new_v4().simple().to_string()[..8];
-    let (org, _private) = seed_org_with_target(&pool, &format!("multi-{suffix}")).await;
+    let (org, _private) = seed_org_with_target(&pool).await;
     // seed_public_target binds onto one page; add a second enabled page for it.
     let target = seed_public_target(&pool, org).await;
     bind_to_new_page(&pool, org, target).await;
@@ -575,8 +536,7 @@ async fn undecodable_target_is_skipped_not_fatal() {
     let pool = common::open_test_pool(&db_url).await;
     MIGRATOR.run(&pool).await.unwrap();
 
-    let slug = format!("admlen-{}", &Uuid::new_v4().simple().to_string()[..8]);
-    let (org_id, good) = seed_org_with_target(&pool, &slug).await;
+    let (org_id, good) = seed_org_with_target(&pool).await;
     // Empty check_spec → no `type` tag → the decoder rejects this row.
     let (bad,): (Uuid,) = sqlx::query_as(
         "INSERT INTO targets (org_id, name, check_spec, interval_secs, enabled) \
@@ -618,16 +578,7 @@ async fn all_targets_undecodable_errors_not_empty() {
     let pool = common::open_test_pool(&db_url).await;
     MIGRATOR.run(&pool).await.unwrap();
 
-    let slug = format!("admsys-{}", &Uuid::new_v4().simple().to_string()[..8]);
-    let (org_id,): (Uuid,) = sqlx::query_as(
-        "WITH a AS (INSERT INTO accounts DEFAULT VALUES RETURNING id) \
-         INSERT INTO organizations (slug, name, account_id) \
-         SELECT $1, 's', a.id FROM a RETURNING id",
-    )
-    .bind(&slug)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let org_id = common::insert_org(&pool, "s").await.0;
     sqlx::query(
         "INSERT INTO targets (org_id, name, check_spec, interval_secs, enabled) \
          VALUES ($1, 'bad', '{}'::jsonb, 60, true)",
