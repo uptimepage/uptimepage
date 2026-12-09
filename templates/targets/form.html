@@ -346,16 +346,9 @@
       </p>
       <div class="field-join">
         <select name="dns_record_type" data-sm-combobox aria-label="DNS record type" class="field-join__method">
-          <option value="A"{% if form.dns.record_type == "A" %} selected{% endif %}>A</option>
-          <option value="AAAA"{% if form.dns.record_type == "AAAA" %} selected{% endif %}>AAAA</option>
-          <option value="CNAME"{% if form.dns.record_type == "CNAME" %} selected{% endif %}>CNAME</option>
-          <option value="MX"{% if form.dns.record_type == "MX" %} selected{% endif %}>MX</option>
-          <option value="NS"{% if form.dns.record_type == "NS" %} selected{% endif %}>NS</option>
-          <option value="TXT"{% if form.dns.record_type == "TXT" %} selected{% endif %}>TXT</option>
-          <option value="SOA"{% if form.dns.record_type == "SOA" %} selected{% endif %}>SOA</option>
-          <option value="PTR"{% if form.dns.record_type == "PTR" %} selected{% endif %}>PTR</option>
-          <option value="CAA"{% if form.dns.record_type == "CAA" %} selected{% endif %}>CAA</option>
-          <option value="SRV"{% if form.dns.record_type == "SRV" %} selected{% endif %}>SRV</option>
+          {% for o in form.dns.record_type_options() %}
+          <option value="{{ o.name }}"{% if o.selected %} selected{% endif %}>{{ o.name }}</option>
+          {% endfor %}
         </select>
         <input name="dns_domain" type="text" value="{{ form.dns.domain }}" aria-label="Domain"
                placeholder="api.example.com"

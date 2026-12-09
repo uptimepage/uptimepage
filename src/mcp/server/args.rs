@@ -526,22 +526,16 @@ pub(super) fn parse_record_type(
     kind: Option<&str>,
 ) -> Result<crate::domain::DnsRecordType, McpToolError> {
     use crate::domain::DnsRecordType;
-    Ok(match kind.unwrap_or("a").to_ascii_lowercase().as_str() {
-        "a" => DnsRecordType::A,
-        "aaaa" => DnsRecordType::Aaaa,
-        "cname" => DnsRecordType::Cname,
-        "mx" => DnsRecordType::Mx,
-        "ns" => DnsRecordType::Ns,
-        "txt" => DnsRecordType::Txt,
-        "soa" => DnsRecordType::Soa,
-        "ptr" => DnsRecordType::Ptr,
-        "caa" => DnsRecordType::Caa,
-        "srv" => DnsRecordType::Srv,
-        other => {
-            return Err(McpToolError::invalid_argument(format!(
-                "unknown record_type `{other}`; expected one of a, aaaa, cname, mx, ns, txt, soa, ptr, caa, srv"
-            )));
-        }
+    let Some(kind) = kind else {
+        return Ok(DnsRecordType::A);
+    };
+    DnsRecordType::parse(kind).ok_or_else(|| {
+        let choices = DnsRecordType::ALL
+            .map(|t| t.as_str().to_ascii_lowercase())
+            .join(", ");
+        McpToolError::invalid_argument(format!(
+            "unknown record_type `{kind}`; expected one of {choices}"
+        ))
     })
 }
 

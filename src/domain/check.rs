@@ -573,6 +573,25 @@ pub enum DnsRecordType {
 }
 
 impl DnsRecordType {
+    pub const ALL: [DnsRecordType; 10] = [
+        DnsRecordType::A,
+        DnsRecordType::Aaaa,
+        DnsRecordType::Cname,
+        DnsRecordType::Mx,
+        DnsRecordType::Ns,
+        DnsRecordType::Txt,
+        DnsRecordType::Soa,
+        DnsRecordType::Ptr,
+        DnsRecordType::Caa,
+        DnsRecordType::Srv,
+    ];
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|t| t.as_str().eq_ignore_ascii_case(s.trim()))
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             DnsRecordType::A => "A",
@@ -861,6 +880,34 @@ mod tests {
             serde_json::to_value(&tls).unwrap()["ip_version"],
             serde_json::json!("ipv6")
         );
+    }
+
+    /// The schema derive lists every variant, so a type left out of ALL fails here.
+    #[test]
+    fn all_lists_every_record_type_the_api_documents() {
+        let schema =
+            serde_json::to_value(<DnsRecordType as utoipa::PartialSchema>::schema()).unwrap();
+        let listed: Vec<_> = DnsRecordType::ALL
+            .iter()
+            .map(|t| serde_json::json!(t.as_str()))
+            .collect();
+        assert_eq!(schema["enum"].as_array(), Some(&listed), "{schema}");
+    }
+
+    #[test]
+    fn record_type_names_round_trip_in_any_case() {
+        for t in DnsRecordType::ALL {
+            assert_eq!(
+                DnsRecordType::parse(&t.as_str().to_ascii_lowercase()),
+                Some(t)
+            );
+            assert_eq!(
+                serde_json::to_value(t).unwrap(),
+                serde_json::json!(t.as_str())
+            );
+        }
+        assert_eq!(DnsRecordType::parse(" mx "), Some(DnsRecordType::Mx));
+        assert_eq!(DnsRecordType::parse("ANY"), None);
     }
 
     #[test]

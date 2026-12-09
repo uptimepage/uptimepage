@@ -1,7 +1,7 @@
 use super::fields::*;
 use super::from_target::{empty_create_form, form_from_target, http_fields_from};
 use super::model::*;
-use super::prefill::{apply_kind_param, prefill_host, prefill_url};
+use super::prefill::{apply_kind_param, prefill_host, prefill_record_type, prefill_url};
 use super::*;
 
 use crate::domain::REDACTED;
@@ -87,6 +87,100 @@ fn a_url_param_prefills_the_field_and_names_the_monitor() {
         prefill_url(&mut form, raw);
         assert!(form.http.url.is_empty(), "{raw}");
     }
+}
+
+fn dns_prefill(host: &str, record_type: Option<&str>) -> FormModel {
+    let mut form = empty_create_form();
+    assert!(apply_kind_param(&mut form, "dns"));
+    prefill_host(&mut form, host);
+    prefill_record_type(&mut form, record_type);
+    form
+}
+
+#[test]
+fn a_record_type_param_preselects_the_dns_type() {
+    let form = dns_prefill("example.com", Some("MX"));
+    assert_eq!(form.dns.record_type, "MX");
+    let html = FormPage {
+        active_tab: "targets",
+        form,
+    }
+    .render()
+    .unwrap();
+    assert!(html.contains(r#"<option value="MX" selected>MX</option>"#));
+
+    assert_eq!(
+        dns_prefill("example.com", Some(" txt ")).dns.record_type,
+        "TXT"
+    );
+    for raw in ["", "ANY", "AXFR", "mx;"] {
+        assert_eq!(
+            dns_prefill("example.com", Some(raw)).dns.record_type,
+            "A",
+            "{raw:?}"
+        );
+    }
+}
+
+#[test]
+fn the_record_type_picker_lists_every_type_and_selects_the_prefilled_one() {
+    use crate::domain::DnsRecordType;
+
+    let html = FormPage {
+        active_tab: "targets",
+        form: dns_prefill("example.com", Some("PTR")),
+    }
+    .render()
+    .unwrap();
+    for t in DnsRecordType::ALL {
+        let selected = if t == DnsRecordType::Ptr {
+            " selected"
+        } else {
+            ""
+        };
+        let option = format!(r#"<option value="{0}"{selected}>{0}</option>"#, t.as_str());
+        assert!(html.contains(&option), "{option}");
+    }
+}
+
+#[test]
+fn an_address_opens_on_ptr_and_saves() {
+    use crate::domain::{DnsCheck, DnsRecordType};
+    use crate::security::ssrf::SsrfGuard;
+    use crate::targets::validate::{canonicalize_check, validate_check};
+
+    for (host, record_type) in [
+        ("192.0.2.1", Some("PTR")),
+        ("192.0.2.1", None),
+        ("192.0.2.1.", None),
+        ("2001:db8::1", None),
+        ("[2001:db8::1]", None),
+        ("192.0.2.1", Some("nonsense")),
+        // Saving refuses every other type for an address.
+        ("192.0.2.1", Some("A")),
+    ] {
+        let form = dns_prefill(host, record_type);
+        assert_eq!(form.dns.record_type, "PTR", "{host} {record_type:?}");
+        let mut spec = CheckSpec::Dns(DnsCheck {
+            domain: form.dns.domain,
+            record_type: DnsRecordType::parse(form.dns.record_type).unwrap(),
+            resolver: None,
+            expected_contains: None,
+            expected_records: None,
+            timeout: std::time::Duration::from_millis(form.dns.timeout_ms),
+        });
+        canonicalize_check(&mut spec).unwrap();
+        validate_check(&spec, &SsrfGuard::strict()).unwrap();
+    }
+}
+
+#[test]
+fn a_record_type_param_is_ignored_outside_dns() {
+    let mut form = empty_create_form();
+    assert!(apply_kind_param(&mut form, "ping"));
+    prefill_host(&mut form, "192.0.2.1");
+    prefill_record_type(&mut form, Some("MX"));
+    assert_eq!(form.dns.record_type, "A");
 }
 
 #[test]

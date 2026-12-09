@@ -2,7 +2,7 @@
 //! heartbeat, dns, tls_cert, domain_expiry or flow monitor.
 
 use super::domain_note::DomainNote;
-use crate::domain::IpVersion;
+use crate::domain::{DnsRecordType, IpVersion};
 use crate::duration::exact_duration;
 
 /// Starting budget for the kinds that open a connection and wait on a third
@@ -190,6 +190,24 @@ impl Default for DnsFields {
             expected_records: String::new(),
             timeout_ms: 3_000,
         }
+    }
+}
+
+pub struct RecordTypeChoice {
+    pub name: &'static str,
+    pub selected: bool,
+}
+
+impl DnsFields {
+    /// Listed from the enum so a new type cannot be prefilled without an option to show it.
+    pub fn record_type_options(&self) -> Vec<RecordTypeChoice> {
+        DnsRecordType::ALL
+            .into_iter()
+            .map(|t| RecordTypeChoice {
+                name: t.as_str(),
+                selected: t.as_str() == self.record_type,
+            })
+            .collect()
     }
 }
 

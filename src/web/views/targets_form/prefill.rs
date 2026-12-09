@@ -1,7 +1,10 @@
 //! Prefilling a create form from the query string, so a link out of the
 //! coverage hints or the marketing hero lands on a half-filled form.
 
-use crate::domain::CheckSpec;
+use std::net::IpAddr;
+
+use crate::domain::check::unbracket;
+use crate::domain::{CheckSpec, DnsRecordType};
 use serde::Deserialize;
 
 use super::model::FormModel;
@@ -17,6 +20,9 @@ pub struct NewParams {
     /// Carried from the marketing hero, typed before they have an account.
     #[serde(default)]
     pub url: Option<String>,
+    /// From the site's DNS record tools, alongside `kind=dns`.
+    #[serde(default)]
+    pub record_type: Option<String>,
 }
 
 /// Unrecognised kinds are ignored, not rejected: people hand-edit this URL.
@@ -78,4 +84,24 @@ pub(super) fn prefill_host(form: &mut FormModel, host: &str) {
         _ => return,
     }
     form.name = format!("{host} {}", form.check_type).replace('_', " ");
+}
+
+/// Runs after `prefill_host`. An address is only ever saved as a PTR lookup,
+/// whatever the link says; an unrecognised type is ignored like an unrecognised kind.
+pub(super) fn prefill_record_type(form: &mut FormModel, raw: Option<&str>) {
+    if form.check_type != "dns" {
+        return;
+    }
+    let is_address = unbracket(&form.dns.domain)
+        .trim_end_matches('.')
+        .parse::<IpAddr>()
+        .is_ok();
+    let picked = if is_address {
+        Some(DnsRecordType::Ptr)
+    } else {
+        raw.and_then(DnsRecordType::parse)
+    };
+    if let Some(record_type) = picked {
+        form.dns.record_type = record_type.as_str();
+    }
 }

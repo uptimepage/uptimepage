@@ -24,7 +24,8 @@ mod tests;
 pub use domain_note::{DomainNote, DomainWatcher, domain_note_partial};
 pub use fields::{
     CadenceHint, DnsFields, DomainExpiryFields, DurationChoice, FlowFields, FlowStepFields,
-    HeaderPair, HeartbeatFields, HttpFields, PingFields, TcpFields, TlsCertFields,
+    HeaderPair, HeartbeatFields, HttpFields, PingFields, RecordTypeChoice, TcpFields,
+    TlsCertFields,
 };
 pub(crate) use model::KIND_CARDS;
 pub use model::{
@@ -39,7 +40,7 @@ pub(crate) use from_target::http_fields_from;
 use from_target::{empty_create_form, form_from_target};
 use model::{EscalationOffer, region_groups, region_threshold_choices};
 use options::{ensure_tags_listed, form_options, plan_min_interval};
-use prefill::{apply_kind_param, prefill_host, prefill_url};
+use prefill::{apply_kind_param, prefill_host, prefill_record_type, prefill_url};
 
 #[derive(Template, WebTemplate)]
 #[template(path = "targets/form.html")]
@@ -72,6 +73,7 @@ pub async fn new_form(
         if let Some(host) = params.host.as_deref() {
             prefill_host(&mut form, host);
         }
+        prefill_record_type(&mut form, params.record_type.as_deref());
         if let Some(url) = params.url.as_deref() {
             prefill_url(&mut form, url);
         }
