@@ -83,7 +83,7 @@ pub(super) fn prefill_host(form: &mut FormModel, host: &str) {
         "ping" => form.ping.host = host.to_owned(),
         _ => return,
     }
-    form.name = format!("{host} {}", form.check_type).replace('_', " ");
+    form.name = format!("{host} {}", form.check_type.replace('_', " "));
 }
 
 /// Runs after `prefill_host`. An address is only ever saved as a PTR lookup,

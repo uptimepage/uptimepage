@@ -175,6 +175,24 @@ fn an_address_opens_on_ptr_and_saves() {
 }
 
 #[test]
+fn an_underscore_host_keeps_its_underscores_in_the_name() {
+    for host in ["_dmarc.acme.com", "s1._domainkey.acme.com"] {
+        let form = dns_prefill(host, Some("TXT"));
+        assert_eq!(form.name, format!("{host} dns"));
+        assert_eq!(form.dns.domain, host);
+        assert_eq!(form.dns.record_type, "TXT");
+    }
+}
+
+#[test]
+fn a_kind_with_an_underscore_reads_as_words_in_the_name() {
+    let mut form = empty_create_form();
+    assert!(apply_kind_param(&mut form, "tls_cert"));
+    prefill_host(&mut form, "acme.com");
+    assert_eq!(form.name, "acme.com tls cert");
+}
+
+#[test]
 fn a_record_type_param_is_ignored_outside_dns() {
     let mut form = empty_create_form();
     assert!(apply_kind_param(&mut form, "ping"));
