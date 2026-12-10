@@ -43,7 +43,7 @@ rustls-native-certs = "0.8"
 # sqlx pulls in re-exports these roots, so this floor covers it too.
 webpki-roots = "1.0.10"
 tokio-rustls = "0.26"
-lettre = { version = "0.11.24", default-features = false, features = ["builder", "hostname", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "rustls-native-certs", "webpki-roots"] }
+lettre = { version = "0.11.26", default-features = false, features = ["builder", "hostname", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "rustls-native-certs", "webpki-roots"] }
 
 # DNS (custom caching resolver)
 hickory-resolver = { version = "0.26", features = ["tls-ring", "tokio"] }
