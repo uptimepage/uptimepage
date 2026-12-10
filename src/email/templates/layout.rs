@@ -30,6 +30,11 @@ const WARN_SOFT: &str = "#fdf2dd";
 
 const SANS: &str = "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif";
 const MONO: &str = "ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace";
+/// Chinese mail puts a Chinese sans ahead of the generic family, which draws
+/// Han in a serif on Windows. Only Chinese mail: Android has none of the mono
+/// fonts above, so its English codes would land on the Chinese font's Latin.
+const MONO_HAN: &str = "ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',\
+                        'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',monospace";
 
 /// Signal colour of a status band, read against the dark band background.
 #[derive(Debug, Clone, Copy)]
@@ -321,6 +326,16 @@ pub fn render(page: Page<'_>) -> String {
 }
 
 pub fn render_in(lang: &str, page: Page<'_>) -> String {
+    let fonts = |html: String| {
+        if lang.starts_with("zh") {
+            html.replace(
+                &format!("font-family:{MONO}"),
+                &format!("font-family:{MONO_HAN}"),
+            )
+        } else {
+            html
+        }
+    };
     // The hairline separates the footnote from the signature, so it only earns
     // its place when both are there.
     let rule = match page.signature {
@@ -375,8 +390,8 @@ pub fn render_in(lang: &str, page: Page<'_>) -> String {
         lang = attr_escape(lang),
         title = html_escape(page.title),
         preheader = html_escape(page.preheader),
-        header = page.header,
-        body = page.body,
+        header = fonts(page.header),
+        body = fonts(page.body),
     )
 }
 
@@ -400,6 +415,22 @@ mod tests {
     fn contrast(a: &str, b: &str) -> f64 {
         let (x, y) = (luminance(a), luminance(b));
         (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    #[test]
+    fn only_chinese_mail_reaches_for_a_chinese_font() {
+        let page = || Page {
+            title: "t",
+            preheader: "p",
+            signature: None,
+            header: band(Tone::Bad, "调查中", "API", Some("x")),
+            body: facts(&[("时间窗口", "y".to_owned())]),
+            footnote: None,
+        };
+        let zh = render_in("zh-CN", page());
+        assert!(!zh.contains(&format!("font-family:{MONO};")), "{zh}");
+        assert!(zh.contains(MONO_HAN));
+        assert!(!render_in("en", page()).contains("PingFang"));
     }
 
     /// Mail has no theme toggle and no hover to fall back on, so every pair the

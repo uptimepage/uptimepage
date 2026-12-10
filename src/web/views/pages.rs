@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::app::AppState;
 use crate::domain::{Locale, OrgId, PublicStyle};
 use crate::error::AppError;
+use crate::i18n::Tr;
 use crate::public_status::urls::{
     public_base, public_host_suffix, public_logo_url, public_status_url, published_paths,
 };
@@ -555,7 +556,7 @@ pub async fn page_editor(
             .unwrap_or_default(),
         None => String::new(),
     };
-    let badge_alt = badge_alt_label(&page_name);
+    let badge_alt = badge_alt_label(&page_name, Tr::new(page.public_locale));
     let public_display_name = b.public_display_name.clone().unwrap_or_default();
 
     let mut groups: Vec<String> = rows
@@ -639,8 +640,8 @@ fn badge_embed(cfg: &crate::config::AppConfig, slug: &str) -> (Option<String>, O
 
 /// Overall-badge alt text. Strips `"` so the value can't break out of the
 /// copied `alt="…"` attribute.
-fn badge_alt_label(page_name: &str) -> String {
-    crate::public_status::status_title(&page_name.replace('"', ""))
+fn badge_alt_label(page_name: &str, tr: Tr) -> String {
+    crate::public_status::status_title(&page_name.replace('"', ""), tr)
 }
 
 #[cfg(test)]
@@ -809,9 +810,10 @@ mod tests {
 
     #[test]
     fn badge_alt_strips_quotes() {
-        assert_eq!(badge_alt_label("Acme Public"), "Acme Public Status");
-        assert_eq!(badge_alt_label("Acme \"Pro\""), "Acme Pro Status");
-        assert_eq!(badge_alt_label("Acme status"), "Acme status");
+        let alt = |name| badge_alt_label(name, Tr::default());
+        assert_eq!(alt("Acme Public"), "Acme Public Status");
+        assert_eq!(alt("Acme \"Pro\""), "Acme Pro Status");
+        assert_eq!(alt("Acme status"), "Acme status");
     }
 
     /// Slug and branding ride one PATCH, so the editor must offer one save

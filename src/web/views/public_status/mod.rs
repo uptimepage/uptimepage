@@ -276,7 +276,7 @@ pub async fn index(
             &headers,
             page_ref.page,
             branding.home(),
-            branding.status_title(),
+            branding.status_title(tr.locale()),
             tr.t_args(
                 "og-status-description",
                 [("name", branding.display_name.as_str().into())],
@@ -461,11 +461,11 @@ fn incident_description(title: &str, component_name: &str, display_name: &str, t
     // Every interpolated value is customer text, so each is capped: three
     // unbounded names would push the tag well past what a SERP snippet shows.
     let cap = crate::text::truncate_chars;
-    let full = crate::public_status::status_title(display_name);
+    let full = crate::public_status::status_title(display_name, tr);
     let page = if full.chars().count() <= 37 {
         full
     } else {
-        format!("{} Status", cap(display_name, 30))
+        tr.t_args("status-title", [("name", cap(display_name, 30).into())])
     };
     let title = cap(title, 60);
     if component_name.is_empty() {
@@ -526,7 +526,7 @@ pub async fn incident(
         &headers,
         page_ref.page,
         &served.paths.incident(id),
-        format!("{} · {}", inc.title, branding.status_title()),
+        format!("{} · {}", inc.title, branding.status_title(tr.locale())),
         incident_description(&inc.title, &inc.component_name, &branding.display_name, tr),
         "article",
         &branding,
@@ -631,10 +631,10 @@ pub async fn archive(
         &headers,
         page_ref.page,
         &path,
-        format!("{heading} · {}", branding.status_title()),
+        format!("{heading} · {}", branding.status_title(tr.locale())),
         tr.t_args(
             "og-archive-description",
-            [("page", branding.status_title().into())],
+            [("page", branding.status_title(tr.locale()).into())],
         ),
         "website",
         &branding,

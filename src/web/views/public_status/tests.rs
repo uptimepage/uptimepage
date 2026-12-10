@@ -716,6 +716,19 @@ fn european_portuguese_page_carries_its_full_tag() {
 }
 
 #[test]
+fn simplified_chinese_page_renders_chinese_chrome() {
+    let html = render_status(Tr::new(crate::domain::Locale::ZhCn));
+    assert!(
+        html.contains(r#"<html lang="zh-CN" data-time-locale="zh-CN">"#),
+        "{html}"
+    );
+    assert!(html.contains(r#"<meta property="og:locale" content="zh_CN">"#));
+    assert!(html.contains("订阅更新"));
+    assert!(!html.contains("Subscribe to updates"));
+    assert!(!html.contains("Last checked"));
+}
+
+#[test]
 fn german_summary_counts_days_and_outages_in_german() {
     let tr = Tr::new(crate::domain::Locale::De);
     let mut h = vec![DayState::Operational; 90];

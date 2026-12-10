@@ -391,12 +391,12 @@ pub(super) fn update_phase_key(phase: MaintenanceUpdatePhase) -> &'static str {
 /// Names spelled out up to [`NAMED_COMPONENTS`], the rest counted.
 fn name_list(names: &[&str], tr: Tr) -> String {
     if names.len() <= NAMED_COMPONENTS {
-        return names.join(", ");
+        return tr.list(names);
     }
     tr.t_args(
         "past-components-more",
         [
-            ("names", names[..NAMED_COMPONENTS].join(", ").into()),
+            ("names", tr.list(&names[..NAMED_COMPONENTS]).into()),
             ("count", (names.len() - NAMED_COMPONENTS).into()),
         ],
     )

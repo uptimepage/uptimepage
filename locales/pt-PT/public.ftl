@@ -42,11 +42,15 @@ duration-seconds = { $n } s
 duration-minutes = { $n } min
 duration-hours = { $n } h
 duration-days = { $n } d
+duration-pair = { $major } { $minor }
+list-separator = {", "}
 elapsed-ago = há { $duration }
 starts-in = (daqui a { $duration })
 
 ## Page chrome
 
+status-word = Status
+status-title = { $name } Status
 skip-to-content = Saltar para o conteúdo principal
 title-status-suffix = Disponibilidade em direto e histórico de incidentes
 title-archive-suffix = Incidentes e manutenções anteriores
@@ -325,6 +329,7 @@ email-outage-degraded = Degradado
 email-outage-was-down = indisponível durante { $duration }
 email-maintenance-scheduled = Manutenção programada
 email-maintenance-completed = Manutenção concluída
+email-maintenance-subject = [{ $page }] { $heading }: { $title }
 email-maintenance-update = Atualização de manutenção
 email-maintenance-when = Quando: { $window }
 email-maintenance-window = Período

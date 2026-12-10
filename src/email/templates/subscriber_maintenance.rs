@@ -72,7 +72,14 @@ pub fn render(mail: &MaintenanceMail) -> RenderedEmail {
     let tr = Tr::new(*locale);
     let completed = matches!(notice, MaintenanceNotice::Completed { .. });
     let heading = tr.t(notice.heading_key());
-    let subject = format!("[{page_name}] {heading}: {title}");
+    let subject = tr.t_args(
+        "email-maintenance-subject",
+        [
+            ("page", page_name.as_str().into()),
+            ("heading", heading.as_str().into()),
+            ("title", title.as_str().into()),
+        ],
+    );
     let window = format!(
         "{} — {}",
         tr.stamp(*starts_at, *zone),

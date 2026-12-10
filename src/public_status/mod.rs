@@ -38,39 +38,63 @@ pub use source::{
     IncidentListQuery, MaintenanceListQuery, NoopPublicSource, OrgPublicSource, PublicSource,
 };
 
-/// `"{name} Status"`, unless the name already ends in the word "status".
-pub fn status_title(name: &str) -> String {
+use crate::i18n::Tr;
+
+/// `"{name} Status"` in the page's language, unless the name already ends in
+/// that word or in the English one.
+pub fn status_title(name: &str, tr: Tr) -> String {
     let name = name.trim();
+    let word = tr.t("status-word");
     if name.is_empty() {
-        "Status".to_owned()
-    } else if names_status(name) {
+        word
+    } else if ends_in_word(name, &word) || ends_in_word(name, "status") {
         name.to_owned()
     } else {
-        format!("{name} Status")
+        tr.t_args("status-title", [("name", name.into())])
     }
 }
 
-fn names_status(name: &str) -> bool {
-    name.trim_end_matches(|c: char| !c.is_alphanumeric())
-        .rsplit(|c: char| !c.is_alphanumeric())
-        .next()
-        .is_some_and(|w| w.eq_ignore_ascii_case("status"))
+/// A word in a script written without spaces, as Chinese is, ends a name
+/// whatever stands before it; a Latin one only after a non-letter.
+fn ends_in_word(name: &str, word: &str) -> bool {
+    let name = name
+        .trim_end_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase();
+    let word = word.to_lowercase();
+    name.strip_suffix(&word).is_some_and(|before| {
+        !before.ends_with(char::is_alphanumeric)
+            || !word.starts_with(|c: char| c.is_ascii_alphanumeric())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::status_title;
+    use crate::domain::Locale;
+    use crate::i18n::Tr;
 
     #[test]
     fn status_title_does_not_repeat_a_trailing_status() {
-        assert_eq!(status_title("Acme"), "Acme Status");
-        assert_eq!(status_title(""), "Status");
-        assert_eq!(status_title("  "), "Status");
-        assert_eq!(status_title("Acme status"), "Acme status");
-        assert_eq!(status_title("ACME STATUS "), "ACME STATUS");
-        assert_eq!(status_title("Acme · Status"), "Acme · Status");
-        assert_eq!(status_title("Acme Status."), "Acme Status.");
-        assert_eq!(status_title("Acme (Status)"), "Acme (Status)");
-        assert_eq!(status_title("Statuspage"), "Statuspage Status");
+        let title = |name| status_title(name, Tr::default());
+        assert_eq!(title("Acme"), "Acme Status");
+        assert_eq!(title(""), "Status");
+        assert_eq!(title("  "), "Status");
+        assert_eq!(title("Acme status"), "Acme status");
+        assert_eq!(title("ACME STATUS "), "ACME STATUS");
+        assert_eq!(title("Acme · Status"), "Acme · Status");
+        assert_eq!(title("Acme Status."), "Acme Status.");
+        assert_eq!(title("Acme (Status)"), "Acme (Status)");
+        assert_eq!(title("Statuspage"), "Statuspage Status");
+        assert_eq!(title("AcmeStatus"), "AcmeStatus Status");
+    }
+
+    #[test]
+    fn a_chinese_title_takes_the_chinese_word_with_or_without_a_space() {
+        let title = |name| status_title(name, Tr::new(Locale::ZhCn));
+        assert_eq!(title("Acme"), "Acme 状态");
+        assert_eq!(title(""), "状态");
+        assert_eq!(title("阿克米状态"), "阿克米状态");
+        assert_eq!(title("Acme 状态"), "Acme 状态");
+        assert_eq!(title("Acme Status"), "Acme Status");
     }
 }

@@ -251,7 +251,7 @@ pub(super) fn build_view(
         .collect::<Vec<_>>();
 
     let (overall_class, overall_icon, overall_aria_id) = overall_classes(page.overall.state);
-    let site_title = crate::public_status::status_title(&page.site_name);
+    let site_title = crate::public_status::status_title(&page.site_name, tr);
 
     StatusView {
         site_name: page.site_name.clone(),
@@ -540,15 +540,16 @@ fn build_history(row: Row<'_>, text: &DayText) -> Vec<DayCell> {
             let said = if spans.is_empty() {
                 text.state(*s).to_owned()
             } else {
-                spans
+                let said: Vec<String> = spans
                     .iter()
                     .map(|span| {
                         format!("{} {}", span.state, span.duration)
                             .trim_end()
                             .to_owned()
                     })
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                    .collect();
+                text.tr
+                    .list(&said.iter().map(String::as_str).collect::<Vec<_>>())
             };
             DayCell {
                 class: day_classes(day_tone(*s, downtime)).0,
@@ -806,7 +807,12 @@ pub(super) fn build_maintenance(
         description: m.description.clone().filter(|s| !s.is_empty()),
         starts_at: m.starts_at,
         ends_at: m.ends_at,
-        affects: m.affected_component_names.join(", "),
+        affects: tr.list(
+            &m.affected_component_names
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+        ),
         starts_in,
         latest_update: m.updates.last().map(|u| LatestUpdate {
             posted_at: u.posted_at,

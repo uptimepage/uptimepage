@@ -38,9 +38,9 @@
     /* IBM Plex Mono is the type backbone for the org-app shell — every
        label/heading/CTA renders mono. Display + body share the same stack
        so a heading and its body copy never desynchronise. */
-    --font-display: "IBM Plex Mono", ui-monospace, "Cascadia Code", "Fira Code", Menlo, Consolas, monospace;
-    --font-body:    "IBM Plex Mono", ui-monospace, "Cascadia Code", "Fira Code", Menlo, Consolas, monospace;
-    --font-mono:    "IBM Plex Mono", ui-monospace, monospace;
+    --font-display: "IBM Plex Mono", ui-monospace, "Cascadia Code", "Fira Code", Menlo, Consolas, var(--mono-fallback, monospace);
+    --font-body:    "IBM Plex Mono", ui-monospace, "Cascadia Code", "Fira Code", Menlo, Consolas, var(--mono-fallback, monospace);
+    --font-mono:    "IBM Plex Mono", ui-monospace, var(--mono-fallback, monospace);
 
     /* ── Theme layer ───────────────────────────────────────────────────
        Semantic surface/text/accent tokens for the org-app shell. CLI/

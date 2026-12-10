@@ -18,7 +18,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="robots" content="noindex, nofollow">
-    <title>{% block title %}Shared monitor{% endblock %} · {% if let Some(branding) = brand %}{{ branding.status_title() }}{% else %}Uptimepage{% endif %}</title>
+    <title>{% block title %}Shared monitor{% endblock %} · {% if let Some(branding) = brand %}{{ branding.status_title(tr.locale()) }}{% else %}Uptimepage{% endif %}</title>
     <link rel="icon" type="image/svg+xml" href="{{ "img/favicon.svg"|asset }}">
     <link rel="icon" type="image/png" sizes="32x32" href="{{ "img/favicon.png"|asset }}">
     <link rel="apple-touch-icon" href="{{ "img/apple-touch-icon.png"|asset }}">

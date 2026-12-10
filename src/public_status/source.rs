@@ -497,7 +497,7 @@ pub fn build_rss(
     out.push_str("\n<rss version=\"2.0\"><channel>");
     out.push_str(&format!(
         "<title>{}</title><link>{}</link><description>{}</description><language>{}</language><lastBuildDate>{}</lastBuildDate>",
-        xml_escape(&tr.t_args("rss-title", [("page", super::status_title(site_name).into())])),
+        xml_escape(&tr.t_args("rss-title", [("page", super::status_title(site_name, tr).into())])),
         xml_escape(links.page.trim_end_matches('/')),
         xml_escape(&tr.t("rss-description")),
         tr.lang(),

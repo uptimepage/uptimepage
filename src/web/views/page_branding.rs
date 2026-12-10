@@ -9,6 +9,7 @@ use crate::domain::PublicOrgBranding;
 use crate::storage::orgs::{OrgBranding, load_page_branding};
 
 use crate::domain::Locale;
+use crate::i18n::Tr;
 use crate::public_status::credit;
 use crate::public_status::status_title;
 use crate::public_status::urls::PagePaths;
@@ -62,8 +63,8 @@ impl BrandingView {
         }
     }
 
-    pub fn status_title(&self) -> String {
-        status_title(&self.display_name)
+    pub fn status_title(&self, locale: Locale) -> String {
+        status_title(&self.display_name, Tr::new(locale))
     }
 
     pub fn credit_url(&self, locale: Locale) -> String {

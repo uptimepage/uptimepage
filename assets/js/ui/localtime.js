@@ -70,6 +70,8 @@
     if (pinned) {
         try { relFmt = new Intl.RelativeTimeFormat(pinned, { numeric: "auto" }); } catch (_) { /* keep English */ }
     }
+    // Chinese runs a day word into its time with a space, not a comma.
+    var dayTimeSep = /^zh\b/.test(pinned || "") ? " " : ", ";
 
     function capitalize(s) {
         return s.charAt(0).toUpperCase() + s.slice(1);
@@ -83,7 +85,7 @@
 
     function dayAt(n, then) {
         return relFmt
-            ? dayWord(n) + ", " + timeFmt.format(then)
+            ? dayWord(n) + dayTimeSep + timeFmt.format(then)
             : dayWord(n) + " at " + timeFmt.format(then);
     }
 
@@ -120,7 +122,7 @@
         var ahead = then.getTime() - now.getTime();
         if (ahead > 0 && ahead < 6 * 86400000) {
             return relFmt
-                ? weekdayFmt.format(then) + ", " + timeFmt.format(then)
+                ? weekdayFmt.format(then) + dayTimeSep + timeFmt.format(then)
                 : weekdayFmt.format(then) + " at " + timeFmt.format(then);
         }
         return then.getFullYear() === now.getFullYear()

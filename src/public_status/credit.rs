@@ -50,7 +50,8 @@ pub fn in_mail(stored: bool, enforced: bool, white_label: bool) -> bool {
 /// surface and the page's host so a visit can be traced to the page that sent it.
 pub fn url(locale: Locale, surface: Surface, host: Option<&str>) -> String {
     let prefix = match locale {
-        Locale::En => "",
+        // The site has no Chinese.
+        Locale::En | Locale::ZhCn => "",
         Locale::De => "/de",
         Locale::Es => "/es",
         // The site has no European Portuguese.
@@ -119,6 +120,10 @@ mod tests {
         assert!(
             url(Locale::PtPt, Surface::Page, None)
                 .starts_with("https://uptimepage.dev/pt-br/free-status-page?")
+        );
+        assert!(
+            url(Locale::ZhCn, Surface::Page, None)
+                .starts_with("https://uptimepage.dev/free-status-page?")
         );
     }
 

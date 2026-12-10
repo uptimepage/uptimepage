@@ -25,6 +25,7 @@ static EN: LanguageIdentifier = langid!("en");
 static DE: LanguageIdentifier = langid!("de");
 static ES: LanguageIdentifier = langid!("es");
 static PT_PT: LanguageIdentifier = langid!("pt-PT");
+static ZH_CN: LanguageIdentifier = langid!("zh-CN");
 
 /// Message lookups in one page's language.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -49,6 +50,7 @@ impl Tr {
             Locale::De => "de_DE",
             Locale::Es => "es_ES",
             Locale::PtPt => "pt_PT",
+            Locale::ZhCn => "zh_CN",
         }
     }
 
@@ -67,6 +69,7 @@ impl Tr {
             Locale::De => &DE,
             Locale::Es => &ES,
             Locale::PtPt => &PT_PT,
+            Locale::ZhCn => &ZH_CN,
         }
     }
 
@@ -175,12 +178,17 @@ impl Tr {
     /// Two-unit duration, e.g. `2h 14m`.
     pub fn duration(self, secs: i64) -> String {
         let (major, minor) = duration_parts(secs);
-        let mut out = self.duration_part(major);
-        if let Some(minor) = minor {
-            out.push(' ');
-            out.push_str(&self.duration_part(minor));
+        let major = self.duration_part(major);
+        match minor {
+            Some(minor) => self.t_args(
+                "duration-pair",
+                [
+                    ("major", major.into()),
+                    ("minor", self.duration_part(minor).into()),
+                ],
+            ),
+            None => major,
         }
-        out
     }
 
     fn duration_part(self, (n, unit): (i64, DurationUnit)) -> String {
@@ -191,6 +199,10 @@ impl Tr {
             DurationUnit::Day => "duration-days",
         };
         self.t_args(id, [("n", n.into())])
+    }
+
+    pub fn list(self, items: &[&str]) -> String {
+        items.join(&self.t("list-separator"))
     }
 
     pub fn ago(self, secs: i64) -> String {
@@ -536,6 +548,33 @@ mod tests {
             assert_eq!(count(0), "0 incidentes");
             assert_eq!(count(1), "1 incidente");
         }
+    }
+
+    #[test]
+    fn simplified_chinese_formats_its_own_dates_numbers_and_durations() {
+        let tr = Tr::new(Locale::ZhCn);
+        let at = Utc.with_ymd_and_hms(2026, 12, 3, 14, 5, 0).unwrap();
+        assert_eq!(tr.month_year(at), "2026年12月");
+        assert_eq!(tr.day(at), "2026年12月3日");
+        assert_eq!(tr.utc_stamp(at), "2026年12月3日 14:05 UTC");
+        assert_eq!(tr.duration(134 * 60), "2小时14分钟");
+        assert_eq!(tr.ago(45), "45秒前");
+        assert_eq!(tr.percent(99.9666), "99.97%");
+        assert_eq!(tr.auto_incident_title("API", "down"), "API：不可用");
+        assert_eq!(tr.auto_incident_title("", "down"), "服务中断");
+        assert_eq!(tr.list(&["API", "DB"]), "API、DB");
+        assert_eq!(Tr::default().list(&["API", "DB"]), "API, DB");
+    }
+
+    #[test]
+    fn chinese_has_one_form_for_every_count() {
+        let tr = Tr::new(Locale::ZhCn);
+        let incidents = |n: i32| tr.t_args("past-incident-count", [("count", n.into())]);
+        assert_eq!(incidents(1), "1个事件");
+        assert_eq!(incidents(3), "3个事件");
+        let ago = |n: i32| tr.t_args("day-ago", [("days", n.into())]);
+        assert_eq!(ago(0), "今天");
+        assert_eq!(ago(1), "1天前");
     }
 
     fn zone(name: &str) -> PageTimezone {

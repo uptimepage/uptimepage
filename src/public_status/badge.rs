@@ -5,6 +5,8 @@
 //! party renderer) — output is ~600 bytes and depends only on the input
 //! state, label, and status text.
 
+use unicode_width::UnicodeWidthChar;
+
 use crate::domain::{OverallState, PublicComponentStatus};
 use crate::i18n::Tr;
 use crate::public_status::xml::xml_escape;
@@ -21,6 +23,8 @@ const COLOR_GREY: &str = "#9f9f9f";
 /// roughly 6.5px/char on average; round up to 7 so longer strings still fit
 /// inside the colored pill on common viewers.
 const CHAR_WIDTH: u32 = 7;
+/// A wide glyph, as in Chinese, fills the 11px em square.
+const WIDE_CHAR_WIDTH: u32 = 11;
 /// Horizontal padding inside each segment.
 const SEGMENT_PADDING: u32 = 10;
 const BADGE_HEIGHT: u32 = 20;
@@ -81,11 +85,17 @@ pub fn render_badge(label: &str, status: &str, color: &str) -> String {
 }
 
 fn segment_width(text: &str) -> u32 {
-    // Count Unicode scalar values rather than bytes so multibyte names render
-    // with sensible spacing. Clamped so a hostile operator-supplied name can't
-    // blow the SVG width attribute up to multi-megabytes.
-    let n = (text.chars().count() as u32).min(MAX_CHARS_PER_SEGMENT);
-    n * CHAR_WIDTH + SEGMENT_PADDING * 2
+    // Clamped so a hostile operator-supplied name can't blow the SVG width
+    // attribute up to multi-megabytes.
+    let glyphs: u32 = text
+        .chars()
+        .take(MAX_CHARS_PER_SEGMENT as usize)
+        .map(|c| match c.width() {
+            Some(2) => WIDE_CHAR_WIDTH,
+            _ => CHAR_WIDTH,
+        })
+        .sum();
+    glyphs + SEGMENT_PADDING * 2
 }
 
 #[cfg(test)]
@@ -141,6 +151,21 @@ mod tests {
         assert_eq!(
             component_badge(PublicComponentStatus::NoData, de).0,
             "keine Daten"
+        );
+    }
+
+    #[test]
+    fn a_chinese_badge_makes_room_for_wide_glyphs() {
+        let zh = Tr::new(crate::domain::Locale::ZhCn);
+        let (text, _) = overall_badge(OverallState::MajorOutage, zh);
+        assert_eq!(text, "严重中断");
+        assert_eq!(
+            segment_width(&text),
+            4 * WIDE_CHAR_WIDTH + SEGMENT_PADDING * 2
+        );
+        assert_eq!(
+            segment_width("API 状态"),
+            4 * CHAR_WIDTH + 2 * WIDE_CHAR_WIDTH + SEGMENT_PADDING * 2
         );
     }
 

@@ -50,12 +50,12 @@ impl OutageMail {
     fn names(&self, tr: Tr) -> String {
         let names: Vec<&str> = self.components.iter().map(|c| c.name.as_str()).collect();
         if names.len() <= NAMED_COMPONENTS {
-            return names.join(", ");
+            return tr.list(&names);
         }
         tr.t_args(
             "email-outage-names-more",
             [
-                ("names", names[..NAMED_COMPONENTS].join(", ").into()),
+                ("names", tr.list(&names[..NAMED_COMPONENTS]).into()),
                 ("count", (names.len() - NAMED_COMPONENTS).into()),
             ],
         )

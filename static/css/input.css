@@ -211,6 +211,16 @@
        pages; flex-shrink:0 guards against basis collapse from inner overflow. */
     .app-shell > main { flex: 1 0 auto; }
 
+    /* No mono font here has Chinese glyphs, and the generic monospace
+       draws them in a bitmap-era serif on Windows: a Chinese page puts the
+       system's Chinese sans ahead of it. Nor does any Chinese font have an
+       italic, so its text stays upright instead of being slanted. */
+    :root:lang(zh) {
+        --mono-fallback: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", monospace;
+        font-synthesis-style: none;
+    }
+    :root:lang(zh) em { font-weight: 600; }
+
     /* Public status page shell. Same atmospheric paper + token chrome as
        app-shell; intentionally does NOT inherit app-shell's sm-* dashboard
        intermediaries (the public page doesn't render any dashboard widgets).
@@ -318,8 +328,8 @@
         --theme-accent:        oklch(0.85 0.16 90);
         --theme-accent-soft:   oklch(0.20 0.05 90);
 
-        --font-display: "IBM Plex Mono", ui-monospace, monospace;
-        --font-body:    "IBM Plex Mono", ui-monospace, monospace;
+        --font-display: "IBM Plex Mono", ui-monospace, var(--mono-fallback, monospace);
+        --font-body:    "IBM Plex Mono", ui-monospace, var(--mono-fallback, monospace);
 
         /* CRT aesthetic reads flat — terminals don't have raised controls. */
         --theme-shadow-card:         none;
@@ -721,8 +731,8 @@
     }
 
     .theme-cyberpunk {
-        --font-body:    ui-monospace, "Cascadia Code", "Fira Code", Menlo, Consolas, monospace;
-        --font-display: ui-monospace, "Cascadia Code", "Fira Code", Menlo, Consolas, monospace;
+        --font-body:    ui-monospace, "Cascadia Code", "Fira Code", Menlo, Consolas, var(--mono-fallback, monospace);
+        --font-display: ui-monospace, "Cascadia Code", "Fira Code", Menlo, Consolas, var(--mono-fallback, monospace);
         --theme-surface:       oklch(0.93 0.18 102);
         --theme-surface-elev:  oklch(0.95 0.15 102);
         --theme-surface-sunk:  oklch(0.85 0.18 102);

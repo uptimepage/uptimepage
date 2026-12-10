@@ -11,10 +11,12 @@ pub enum Locale {
     Es,
     #[serde(rename = "pt-PT")]
     PtPt,
+    #[serde(rename = "zh-CN")]
+    ZhCn,
 }
 
 impl Locale {
-    pub const ALL: [Self; 4] = [Self::En, Self::De, Self::Es, Self::PtPt];
+    pub const ALL: [Self; 5] = [Self::En, Self::De, Self::Es, Self::PtPt, Self::ZhCn];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -22,6 +24,7 @@ impl Locale {
             Self::De => "de",
             Self::Es => "es",
             Self::PtPt => "pt-PT",
+            Self::ZhCn => "zh-CN",
         }
     }
 
@@ -31,6 +34,7 @@ impl Locale {
             Self::De => "Deutsch",
             Self::Es => "Español",
             Self::PtPt => "Português (Portugal)",
+            Self::ZhCn => "简体中文",
         }
     }
 
