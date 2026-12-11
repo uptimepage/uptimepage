@@ -1,10 +1,11 @@
 use std::collections::BTreeSet;
 
 use crate::domain::{
-    MonitorGroupUpdate, NewMonitorGroup, OrgId, TargetAlerts, UserId, normalize_group_name,
+    MAX_DOWN_COUNT, MonitorGroupUpdate, NewMonitorGroup, OrgId, TargetAlerts, UserId,
+    normalize_group_name,
 };
-use crate::error::Result;
-use crate::error::validation::{validate_alerts, validate_down_count, validate_renotify_interval};
+use crate::error::validation::{validate_alerts, validate_renotify_interval};
+use crate::error::{AppError, Result, codes};
 use crate::storage::monitor_groups::required_name;
 use crate::targets::validate::normalize_tags;
 
@@ -73,4 +74,15 @@ impl TargetOps<'_> {
         }
         Ok(())
     }
+}
+
+fn validate_down_count(count: Option<u32>) -> Result<()> {
+    if matches!(count, Some(n) if n == 0 || n > MAX_DOWN_COUNT) {
+        return Err(AppError::bad_request_field(
+            codes::INVALID_GROUP_RULE,
+            format!("down_count must be from 1 to {MAX_DOWN_COUNT}"),
+            "down_count",
+        ));
+    }
+    Ok(())
 }

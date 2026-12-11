@@ -114,18 +114,6 @@ pub(crate) fn validate_renotify_interval(secs: Option<u32>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn validate_down_count(count: Option<u32>) -> Result<()> {
-    let most = crate::domain::MAX_DOWN_COUNT;
-    if matches!(count, Some(n) if n == 0 || n > most) {
-        return Err(AppError::bad_request_field(
-            codes::INVALID_GROUP_RULE,
-            format!("down_count must be from 1 to {most}"),
-            "down_count",
-        ));
-    }
-    Ok(())
-}
-
 /// Refuses a channel bound twice: each open and resolve goes out once per
 /// bound channel, so a duplicate would page it twice. Structural only, no I/O:
 /// that each channel belongs to the caller's org is checked by the write.
