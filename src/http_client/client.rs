@@ -4,7 +4,6 @@ use std::time::Duration;
 use metrics::{Histogram, histogram};
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, OtherError, RootCertStore,
@@ -19,7 +18,7 @@ use x509_parser::prelude::FromDer;
 use crate::config::{CheckerConfig, DnsConfig, HttpClientConfig, SecurityConfig};
 use crate::domain::IpVersion;
 use crate::error::{AppError, Result};
-use crate::http_client::connector::{ChainFault, ConnectParams};
+use crate::http_client::connector::{ChainFault, ConnectParams, install_default_crypto_provider};
 use crate::http_client::dns::HickoryDnsResolver;
 use crate::metric_names;
 use crate::security::SsrfGuard;
@@ -241,12 +240,6 @@ fn diagnose_lone_leaf(leaf: &CertificateDer<'_>) -> Option<ChainFault> {
         .flat_map(|aia| aia.iter())
         .any(|d| d.access_method == OID_PKIX_ACCESS_DESCRIPTOR_CA_ISSUERS)
         .then_some(ChainFault::Incomplete)
-}
-
-pub(crate) fn install_default_crypto_provider() {
-    if CryptoProvider::get_default().is_none() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    }
 }
 
 /// Clients for unit tests that probe loopback or assert the SSRF guard.

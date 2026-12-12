@@ -3075,5 +3075,3 @@ impl IncidentOpsStore for PgIncidentOpsStore {
         Ok(u32::try_from(count).unwrap_or(u32::MAX))
     }
 }
-
-// ── In-memory impl (tests) ──────────────────────────────────────────────

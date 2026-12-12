@@ -96,7 +96,7 @@ fn client_builder(every: Duration, timeout: Duration) -> hyper_util::client::leg
 }
 
 fn https_connector(guard: SsrfGuard) -> HttpsConnector<SsrfHttpConnector> {
-    crate::http_client::client::install_default_crypto_provider();
+    crate::http_client::connector::install_default_crypto_provider();
     // Native trust store first; fall back to the bundled webpki roots when
     // it can't be read (an empty/broken store, or a macOS keychain I/O
     // hiccup under load) rather than panicking the process. Same rule as
@@ -556,7 +556,7 @@ mod tests {
     /// open unread, as a dead path would. Later connections are served. Speaks
     /// only HTTP/2 over TLS, so a client has to negotiate it.
     async fn server_that_goes_silent() -> (String, CertificateDer<'static>) {
-        crate::http_client::client::install_default_crypto_provider();
+        crate::http_client::connector::install_default_crypto_provider();
         let leaf = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let cert = leaf.cert.der().clone();
         let key = PrivatePkcs8KeyDer::from(leaf.signing_key.serialize_der());

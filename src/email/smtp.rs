@@ -832,7 +832,7 @@ mod tests {
     }
 
     fn private_ca() -> PrivateCa {
-        crate::http_client::client::install_default_crypto_provider();
+        crate::http_client::connector::install_default_crypto_provider();
         let ca_key = KeyPair::generate().unwrap();
         let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);

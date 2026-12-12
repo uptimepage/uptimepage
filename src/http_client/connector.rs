@@ -11,6 +11,7 @@ use hyper::body::{Bytes, Incoming};
 use hyper::{Request, Response};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use metrics::Histogram;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
@@ -279,6 +280,12 @@ pub(crate) fn tls_reason(io: &io::Error) -> &'static str {
         // reuses that wording rather than opening a second name for it.
         Error::NoCertificatesPresented => "server returned no certificate chain",
         _ => "tls",
+    }
+}
+
+pub(crate) fn install_default_crypto_provider() {
+    if CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
     }
 }
 
@@ -770,7 +777,7 @@ mod tests {
 
         use crate::config::DnsConfig;
 
-        crate::http_client::client::install_default_crypto_provider();
+        install_default_crypto_provider();
         let cases = [
             ("::1", None),
             ("localhost", Some("certificate hostname mismatch")),
