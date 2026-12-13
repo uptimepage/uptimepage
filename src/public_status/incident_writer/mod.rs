@@ -46,9 +46,15 @@ use crate::storage::admin::{EnabledTargetStream, PublicTargetCursor};
 use recent::{ByRegion, Read, Recent};
 
 mod decide;
+#[cfg(test)]
+mod decide_tests;
 mod memory;
 mod pg;
 mod recent;
+#[cfg(test)]
+mod recovery_tests;
+#[cfg(test)]
+mod test_support;
 #[cfg(test)]
 mod tests;
 

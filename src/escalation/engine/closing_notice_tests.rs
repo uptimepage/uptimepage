@@ -1,7 +1,7 @@
 //! The closing notice a close owes reaches every channel the episode paged
 //! exactly once, whether its signal lands or not.
 
-use super::tests::{
+use super::test_support::{
     Ladder, channel_step, close_with_deleted_monitor, engine, engine_mailing, engine_maint,
     failing_channel, org, seed_incident, target_with_channel_recovery, two_step_ladder,
     two_step_ladder_with, verified_mail_channel, webhook_channel, window_over,

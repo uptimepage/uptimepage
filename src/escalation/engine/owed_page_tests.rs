@@ -11,7 +11,7 @@ use crate::storage::{
     InMemoryNotificationChannelStore, InMemoryTargetStore,
 };
 
-use super::tests::{
+use super::test_support::{
     channel_step, engine, engine_cfg, failing_channel, org, seed_incident, target_with_channel,
     window_over,
 };
@@ -142,7 +142,7 @@ async fn a_dropped_reopen_signal_is_paged_and_re_arms_the_ladder() {
 #[tokio::test]
 async fn a_late_signal_after_the_sweep_opened_the_episode_changes_nothing() {
     let ops = Arc::new(InMemoryIncidentOpsStore::new());
-    let target = super::tests::bare_target();
+    let target = super::test_support::bare_target();
     let tid = target.id;
     let id = seed_incident(&ops, Some(tid));
     let policies = Arc::new(InMemoryEscalationPolicyStore::new());
@@ -230,7 +230,7 @@ async fn whatever_stands_in_for_the_first_page_settles_it() {
     // Held by a maintenance window.
     let ops = Arc::new(InMemoryIncidentOpsStore::new());
     let maintenance = window_over(tid, true).await;
-    let eng = super::tests::engine_maint(
+    let eng = super::test_support::engine_maint(
         ops.clone(),
         Arc::new(InMemoryTargetStore::from_vec(vec![target])),
         channels,

@@ -15,7 +15,7 @@ use crate::storage::{
 };
 
 use super::deliver::Rebuilt;
-use super::tests::{channel_step, failing_channel, org, seed_incident};
+use super::test_support::{channel_step, deps, engine_over, failing_channel, org, seed_incident};
 
 struct Harness {
     ops: Arc<InMemoryIncidentOpsStore>,
@@ -39,35 +39,16 @@ impl Harness {
     }
 
     fn engine(&self, cfg: EscalationConfig) -> EscalationEngine {
-        let (_tx, rx) = mpsc::channel(4);
-        EscalationEngine::new(
-            rx,
-            EngineDeps {
-                ops: self.ops.clone(),
-                policies: self.policies.clone(),
-                on_call: Arc::new(crate::storage::InMemoryOnCallStore::new()),
-                contacts: Arc::new(crate::storage::InMemoryContactStore::new()),
-                linked_apps: Arc::new(crate::storage::InMemoryLinkedAppStore::new()),
-                targets: Arc::new(InMemoryTargetStore::from_vec(Vec::new())),
-                groups: Arc::new(crate::storage::InMemoryMonitorGroupStore::new()),
-                sources: self.sources.clone(),
-                channels: self.channels.clone(),
-                maintenance: Arc::new(crate::storage::InMemoryMaintenanceStore::new()),
-                orgs: Arc::new(crate::storage::orgs::InMemoryOrgDirectory::new()),
-                http: crate::http_outbound::build_outbound_client(
-                    crate::security::SsrfGuard::relaxed_for_tests(),
-                ),
-                cfg,
-                base_url: String::new(),
-                alert_channel_stop_secret: String::new(),
-                incident_ack_secret: String::new(),
-                app_link_secret: String::new(),
-                central_bot: None,
-                pressed_apps: Vec::new(),
-                central_whatsapp: None,
-                email: None,
-            },
-        )
+        engine_over(EngineDeps {
+            sources: self.sources.clone(),
+            cfg,
+            ..deps(
+                self.ops.clone(),
+                self.policies.clone(),
+                Arc::new(InMemoryTargetStore::from_vec(Vec::new())),
+                self.channels.clone(),
+            )
+        })
     }
 
     async fn source(&self, policy: Option<Uuid>) -> crate::domain::AlertSource {

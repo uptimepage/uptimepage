@@ -14,7 +14,7 @@ use crate::storage::{
     InMemoryNotificationChannelStore, InMemoryTargetStore, QUEUED_TAKEOVER_SECS,
 };
 
-use super::tests::{
+use super::test_support::{
     bare_target, channel_step, engine, engine_cfg, failing_channel, org, seed_incident,
     webhook_channel,
 };

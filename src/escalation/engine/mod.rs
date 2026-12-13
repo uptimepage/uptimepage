@@ -55,6 +55,8 @@ mod receipts;
 pub mod rules;
 mod sweep;
 #[cfg(test)]
+mod test_support;
+#[cfg(test)]
 mod tests;
 
 /// A nudge that an incident's state changed and its paging should be

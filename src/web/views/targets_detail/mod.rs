@@ -32,9 +32,19 @@ use load::{
 use rows::FLOW_RUNS_SHOWN;
 
 mod charts;
+#[cfg(test)]
+mod charts_tests;
 mod facts;
+#[cfg(test)]
+mod facts_tests;
+#[cfg(test)]
+mod incidents_tests;
 mod load;
 mod rows;
+#[cfg(test)]
+mod rows_tests;
+#[cfg(test)]
+mod test_support;
 #[cfg(test)]
 mod tests;
 
