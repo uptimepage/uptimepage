@@ -52,3 +52,8 @@ pub mod whatsapp;
 pub mod worker;
 
 pub use router::{build_app_router, build_app_router_api_only};
+
+/// Declared in the library so both binaries, the tests and the benches run on
+/// the allocator the release image does.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;

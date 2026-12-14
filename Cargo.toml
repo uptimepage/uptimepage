@@ -9,6 +9,10 @@ default-run = "uptimepage"
 autotests = false
 
 [dependencies]
+# Global allocator. The release binary is static musl, whose own allocator
+# has one lock that every thread shares, so the runtime's workers queue on it.
+mimalloc = "0.1.52"
+
 # Async runtime
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
