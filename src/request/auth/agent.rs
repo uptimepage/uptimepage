@@ -1,5 +1,5 @@
 //! Agent authentication for the `/api/agent/*` surface. Resolves the bearer
-//! token against the `agents` table (prefix-narrow + argon2 verify), rejects a
+//! token against the `agents` table (by its SHA-256 digest), rejects a
 //! disabled agent, and yields the region + stable agent id the handlers stamp
 //! onto results. The identity comes from the token, never the request body, so
 //! an agent cannot claim another region or spoof its id.

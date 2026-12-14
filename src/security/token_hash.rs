@@ -1,8 +1,9 @@
-//! Argon2id password-hash helpers shared by the API-token and the
-//! invitation/magic-link token flows.
+//! Argon2id password-hash helpers shared by the invitation/magic-link token
+//! flows, page passwords, and bearer tokens: hashed at mint, verified on the
+//! first use of a row whose SHA-256 digest is not stored yet.
 //!
 //! Single owner of these primitives. If argon2 params ever need tuning
-//! (memory cost, parallelism), one place changes — the two flows can't
+//! (memory cost, parallelism), one place changes — the flows can't
 //! silently drift.
 
 use argon2::Argon2;

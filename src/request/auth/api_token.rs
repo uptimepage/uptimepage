@@ -1,8 +1,8 @@
 //! API-token Bearer middleware + the session-only auth extractors.
 //!
 //! The middleware runs ahead of the route handler. If the request carries
-//! `Authorization: Bearer sm_live_…`, it looks the token up (argon2-verify
-//! against rows matching `token_prefix`), inserts an
+//! `Authorization: Bearer sm_live_…`, it looks the token up (by its SHA-256
+//! digest), inserts an
 //! [`AuthContext::ApiToken`] into request extensions, and lazily updates
 //! `api_tokens.last_used_at`. Anything else falls through — the session
 //! extractor handles cookies later.

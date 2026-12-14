@@ -326,7 +326,8 @@ expiry_hours = 168
 [auth.api_tokens]
 # Per-user token cap now lives in plans.max_api_tokens_per_user.
 # Floor of 16 chars = 48 bits of entropy in the visible prefix (collision-safe
-# to ~16M tokens). Startup assertion refuses to boot below that.
+# to ~16M tokens). Ceiling of 29 keeps 130 random bits out of the plaintext
+# prefix. Startup assertion refuses to boot outside 16 to 29.
 prefix_visible_chars = 16
 
 [auth.magic_link]

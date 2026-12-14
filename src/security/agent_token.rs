@@ -1,7 +1,8 @@
 //! Agent bearer tokens. Distinct from the `sm_live_` tenant tokens: operator-
 //! tier, tied to no user, stored hashed on the `agents` row. The `sm_agent_`
 //! prefix lets an operator (and secret scanners) tell the two apart at a glance.
-//! Verification reuses [`crate::security::token_hash`] (argon2id).
+//! A request is resolved by the token's SHA-256 digest; a row with no digest
+//! is argon2-verified once through [`crate::security::token_hash`].
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -14,8 +15,8 @@ pub const PREFIX: &str = "sm_agent_";
 
 const RANDOM_BYTES: usize = 32;
 
-/// Visible prefix persisted for the lookup narrow: `sm_agent_` + 8 base64url
-/// chars (~48 bits). The argon2 verify disambiguates a prefix collision.
+/// Visible prefix shown to the operator: `sm_agent_` + 8 base64url chars
+/// (~48 bits). It also narrows the argon2 pass for a row without a digest.
 pub const PREFIX_VISIBLE: usize = PREFIX.len() + 8;
 
 /// Fresh raw token: `sm_agent_` + 43 base64url chars (32 random bytes).
@@ -27,7 +28,7 @@ pub fn generate_raw() -> String {
     format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes))
 }
 
-/// The visible prefix of a raw token, for the indexed lookup.
+/// The visible prefix of a raw token.
 pub fn visible_prefix(raw: &str) -> &str {
     let n = PREFIX_VISIBLE.min(raw.len());
     &raw[..n]

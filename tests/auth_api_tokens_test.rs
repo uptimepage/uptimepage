@@ -1,5 +1,6 @@
-//! Live-PG tests for Phase 4: API token issuance, prefix lookup with
-//! deliberate collisions, argon2 verification, revoke, max_per_user.
+//! Live-PG tests for API tokens: issuance, lookup by digest, the argon2 pass
+//! for a row without one (with a deliberate prefix collision), revoke,
+//! max_per_user.
 //!
 //! Run via:
 //!     docker compose -f compose.dev.yml up -d postgres
@@ -11,6 +12,7 @@ use crate::common;
 use common::make_user;
 use uptimepage::auth::api_tokens;
 use uptimepage::auth::scope::ScopeSet;
+use uptimepage::security::sha256_hex;
 
 use crate::common::MIGRATOR;
 
@@ -27,6 +29,42 @@ async fn open_pool(db_url: &str) -> sqlx::PgPool {
 }
 
 const PREFIX_LEN: usize = 16;
+
+/// Replace the argon2 hash with one nothing verifies against, so a lookup
+/// that still succeeds went by the digest.
+async fn break_argon2_hash(pool: &sqlx::PgPool, token_id: uuid::Uuid) {
+    sqlx::query("UPDATE api_tokens SET token_hash = 'unverifiable' WHERE id = $1")
+        .bind(token_id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn stored_digest(pool: &sqlx::PgPool, token_id: uuid::Uuid) -> Option<String> {
+    sqlx::query_scalar("SELECT token_sha256 FROM api_tokens WHERE id = $1")
+        .bind(token_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn clear_digest(pool: &sqlx::PgPool, token_id: uuid::Uuid) {
+    sqlx::query("UPDATE api_tokens SET token_sha256 = NULL WHERE id = $1")
+        .bind(token_id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn resolves_to(pool: &sqlx::PgPool, raw: &str) -> Option<uuid::Uuid> {
+    match api_tokens::lookup_by_raw(pool, raw, PREFIX_LEN, None)
+        .await
+        .expect("lookup")
+    {
+        api_tokens::LookupOutcome::Active(row) => Some(row.id),
+        _ => None,
+    }
+}
 
 #[tokio::test]
 #[ignore = "requires DATABASE_URL"]
@@ -99,9 +137,9 @@ async fn forced_prefix_collision_still_finds_correct_token() {
     MIGRATOR.run(&pool).await.unwrap();
 
     let user = make_user(&pool, "u").await;
-    // Issue real token, then manually plant a sibling row with the same
-    // prefix but a hash for "wrong" so the lookup must disambiguate by
-    // argon2-verify, not by prefix alone.
+    // Issue a real token and drop its digest, then plant a sibling row with
+    // the same prefix but a hash for "wrong", so the lookup must disambiguate
+    // by argon2-verify, not by prefix alone.
     let created = api_tokens::create(
         &pool,
         user,
@@ -123,6 +161,7 @@ async fn forced_prefix_collision_still_finds_correct_token() {
     .execute(&pool)
     .await
     .unwrap();
+    clear_digest(&pool, created.id).await;
 
     let outcome = api_tokens::lookup_by_raw(&pool, &created.token, PREFIX_LEN, None)
         .await
@@ -131,6 +170,12 @@ async fn forced_prefix_collision_still_finds_correct_token() {
         api_tokens::LookupOutcome::Active(row) => assert_eq!(row.id, created.id),
         other => panic!("must find the real token, got {other:?}"),
     }
+    let collider_digest: Option<String> =
+        sqlx::query_scalar("SELECT token_sha256 FROM api_tokens WHERE name = 'collider'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(collider_digest, None);
 
     pool.close().await;
     drop_pg(&name).await;
@@ -308,6 +353,182 @@ async fn expired_token_lookup_returns_invalid() {
         .await
         .unwrap();
     assert!(matches!(outcome, api_tokens::LookupOutcome::Invalid));
+
+    pool.close().await;
+    drop_pg(&name).await;
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn minted_token_resolves_by_digest_alone() {
+    let Some((db, name)) = fresh_pg().await else {
+        return;
+    };
+    let pool = open_pool(&db).await;
+    MIGRATOR.run(&pool).await.unwrap();
+    let user = make_user(&pool, "u").await;
+
+    let created = api_tokens::create(
+        &pool,
+        user,
+        "CI",
+        &ScopeSet::full_access(),
+        None,
+        None,
+        PREFIX_LEN,
+        1000,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        stored_digest(&pool, created.id).await,
+        Some(sha256_hex(&created.token))
+    );
+
+    break_argon2_hash(&pool, created.id).await;
+    assert_eq!(resolves_to(&pool, &created.token).await, Some(created.id));
+
+    pool.close().await;
+    drop_pg(&name).await;
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn token_without_digest_is_verified_once_then_resolved_by_digest() {
+    let Some((db, name)) = fresh_pg().await else {
+        return;
+    };
+    let pool = open_pool(&db).await;
+    MIGRATOR.run(&pool).await.unwrap();
+    let user = make_user(&pool, "u").await;
+
+    let created = api_tokens::create(
+        &pool,
+        user,
+        "old",
+        &ScopeSet::full_access(),
+        None,
+        None,
+        PREFIX_LEN,
+        1000,
+    )
+    .await
+    .unwrap();
+    clear_digest(&pool, created.id).await;
+
+    let mut wrong = created.token.clone();
+    let last = wrong.pop().unwrap();
+    wrong.push(if last == 'A' { 'B' } else { 'A' });
+    assert_eq!(resolves_to(&pool, &wrong).await, None);
+    assert_eq!(
+        stored_digest(&pool, created.id).await,
+        None,
+        "a wrong token must not claim the row's digest"
+    );
+
+    assert_eq!(resolves_to(&pool, &created.token).await, Some(created.id));
+    assert_eq!(
+        stored_digest(&pool, created.id).await,
+        Some(sha256_hex(&created.token))
+    );
+
+    break_argon2_hash(&pool, created.id).await;
+    assert_eq!(resolves_to(&pool, &created.token).await, Some(created.id));
+    assert_eq!(resolves_to(&pool, &wrong).await, None);
+
+    pool.close().await;
+    drop_pg(&name).await;
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn expired_token_without_digest_stays_invalid_and_unclaimed() {
+    let Some((db, name)) = fresh_pg().await else {
+        return;
+    };
+    let pool = open_pool(&db).await;
+    MIGRATOR.run(&pool).await.unwrap();
+    let user = make_user(&pool, "u").await;
+
+    let created = api_tokens::create(
+        &pool,
+        user,
+        "expired",
+        &ScopeSet::full_access(),
+        None,
+        None,
+        PREFIX_LEN,
+        1000,
+    )
+    .await
+    .unwrap();
+    clear_digest(&pool, created.id).await;
+    sqlx::query("UPDATE api_tokens SET expires_at = now() - INTERVAL '1 hour' WHERE id = $1")
+        .bind(created.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    assert_eq!(resolves_to(&pool, &created.token).await, None);
+    assert_eq!(stored_digest(&pool, created.id).await, None);
+
+    pool.close().await;
+    drop_pg(&name).await;
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn oauth_token_keeps_its_audience_with_and_without_a_digest() {
+    const RESOURCE: &str = "https://mcp.example/mcp";
+    let Some((db, name)) = fresh_pg().await else {
+        return;
+    };
+    let pool = open_pool(&db).await;
+    MIGRATOR.run(&pool).await.unwrap();
+    let user = make_user(&pool, "u").await;
+    let org = common::insert_org(&pool, "o").await;
+
+    let minted = api_tokens::mint_oauth(
+        &pool,
+        user,
+        org,
+        "connector",
+        &ScopeSet::full_access(),
+        chrono::Utc::now() + chrono::Duration::hours(1),
+        PREFIX_LEN,
+        RESOURCE,
+        "client-1",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        stored_digest(&pool, minted.id).await,
+        Some(sha256_hex(&minted.token))
+    );
+
+    for without_digest in [false, true] {
+        if without_digest {
+            clear_digest(&pool, minted.id).await;
+        }
+        let refused = api_tokens::lookup_by_raw(&pool, &minted.token, PREFIX_LEN, None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(refused, api_tokens::LookupOutcome::WrongAudience),
+            "without_digest={without_digest}: {refused:?}"
+        );
+
+        if without_digest {
+            clear_digest(&pool, minted.id).await;
+        }
+        let served = api_tokens::lookup_by_raw(&pool, &minted.token, PREFIX_LEN, Some(RESOURCE))
+            .await
+            .unwrap();
+        assert!(
+            matches!(served, api_tokens::LookupOutcome::Active(ref row) if row.id == minted.id),
+            "without_digest={without_digest}: {served:?}"
+        );
+    }
 
     pool.close().await;
     drop_pg(&name).await;

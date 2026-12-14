@@ -394,6 +394,21 @@ trusted_proxies = ["10.0.0.0/8", " ::1/128 ", ""]
 }
 
 #[test]
+fn api_token_prefix_length_outside_its_bounds_fails_the_boot() {
+    const KEY: &str = "UPTIMEPAGE_AUTH__API_TOKENS__PREFIX_VISIBLE_CHARS";
+    assert!(with_env(&[]).validate_api_tokens().is_ok());
+    for ok in ["16", "29"] {
+        assert!(with_env(&[(KEY, ok)]).validate_api_tokens().is_ok(), "{ok}");
+    }
+    for bad in ["15", "30", "51"] {
+        assert!(
+            with_env(&[(KEY, bad)]).validate_api_tokens().is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
 fn a_blank_dns_servers_env_string_fails_the_boot() {
     assert!(with_env(&[]).validate_dns().is_ok());
     let blank = with_env(&[("UPTIMEPAGE_DNS__SERVERS", " , ")]);

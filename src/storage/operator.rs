@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::domain::agent_wire::HeldConfig;
 use crate::error::Result;
-use crate::security::{agent_token, token_hash};
+use crate::security::{agent_token, sha256_hex, token_hash};
 
 #[derive(Debug, sqlx::FromRow)]
 pub struct RegionRow {
@@ -266,8 +266,8 @@ impl OperatorRepo {
         let prefix = agent_token::visible_prefix(&raw).to_string();
         let hash = token_hash::hash(&raw)?;
         let row = sqlx::query_as::<_, AgentRow>(
-            "INSERT INTO agents (region, name, token_hash, token_prefix) \
-             VALUES ($1, $2, $3, $4) \
+            "INSERT INTO agents (region, name, token_hash, token_prefix, token_sha256) \
+             VALUES ($1, $2, $3, $4, $5) \
              RETURNING id, region, name, enabled, token_prefix, last_seen_at, created_at, \
                        config_missing_since, scheduled_monitors, build",
         )
@@ -275,6 +275,7 @@ impl OperatorRepo {
         .bind(name)
         .bind(&hash)
         .bind(&prefix)
+        .bind(sha256_hex(&raw))
         .fetch_one(&self.pool)
         .await
         .context("operator: create agent")?;
@@ -310,31 +311,57 @@ impl OperatorRepo {
         Ok(res.rows_affected() > 0)
     }
 
-    /// Resolve an agent bearer token: prefix-narrow then argon2-verify, and
-    /// reject a disabled agent so the operator's disable toggle actually stops
-    /// the box (not only the silence alert).
+    /// Resolve an agent bearer token by its SHA-256 digest, and reject a
+    /// disabled agent so the operator's disable toggle actually stops the box
+    /// (not only the silence alert). A row with no digest yet is found by
+    /// prefix and argon2-verified, and the digest stored. One statement reads
+    /// both kinds, so a request racing the one that stores the digest sees the
+    /// row either way.
     pub async fn authenticate_agent(&self, raw: &str) -> Result<AgentAuth> {
         if !raw.starts_with(agent_token::PREFIX) {
             return Ok(AgentAuth::Invalid);
         }
-        let prefix = agent_token::visible_prefix(raw);
-        let rows: Vec<(Uuid, String, String, bool)> = sqlx::query_as(
-            "SELECT id, region, token_hash, enabled FROM agents WHERE token_prefix = $1",
+        let digest = sha256_hex(raw);
+        let candidates: Vec<(Uuid, String, bool, String, Option<String>)> = sqlx::query_as(
+            "SELECT id, region, enabled, token_hash, token_sha256 FROM agents \
+             WHERE token_sha256 = $1 OR (token_prefix = $2 AND token_sha256 IS NULL) \
+             ORDER BY token_sha256 NULLS LAST",
         )
-        .bind(prefix)
+        .bind(&digest)
+        .bind(agent_token::visible_prefix(raw))
         .fetch_all(&self.pool)
         .await
         .context("operator: authenticate agent")?;
-        for (id, region, hash, enabled) in rows {
-            if token_hash::verify(raw, &hash) {
-                return Ok(if enabled {
-                    AgentAuth::Active { id, region }
-                } else {
-                    AgentAuth::Disabled
-                });
-            }
+
+        let Some((id, region, enabled, _, stored_digest)) =
+            candidates
+                .into_iter()
+                .find(|(_, _, _, hash, stored)| match stored.as_deref() {
+                    Some(stored) => stored == digest,
+                    None => token_hash::verify(raw, hash),
+                })
+        else {
+            return Ok(AgentAuth::Invalid);
+        };
+        if stored_digest.is_none() && !self.store_agent_digest(id, &digest).await? {
+            return Ok(AgentAuth::Invalid);
         }
-        Ok(AgentAuth::Invalid)
+        Ok(if enabled {
+            AgentAuth::Active { id, region }
+        } else {
+            AgentAuth::Disabled
+        })
+    }
+
+    /// `false` when the agent was deleted after it was read.
+    async fn store_agent_digest(&self, id: Uuid, digest: &str) -> Result<bool> {
+        let res = sqlx::query("UPDATE agents SET token_sha256 = $2 WHERE id = $1")
+            .bind(id)
+            .bind(digest)
+            .execute(&self.pool)
+            .await
+            .context("operator: store agent digest")?;
+        Ok(res.rows_affected() > 0)
     }
 
     /// Lazy `last_seen_at` bump; called from the agent-auth path on every

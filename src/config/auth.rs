@@ -271,10 +271,12 @@ impl Default for InvitationsConfig {
 pub struct ApiTokensConfig {
     // The per-user token cap moved to `plans.max_api_tokens_per_user` (one
     // source of truth). A CI guard rejects re-reading the old key.
-    /// First N chars of every token surfaced in UI + used as a lookup-narrowing
-    /// index. Single source of truth at INSERT and at lookup. Floor of 16 gives
-    /// 48 bits of entropy in the prefix (collision-safe to ~16M tokens); a
-    /// startup assertion refuses to boot below that.
+    /// First N chars of every token surfaced in UI, and the index that narrows
+    /// the argon2 pass for a row with no digest. Single source of truth at
+    /// INSERT and at lookup. Floor of 16 gives
+    /// 48 bits of entropy in the prefix (collision-safe to ~16M tokens);
+    /// ceiling of 29 keeps 130 random bits out of the plaintext prefix. A
+    /// startup assertion refuses to boot outside that range.
     pub prefix_visible_chars: u32,
 }
 

@@ -133,8 +133,9 @@ async fn main() -> Result<()> {
     // Operator subcommands run against Postgres only, then exit — before any
     // server-only validation or the brain/agent split.
     if std::env::args().nth(1).as_deref() == Some("bootstrap-owner") {
-        // Seeds an owner and a full-access token in PG, so it needs the same guard.
+        // Seeds an owner and a full-access token in PG, so it needs the same guards.
         cfg.validate_storage()?;
+        cfg.validate_api_tokens()?;
         let args = uptimepage::bootstrap::parse_args(std::env::args().skip(2))?;
         let result = uptimepage::bootstrap::run_owner(&cfg, &args).await;
         drop(tracing_guard);
@@ -156,6 +157,7 @@ async fn main() -> Result<()> {
     cfg.validate_legal()?;
     cfg.validate_disclosure()?;
     cfg.validate_http_client()?;
+    cfg.validate_api_tokens()?;
     cfg.validate_custom_domain_ask()?;
     // Central Telegram bot: a set bot_token without a username / strong
     // webhook secret / https base is a clean startup error, not a half-up bot.
@@ -683,14 +685,6 @@ async fn main() -> Result<()> {
     )
     .await
     .map_err(|e| AppError::Other(anyhow::anyhow!("billing checkout secret: {e}")))?;
-
-    let prefix_len = cfg.auth.api_tokens.prefix_visible_chars as usize;
-    if prefix_len < uptimepage::auth::api_tokens::MIN_PREFIX_VISIBLE_CHARS {
-        return Err(AppError::Other(anyhow::anyhow!(
-            "auth.api_tokens.prefix_visible_chars must be >= {} (got {prefix_len})",
-            uptimepage::auth::api_tokens::MIN_PREFIX_VISIBLE_CHARS
-        )));
-    }
 
     let invitation_purge_handle: JoinHandle<()> = {
         let keep_days = i64::from(cfg.auth.invitations.expiry_hours / 24).max(1);

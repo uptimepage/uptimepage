@@ -611,6 +611,20 @@ impl AppConfig {
         Ok(())
     }
 
+    /// The visible token prefix has to narrow a lookup without exposing the
+    /// token it is cut from.
+    pub fn validate_api_tokens(&self) -> Result<()> {
+        use crate::auth::api_tokens::{MAX_PREFIX_VISIBLE_CHARS, MIN_PREFIX_VISIBLE_CHARS};
+        let len = self.auth.api_tokens.prefix_visible_chars as usize;
+        if !(MIN_PREFIX_VISIBLE_CHARS..=MAX_PREFIX_VISIBLE_CHARS).contains(&len) {
+            return Err(crate::error::AppError::Other(anyhow::anyhow!(
+                "auth.api_tokens.prefix_visible_chars must be between \
+                 {MIN_PREFIX_VISIBLE_CHARS} and {MAX_PREFIX_VISIBLE_CHARS} (got {len})"
+            )));
+        }
+        Ok(())
+    }
+
     /// With no resolver every hostname lookup fails, so every monitor would go
     /// down at once.
     pub fn validate_dns(&self) -> Result<()> {

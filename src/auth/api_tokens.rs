@@ -7,10 +7,16 @@
 //! the raw token (default 16: `sm_live_` + 8 random base64url chars = 48 bits
 //! of prefix entropy).
 //!
-//! The prefix column is intentionally **not** UNIQUE. Collisions at 48 bits
-//! are rare but a UNIQUE constraint would turn the rare event into a 500.
-//! Instead the prefix narrows the lookup set and argon2-verify against
-//! `token_hash` disambiguates the survivor.
+//! A request is resolved by `token_sha256`, the SHA-256 hex of the raw token.
+//! The random part is 256 bits, so a fast digest is as hard to reverse as a
+//! slow one and the lookup is one indexed read.
+//!
+//! A row with no digest has only the argon2id `token_hash`. It is found by
+//! prefix, argon2-verified once, and its digest stored. Mint writes both: a
+//! build from before the digest column authenticates by the argon2 hash, and
+//! it may run beside this one during a deploy or after a rollback. The prefix
+//! column is intentionally **not** UNIQUE: collisions at 48 bits are rare but
+//! a UNIQUE constraint would turn the rare event into a 500.
 
 use std::time::Duration as StdDuration;
 
@@ -28,7 +34,7 @@ use crate::auth::scope::ScopeSet;
 use crate::auth::session::LAST_USED_DEBOUNCE_SECS;
 use crate::domain::{OrgId, UserId};
 use crate::error::Result;
-use crate::security::token_hash;
+use crate::security::{sha256_hex, token_hash};
 use crate::storage::locks::{advisory_xact_lock, user_lock_key};
 
 /// Public prefix that triggers Bearer authentication. Both halves are checked:
@@ -45,6 +51,13 @@ const TOKEN_RANDOM_BYTES: usize = 32;
 /// behind "lookup is fast and never 500s on collision" breaks down.
 pub const MIN_PREFIX_VISIBLE_CHARS: usize = 16;
 
+/// Maximum acceptable value of `prefix_visible_chars`: `sm_live_` plus 21
+/// random chars. The prefix is stored in plaintext, so every char it shows is
+/// six bits a leaked `token_sha256` no longer hides. At this cap 130 of the
+/// 256 random bits stay hidden, which keeps the digest out of reach of a
+/// search.
+pub const MAX_PREFIX_VISIBLE_CHARS: usize = TOKEN_PREFIX.len() + 21;
+
 /// Outcome of an attempted Bearer lookup. The middleware translates `Invalid`
 /// into 401; `Active` into populating `AuthContext::ApiToken`.
 #[derive(Debug)]
@@ -53,6 +66,21 @@ pub enum LookupOutcome {
     /// Live token minted for a different resource (RFC 8707).
     WrongAudience,
     Invalid,
+}
+
+/// A row a presented token may answer to: its digest matched, or it has none
+/// yet and shares the visible prefix.
+#[derive(sqlx::FromRow)]
+struct Candidate {
+    id: Uuid,
+    user_id: Uuid,
+    name: String,
+    token_hash: String,
+    token_sha256: Option<String>,
+    expires_at: Option<DateTime<Utc>>,
+    scopes: sqlx::types::Json<Vec<String>>,
+    org_id: Option<Uuid>,
+    audience: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -117,13 +145,14 @@ pub fn generate_raw() -> String {
 }
 
 /// Slice the visible prefix per `prefix_visible_chars`. Panics in debug if
-/// the configured value is shorter than [`MIN_PREFIX_VISIBLE_CHARS`] — startup
-/// asserts the bound, but the slice would otherwise silently produce a too-
-/// short prefix.
+/// the configured value is outside [`MIN_PREFIX_VISIBLE_CHARS`] to
+/// [`MAX_PREFIX_VISIBLE_CHARS`] — startup asserts the bounds, but the slice
+/// would otherwise silently produce a prefix too short to narrow or long
+/// enough to expose the token.
 fn slice_prefix(raw: &str, prefix_visible_chars: usize) -> &str {
     debug_assert!(
-        prefix_visible_chars >= MIN_PREFIX_VISIBLE_CHARS,
-        "prefix_visible_chars must be >= {MIN_PREFIX_VISIBLE_CHARS}"
+        (MIN_PREFIX_VISIBLE_CHARS..=MAX_PREFIX_VISIBLE_CHARS).contains(&prefix_visible_chars),
+        "prefix_visible_chars must be {MIN_PREFIX_VISIBLE_CHARS}..={MAX_PREFIX_VISIBLE_CHARS}"
     );
     let n = prefix_visible_chars.min(raw.len());
     &raw[..n]
@@ -148,8 +177,8 @@ pub async fn count_for_user(pool: &PgPool, user: UserId) -> Result<u32> {
 }
 
 /// Insert a freshly-issued token. Returns the raw token string — the only
-/// place the caller can ever see it. The persisted row holds the argon2id
-/// hash plus the visible prefix.
+/// place the caller can ever see it. The persisted row holds the SHA-256
+/// digest, the argon2id hash and the visible prefix.
 /// `max_tokens` is the plan's `max_api_tokens_per_user`. A per-user
 /// advisory lock serialises concurrent creates for the same user so the
 /// count + INSERT cannot race (the same standard as the owner-org and
@@ -196,8 +225,9 @@ pub async fn create(
     let hash = token_hash::hash(&raw)?;
     let (id, created_at): (Uuid, DateTime<Utc>) = sqlx::query_as(
         "INSERT INTO api_tokens \
-           (user_id, name, token_hash, token_prefix, scopes, org_id, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7) \
+           (user_id, name, token_hash, token_prefix, scopes, org_id, expires_at, \
+            token_sha256) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
          RETURNING id, created_at",
     )
     .bind(user.0)
@@ -207,6 +237,7 @@ pub async fn create(
     .bind(sqlx::types::Json(scopes.to_strings()))
     .bind(org.map(|o| o.0))
     .bind(expires_at)
+    .bind(sha256_hex(&raw))
     .fetch_one(&mut *tx)
     .await
     .context("api_tokens::create")?;
@@ -274,8 +305,8 @@ pub async fn mint_oauth(
     let (id, created_at): (Uuid, DateTime<Utc>) = sqlx::query_as(
         "INSERT INTO api_tokens \
            (user_id, name, token_hash, token_prefix, scopes, org_id, expires_at, \
-            audience, oauth_client_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+            audience, oauth_client_id, token_sha256) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
          RETURNING id, created_at",
     )
     .bind(user.0)
@@ -287,6 +318,7 @@ pub async fn mint_oauth(
     .bind(expires_at)
     .bind(audience)
     .bind(oauth_client_id)
+    .bind(sha256_hex(&raw))
     .fetch_one(&mut *tx)
     .await
     .context("api_tokens::mint_oauth: insert")?;
@@ -345,10 +377,11 @@ pub async fn list_for_user(pool: &PgPool, user: UserId) -> Result<Vec<ApiTokenLi
     Ok(rows)
 }
 
-/// Look up a presented token. Strips the `sm_live_` prefix-check, derives the
-/// visible prefix per config, fetches candidate rows (bounded by the
-/// per-user token cap), and argon2-verifies each. Verification is
-/// constant-time; the loop runs at most that many iterations.
+/// Look up a presented token by its SHA-256 digest. A row with no digest yet
+/// is found by prefix and argon2-verified, and the digest stored so its next
+/// lookup skips the hash. One statement reads both kinds, so a request racing
+/// the one that stores the digest sees the row either way. An expired row is
+/// dropped before the hash so it costs no argon2.
 ///
 /// `resource` is the RFC 8707 audience the caller serves. `None` serves no
 /// OAuth resource, so a token minted for one is refused; `Some` accepts an
@@ -363,47 +396,56 @@ pub async fn lookup_by_raw(
     if !raw.starts_with(TOKEN_PREFIX) {
         return Ok(LookupOutcome::Invalid);
     }
-    let prefix = slice_prefix(raw, prefix_visible_chars);
-
-    type CandidateRow = (
-        Uuid,
-        Uuid,
-        String,
-        String,
-        Option<DateTime<Utc>>,
-        sqlx::types::Json<Vec<String>>,
-        Option<Uuid>,
-        Option<String>,
-    );
-    let rows: Vec<CandidateRow> = sqlx::query_as(
-        "SELECT id, user_id, name, token_hash, expires_at, scopes, org_id, audience \
-         FROM api_tokens WHERE token_prefix = $1",
+    let digest = sha256_hex(raw);
+    let candidates: Vec<Candidate> = sqlx::query_as(
+        "SELECT id, user_id, name, token_hash, token_sha256, expires_at, scopes, org_id, \
+                audience \
+         FROM api_tokens \
+         WHERE token_sha256 = $1 OR (token_prefix = $2 AND token_sha256 IS NULL) \
+         ORDER BY token_sha256 NULLS LAST",
     )
-    .bind(prefix)
+    .bind(&digest)
+    .bind(slice_prefix(raw, prefix_visible_chars))
     .fetch_all(pool)
     .await
     .context("api_tokens::lookup_by_raw")?;
 
     let now = Utc::now();
-    for (id, user_id, name, hash, expires_at, scopes, org_id, audience) in rows {
-        if expires_at.is_some_and(|e| e <= now) {
-            continue;
-        }
-        if token_hash::verify(raw, &hash) {
-            if !audience_accepted(audience.as_deref(), resource) {
-                return Ok(LookupOutcome::WrongAudience);
-            }
-            return Ok(LookupOutcome::Active(ApiTokenRow {
-                id,
-                user_id: UserId(user_id),
-                name,
-                expires_at,
-                scopes: ScopeSet::from_strs(scopes.0.iter().map(String::as_str)),
-                org: org_id.map(OrgId),
-            }));
-        }
+    let Some(found) = candidates
+        .into_iter()
+        .filter(|c| c.expires_at.is_none_or(|e| e > now))
+        .find(|c| match c.token_sha256.as_deref() {
+            Some(stored) => stored == digest,
+            None => token_hash::verify(raw, &c.token_hash),
+        })
+    else {
+        return Ok(LookupOutcome::Invalid);
+    };
+    if found.token_sha256.is_none() && !store_digest(pool, found.id, &digest).await? {
+        return Ok(LookupOutcome::Invalid);
     }
-    Ok(LookupOutcome::Invalid)
+    if !audience_accepted(found.audience.as_deref(), resource) {
+        return Ok(LookupOutcome::WrongAudience);
+    }
+    Ok(LookupOutcome::Active(ApiTokenRow {
+        id: found.id,
+        user_id: UserId(found.user_id),
+        name: found.name,
+        expires_at: found.expires_at,
+        scopes: ScopeSet::from_strs(found.scopes.0.iter().map(String::as_str)),
+        org: found.org_id.map(OrgId),
+    }))
+}
+
+/// `false` when the row was revoked after it was read.
+async fn store_digest(pool: &PgPool, token_id: Uuid, digest: &str) -> Result<bool> {
+    let res = sqlx::query("UPDATE api_tokens SET token_sha256 = $2 WHERE id = $1")
+        .bind(token_id)
+        .bind(digest)
+        .execute(pool)
+        .await
+        .context("api_tokens::store_digest")?;
+    Ok(res.rows_affected() > 0)
 }
 
 fn audience_accepted(audience: Option<&str>, resource: Option<&str>) -> bool {

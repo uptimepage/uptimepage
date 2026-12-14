@@ -17,9 +17,10 @@ for the full model.
   `HttpOnly; Secure; SameSite=Lax` cookie, default `_sm_session`. Backed
   by a `sessions` row with idle + absolute timeouts.
 - **API token.** An opaque bearer token (`sm_live_…`) presented in the
-  `Authorization: Bearer …` header. Stored as an argon2id hash plus a
-  16-char prefix for indexed lookup. Returned **once** at create time and
-  never again.
+  `Authorization: Bearer …` header. Stored as a SHA-256 digest for the
+  indexed lookup beside an argon2id hash, with a visible prefix (16 chars
+  by default) for display. Returned **once** at create time and never
+  again.
 - **Org.** Container for the user-visible data (targets, incidents,
   maintenance, …). Memberships carry a role: `Owner`, `Member`.
 - **Invitation.** A pending row in `invitations` carrying an argon2id
@@ -282,10 +283,11 @@ the account's other sessions for the same reason.
 ### API token auth
 
 Bearer tokens skip the cookie path entirely. The middleware checks the
-`Authorization: Bearer …` header against the `api_tokens` table via the
-indexed `token_prefix` (first 16 chars of the raw token), then
-argon2-verifies the survivor. `last_used_at` is updated through the same
-60-second debounce as session cookies.
+`Authorization: Bearer …` header against the `api_tokens` table by the
+SHA-256 digest of the raw token, one indexed read. A token whose row has
+no digest yet is found by its `token_prefix` and argon2-verified on its
+first request, which stores the digest. `last_used_at` is updated
+through the same 60-second debounce as session cookies.
 
 CSRF protection does not apply: cross-origin browsers don't auto-attach
 the `Authorization` header, so there is no forgery surface.
@@ -353,7 +355,7 @@ flipping the config doesn't require a migration.
 
 Owners issue invitations to email addresses. The recipient gets emailed
 accept/decline links embedding the raw token (single-use, hashed at rest
-with the same argon2id parameters as API tokens).
+with argon2id).
 
 - `GET /invitations/accept?token=…` — with a session, redeems right
   there (clicking the emailed link is the consent; email must match);
@@ -449,8 +451,12 @@ with the same argon2id parameters as API tokens).
   refuses to boot without an explicit override env var to make
   audit-log breakage loud.
 - **Argon2id parameters.** Default parameters from the `argon2` crate
-  (`Argon2::default()`). Tokens carry 256 bits of entropy, so the
-  factor of safety is in the token, not the params.
+  (`Argon2::default()`), used for invitation and magic-link tokens, page
+  passwords, and once when an API or agent token is minted.
+- **Bearer token digests.** API and agent tokens carry 256 bits of
+  entropy, so the factor of safety is in the token: they are looked up
+  by a plain SHA-256 digest, and a request pays no password hash once
+  the digest is stored.
 - **Anti-enumeration.** Magic-link request and invitation lookup return
   the same response whether the underlying row exists.
 - **Per-email send throttle.** `auth.magic_link.rate_limit_seconds`

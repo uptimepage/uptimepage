@@ -59,7 +59,7 @@ Override `UPTIMEPAGE_CONFIG_PATH` to point at an alternate base config file.
 | `auth.microsoft` | `client_id`, `client_secret`, `redirect_url`, `scopes`, `tenant` | Microsoft (Entra ID + personal accounts) OAuth client, same gating as `auth.github`. `tenant` picks which accounts may sign in: `common`, `organizations`, `consumers`, or one tenant GUID / domain — an unaddressable value fails the boot rather than falling back to `common`. Email is trusted only with the `xms_edov` optional claim, or on a Microsoft-owned domain in the personal tenant |
 | `auth.gitlab` | `client_id`, `client_secret`, `redirect_url`, `scopes`, `base_url` | GitLab OAuth client, same gating as `auth.github`. `base_url` names the instance the application is registered on — gitlab.com or a self-managed https origin; a non-https or malformed value fails the boot. It is half the identity key (`{iss}/{sub}`), so changing it after sign-ups orphans those accounts. Email is trusted only with GitLab's `email_verified` claim |
 | `auth` passkeys | none | Passkeys have no client credentials to configure: they answer to this deployment alone. Enabled by `enabled_methods` including `"passkey"`, plus an `auth.public_base_url` with a host, whose host becomes the relying-party id. WebAuthn needs a secure context, so they are unavailable over plain http on a real hostname. **Changing that host retires every passkey already created**; nothing can migrate them, and boot logs a warning counting the casualties. At most 10 per account |
-| `auth.api_tokens` | `prefix_visible_chars` | Indexed prefix length for token lookup. The per-user token cap is a plan quota (`plans.max_api_tokens_per_user`), not a config key |
+| `auth.api_tokens` | `prefix_visible_chars` | Length of the token prefix stored in plain text with each token and shown in the UI, from 16 to 29; a value outside that range fails boot. A token with no stored digest is found by it, so changing it refuses those tokens. The per-user token cap is a plan quota (`plans.max_api_tokens_per_user`), not a config key |
 | `auth.invitations` | `expiry_hours` | Invitation lifetime. The per-org pending cap is a plan quota (`plans.max_pending_invitations`), not a config key |
 | `auth.magic_link` | `expiry_minutes`, `rate_limit_seconds` | Lifetime of both credentials in the mail, the link and the six-character code beside it. The code is bound to the browser that asked for it and gets one attempt; a miss leaves the link redeemable. Sending a new mail retires every earlier link and code for that address. Routes only mount when `enabled_methods` includes `"magic_link"` |
 | `bootstrap` | `email`, `org_name` | Seeds the first owner at boot when the instance has no users, for installs with no terminal to run `bootstrap-owner` in. Empty `email` (default) disables it. See [First-run owner](#first-run-owner) below |
@@ -145,7 +145,7 @@ base_url = "https://gitlab.com"      # or a self-managed instance's https origin
 expiry_hours = 168                   # 7 days; pending-invite cap is plans.max_pending_invitations
 
 [auth.api_tokens]
-prefix_visible_chars = 16            # floor; lower values fail boot; per-user cap is plans.max_api_tokens_per_user
+prefix_visible_chars = 16            # 16 to 29, anything else fails boot; per-user cap is plans.max_api_tokens_per_user
 
 [auth.magic_link]
 expiry_minutes = 15                  # covers the link and the code printed beside it

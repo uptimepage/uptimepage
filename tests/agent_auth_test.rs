@@ -86,6 +86,14 @@ impl Rig {
         (row.id, token)
     }
 
+    async fn digest(&self, agent: Uuid) -> Option<String> {
+        sqlx::query_scalar("SELECT token_sha256 FROM agents WHERE id = $1")
+            .bind(agent)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
     async fn pull(&self, bearer: Option<&str>) -> (StatusCode, Value, Option<String>) {
         self.pull_with(bearer, &[]).await
     }
@@ -259,6 +267,64 @@ async fn only_the_agents_own_token_gets_in() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["region"], REGION);
     assert!(etag.is_some());
+
+    rig.done().await;
+}
+
+#[tokio::test]
+#[ignore = "needs live Postgres (DATABASE_URL)"]
+async fn a_token_without_a_digest_is_verified_once_then_resolved_by_digest() {
+    let Some(rig) = rig("agentauth_digest").await else {
+        return;
+    };
+    let (id, token) = rig.agent(REGION).await;
+    let digest = uptimepage::security::sha256_hex(&token);
+    assert_eq!(rig.digest(id).await, Some(digest.clone()));
+
+    sqlx::query("UPDATE agents SET token_sha256 = NULL WHERE id = $1")
+        .bind(id)
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+    let mut tampered = token.clone();
+    let last = tampered.pop().unwrap();
+    tampered.push(if last == 'A' { 'B' } else { 'A' });
+    let (status, _, _) = rig.pull(Some(&tampered)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(rig.digest(id).await, None);
+
+    let (status, _, _) = rig.pull(Some(&token)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rig.digest(id).await, Some(digest));
+
+    sqlx::query("UPDATE agents SET token_hash = 'unverifiable' WHERE id = $1")
+        .bind(id)
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+    let (status, _, _) = rig.pull(Some(&token)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    rig.done().await;
+}
+
+#[tokio::test]
+#[ignore = "needs live Postgres (DATABASE_URL)"]
+async fn a_disabled_agent_without_a_digest_is_turned_away() {
+    let Some(rig) = rig("agentauth_digest_disabled").await else {
+        return;
+    };
+    let (id, token) = rig.agent(REGION).await;
+    sqlx::query("UPDATE agents SET token_sha256 = NULL, enabled = false WHERE id = $1")
+        .bind(id)
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+
+    let (status, body, _) = rig.pull(Some(&token)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body["targets"].is_null());
+    assert!(rig.digest(id).await.is_some());
 
     rig.done().await;
 }
