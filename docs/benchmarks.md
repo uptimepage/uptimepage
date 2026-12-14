@@ -13,6 +13,8 @@ cargo bench --bench public_status_ttfb   # requires `just up` (PG + CH)
 > server will outperform; a constrained VM will underperform. When sizing
 > for production, re-run on the target topology.
 
+> **Age caveat.** The numbers below were captured before two changes and are kept as history until the benches are rerun. Since 2026-05-29 the prober opens a fresh connection for every check instead of sharing one pooled HTTP/2 connection, so the h2c notes on this page describe the old client. Since 2026-12-14 the binary, and so these benches, run on mimalloc.
+
 ## What the bench measures
 
 | Bench | Unit |

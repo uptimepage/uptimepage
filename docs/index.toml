@@ -349,7 +349,7 @@ blurb = "Criterion micro-benchmarks measuring the cost of a single check through
 section = "self-hosting"
 scope = "self-hosting"
 created = 2026-05-14
-lastmod = 2026-05-14
+lastmod = 2026-12-14
 
 [[page]]
 slug = "loadtest"

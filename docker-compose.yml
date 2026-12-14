@@ -83,7 +83,6 @@ services:
       TIMEOUT_MS: "5000"
       MOCK_PORTS: "16"
       RAMP_SECS: "10"
-      HTTP2: "1"
       RUST_LOG: "info"
     ulimits:
       nofile:
