@@ -31,6 +31,7 @@ use uuid::Uuid;
 use crate::app::AppState;
 use crate::auth::api_tokens;
 use crate::auth::scope::{Scope, ScopeSet};
+use crate::domain::api_token::TOKEN_PREFIX;
 use crate::domain::{OrgId, UserId};
 use crate::request::auth::{AuthContext, bearer_from_headers};
 use crate::storage::orgs::is_active_member;
@@ -201,7 +202,7 @@ async fn authenticate(state: AppState, mut req: Request, next: Next) -> Response
     let Some(raw) = bearer_from_headers(req.headers()) else {
         return challenge(&state);
     };
-    if !raw.starts_with(api_tokens::TOKEN_PREFIX) {
+    if !raw.starts_with(TOKEN_PREFIX) {
         return challenge(&state);
     }
     let Some(pool) = state.db.as_ref() else {

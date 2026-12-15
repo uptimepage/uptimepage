@@ -26,6 +26,7 @@ use sqlx::PgPool;
 
 use crate::auth::api_tokens;
 use crate::domain::UserId;
+use crate::domain::api_token::TOKEN_PREFIX;
 use crate::error::codes;
 use crate::error::{ApiError, ApiErrorBody};
 use crate::error::{AppError, Result};
@@ -43,7 +44,7 @@ pub async fn middleware(
     let Some(raw) = bearer_from_headers(req.headers()) else {
         return next.run(req).await;
     };
-    if !raw.starts_with(api_tokens::TOKEN_PREFIX) {
+    if !raw.starts_with(TOKEN_PREFIX) {
         // Some other Bearer scheme — leave it for the session path / future
         // flows to interpret. Don't 401 here.
         return next.run(req).await;

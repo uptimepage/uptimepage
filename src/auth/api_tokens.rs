@@ -32,31 +32,15 @@ use uuid::Uuid;
 
 use crate::auth::scope::ScopeSet;
 use crate::auth::session::LAST_USED_DEBOUNCE_SECS;
+use crate::domain::api_token::{MAX_PREFIX_VISIBLE_CHARS, MIN_PREFIX_VISIBLE_CHARS, TOKEN_PREFIX};
 use crate::domain::{OrgId, UserId};
 use crate::error::Result;
 use crate::security::{sha256_hex, token_hash};
 use crate::storage::locks::{advisory_xact_lock, user_lock_key};
 
-/// Public prefix that triggers Bearer authentication. Both halves are checked:
-/// `Authorization: Bearer <s>` with `s.starts_with(TOKEN_PREFIX)` routes to
-/// the API-token path; everything else falls through to session auth.
-pub const TOKEN_PREFIX: &str = "sm_live_";
-
 /// Bytes of randomness in a generated token. 32 bytes → 43 base64url chars
 /// after the fixed prefix → 51 char total length.
 const TOKEN_RANDOM_BYTES: usize = 32;
-
-/// Minimum acceptable value of `prefix_visible_chars`. Below this, the prefix
-/// supplies fewer than 48 bits of entropy and the bounded-row-set guarantee
-/// behind "lookup is fast and never 500s on collision" breaks down.
-pub const MIN_PREFIX_VISIBLE_CHARS: usize = 16;
-
-/// Maximum acceptable value of `prefix_visible_chars`: `sm_live_` plus 21
-/// random chars. The prefix is stored in plaintext, so every char it shows is
-/// six bits a leaked `token_sha256` no longer hides. At this cap 130 of the
-/// 256 random bits stay hidden, which keeps the digest out of reach of a
-/// search.
-pub const MAX_PREFIX_VISIBLE_CHARS: usize = TOKEN_PREFIX.len() + 21;
 
 /// Outcome of an attempted Bearer lookup. The middleware translates `Invalid`
 /// into 401; `Active` into populating `AuthContext::ApiToken`.

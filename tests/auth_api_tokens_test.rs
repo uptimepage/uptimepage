@@ -12,6 +12,7 @@ use crate::common;
 use common::make_user;
 use uptimepage::auth::api_tokens;
 use uptimepage::auth::scope::ScopeSet;
+use uptimepage::domain::api_token::TOKEN_PREFIX;
 use uptimepage::security::sha256_hex;
 
 use crate::common::MIGRATOR;
@@ -88,7 +89,7 @@ async fn create_then_lookup_and_revoke_roundtrip() {
     )
     .await
     .expect("create");
-    assert!(created.token.starts_with(api_tokens::TOKEN_PREFIX));
+    assert!(created.token.starts_with(TOKEN_PREFIX));
     assert_eq!(created.token.len(), 8 + 43);
     assert_eq!(created.prefix.len(), PREFIX_LEN);
 

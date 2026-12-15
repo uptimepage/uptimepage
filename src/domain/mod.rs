@@ -2,6 +2,7 @@ pub mod actor;
 pub mod agent_wire;
 pub mod alert;
 pub mod alert_source;
+pub mod api_token;
 pub mod check;
 pub mod check_address;
 pub mod check_details;
