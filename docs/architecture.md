@@ -25,10 +25,12 @@ The same binary runs in one of three modes; the mode is chosen at startup, befor
 
 ```
 src/
-├── main.rs           startup: config load, validation, mode branch, subsystem spawn
+├── main.rs           startup: config load, validation, mode branch, probe pipeline, shutdown
 ├── lib.rs            crate root
 ├── app.rs            AppState, the composition root (every store + engine as a field)
 ├── router.rs         router assembly + middleware layer order
+├── background.rs     incident writer, escalation engine, health gauges and periodic jobs the
+│                     control plane runs beside the API, and the task list shutdown drains
 ├── bootstrap.rs      bootstrap-owner CLI mode + first-run owner seeding
 ├── site_contract.rs  site-contract.json: product facts the website's tests check its pages against
 │

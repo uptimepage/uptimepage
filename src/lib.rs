@@ -5,6 +5,7 @@ pub mod api;
 pub mod app;
 pub mod app_accounts;
 pub mod auth;
+pub mod background;
 pub mod billing;
 pub mod bootstrap;
 pub mod channels;

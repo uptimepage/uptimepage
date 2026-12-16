@@ -162,9 +162,8 @@ pub struct AppState {
     /// Single-use Telegram link codes. Built from `db` so `AppState::new`'s
     /// signature stays unchanged.
     pub channel_link_code_store: Arc<dyn crate::storage::ChannelLinkCodeStore>,
-    /// Process-wide central-bot send budget. `new()` builds a fresh one for
-    /// fixtures; main replaces it with the instance the escalation engine
-    /// shares — two instances would double the bot's rate budget.
+    /// Process-wide central-bot send budget, shared with the escalation engine:
+    /// two instances would double the bot's rate budget.
     pub telegram_send_budget: Arc<crate::telegram::TelegramSendBudget>,
     pub incident_narration_store: Arc<dyn IncidentNarrationStore>,
     /// Operational incident lifecycle (acknowledge/assign/resolve/reopen +
@@ -672,16 +671,6 @@ impl AppState {
     /// shutdown instead of stalling graceful drain for the hold window.
     pub fn with_shutdown(mut self, token: tokio_util::sync::CancellationToken) -> Self {
         self.shutdown = Some(token);
-        self
-    }
-
-    /// Share the central-bot send budget with the escalation engine — both
-    /// sides must meter against the same instance.
-    pub fn with_telegram_send_budget(
-        mut self,
-        budget: Arc<crate::telegram::TelegramSendBudget>,
-    ) -> Self {
-        self.telegram_send_budget = budget;
         self
     }
 

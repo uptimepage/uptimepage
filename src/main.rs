@@ -15,20 +15,13 @@ use tower_http::trace::{DefaultOnResponse, TraceLayer};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use uptimepage::{
     app::AppState,
+    background::{Background, Tasks},
     config::AppConfig,
     error::{AppError, Result},
     http_client::client::build_clients,
-    jobs::{
-        self,
-        periodic::{run_purge_loop, run_purge_loop_from_boot},
-        retention,
-    },
-    observability,
+    jobs, observability,
     pipeline::{BatcherConfig, ResultBatcher},
-    public_status::{
-        AggregatorConfig, IncidentWriter, IncidentWriterConfig, OrgAggregator, OrgPublicSource,
-        PageCache, PgIncidentStore, PublicSource,
-    },
+    public_status::{AggregatorConfig, OrgAggregator, OrgPublicSource, PageCache, PublicSource},
     quotas,
     request::is_health_path,
     scheduler::{self, Scheduler, TargetRegistry},
@@ -36,7 +29,7 @@ use uptimepage::{
         self, ClickhouseFlowRunSink, ClickhouseHeartbeatPingSink, ClickhouseResultSink,
         ClickhouseResultsStore, IncidentNarrationStore, MaintenanceStore, NotificationChannelStore,
         PgIncidentNarrationStore, PgMaintenanceStore, PgNotificationChannelStore,
-        PostgresTargetStore, ResultSink, ResultsStore, TargetStore, admin::AdminRepo,
+        PostgresTargetStore, ResultSink, ResultsStore, TargetStore,
     },
     worker::{ResultFanout, WorkerPool},
 };
@@ -273,12 +266,9 @@ async fn main() -> Result<()> {
         clickhouse_client.clone(),
         org_ttl.clone(),
     ));
-    let ch_client_for_public = clickhouse_client.clone();
-    let ch_client_for_purge = clickhouse_client.clone();
-    let ch_client_for_region = clickhouse_client.clone();
-    let ch_client_for_error_classes = clickhouse_client.clone();
     let results_store: Arc<dyn ResultsStore> = Arc::new(
-        ClickhouseResultsStore::from_client(clickhouse_client).with_retention(org_ttl.clone()),
+        ClickhouseResultsStore::from_client(clickhouse_client.clone())
+            .with_retention(org_ttl.clone()),
     );
 
     let http_clients = Arc::new(build_clients(
@@ -389,24 +379,28 @@ async fn main() -> Result<()> {
         let token = flush.clone();
         tokio::spawn(async move { batcher.run(token).await })
     };
-    let org_ttl_handle: JoinHandle<()> =
-        storage::org_ttl::spawn_refresh(org_ttl, pg_pool.clone(), root.clone());
+    let mut tasks = Tasks::default();
+    tasks.track(storage::org_ttl::spawn_refresh(
+        org_ttl,
+        pg_pool.clone(),
+        root.clone(),
+    ));
     // Floor at 100ms to keep a misconfigured 0 / sub-tick value from spinning.
     let sample_interval =
         Duration::from_millis(cfg.observability.gauge_sample_interval_ms.max(100));
-    let sampler_handle: JoinHandle<()> = uptimepage::scheduler::sampler::spawn(
+    tasks.track(uptimepage::scheduler::sampler::spawn(
         pool.clone(),
         registry.clone(),
         Some(pg_pool.clone()),
         &result_tx,
         sample_interval,
         root.clone(),
-    );
+    ));
     drop(result_tx);
 
     let aggregator = Arc::new(OrgAggregator::new(
         pg_pool.clone(),
-        ch_client_for_public,
+        clickhouse_client.clone(),
         AggregatorConfig::default(),
         cipher.clone(),
     ));
@@ -418,237 +412,44 @@ async fn main() -> Result<()> {
     ));
     let public_source: Arc<dyn PublicSource> = page_source.clone();
 
-    let pg_pool_for_stores = pg_pool.clone();
-    // Governed like the scheduler: the writer sizes its lookback from the
-    // interval, so it must see the rate the monitor actually runs at.
-    let admin_repo_for_writer = Arc::new(quotas::PlanGoverned::new(
-        Arc::new(AdminRepo::new(
-            pg_pool_for_stores.clone(),
-            cipher.clone(),
-            "incident_writer",
-        )),
-        Arc::clone(&quotas),
-    ));
-    let writer = IncidentWriter::new(
-        admin_repo_for_writer,
-        results_store.clone(),
-        Arc::new(PgIncidentStore::new(pg_pool)),
-        IncidentWriterConfig::default(),
-    )
-    .with_signals(incident_signal_tx.clone());
-    let incident_writer = Arc::new(writer);
-    let incident_writer_handle: JoinHandle<()> = {
-        let writer = incident_writer.clone();
-        let token = root.clone();
-        tokio::spawn(async move { writer.run(token).await })
-    };
-
-    // Dead-man's-switch for regional agents: gauges + a warn log when one goes
-    // dark. Cheap periodic DB read; harmless in a single-region deployment.
-    let agent_health_handle: JoinHandle<()> = {
-        let repo = uptimepage::storage::operator::OperatorRepo::new(pg_pool_for_stores.clone());
-        let stale_after = std::time::Duration::from_secs(cfg.operator.agent_stale_after_secs);
-        let token = root.clone();
-        tokio::spawn(async move {
-            uptimepage::observability::agent_health::run(repo, stale_after, token).await
-        })
-    };
-
-    // Inventory gauges from Postgres on a slow cadence — correct on a brain
-    // where the scheduler registry is empty because agents do the probing.
-    let inventory_handle: JoinHandle<()> = {
-        let pg = pg_pool_for_stores.clone();
-        let token = root.clone();
-        tokio::spawn(async move { uptimepage::observability::inventory::run(pg, token).await })
-    };
-
-    // Delivery health of the channels themselves — a dead endpoint nothing has
-    // tried to page is invisible to the dispatch counters.
-    let channel_health_handle: JoinHandle<()> = {
-        let pg = pg_pool_for_stores.clone();
-        let limit = cfg.escalation.channel_failure_limit;
-        let token = root.clone();
-        tokio::spawn(async move {
-            uptimepage::observability::channel_health::run(pg, limit, token).await
-        })
-    };
-
-    // Per-region probe quality from ClickHouse — brain-side, so it covers the
-    // remote agents Alloy can't scrape and scales with regions, not customers.
-    let region_health_handle: JoinHandle<()> = {
-        let ch = ch_client_for_region;
-        let token = root.clone();
-        tokio::spawn(async move { uptimepage::observability::region_health::run(ch, token).await })
-    };
-
-    let error_class_handle: JoinHandle<()> = {
-        let ch = ch_client_for_error_classes;
-        let token = root.clone();
-        tokio::spawn(async move { uptimepage::observability::error_classes::run(ch, token).await })
-    };
-
-    // Incident paging worker: the single notification path. Always running — it
-    // pages a monitor's bound channels on open/resolve (region-aware) and walks
-    // an escalation policy when one is bound.
-    let escalation_policy_store: Arc<dyn uptimepage::storage::EscalationPolicyStore> = Arc::new(
-        uptimepage::storage::PgEscalationPolicyStore::new(pg_pool_for_stores.clone()),
-    );
-    let on_call_store: Arc<dyn uptimepage::storage::OnCallStore> = Arc::new(
-        uptimepage::storage::PgOnCallStore::new(pg_pool_for_stores.clone()),
-    );
-    let contact_store: Arc<dyn uptimepage::storage::ContactStore> = Arc::new(
-        uptimepage::storage::PgContactStore::new(pg_pool_for_stores.clone()),
-    );
-    let linked_app_store: Arc<dyn uptimepage::storage::LinkedAppStore> = Arc::new(
-        uptimepage::storage::PgLinkedAppStore::new(pg_pool_for_stores.clone()),
-    );
-    // One process-wide central-bot send budget, shared by the engine and the
-    // web side (test-now, webhook replies) via AppState.
-    let telegram_send_budget = std::sync::Arc::new(uptimepage::telegram::TelegramSendBudget::new());
     let ssrf_guard = uptimepage::security::SsrfGuard::from_security_config(&cfg.security);
     let outbound_http = uptimepage::http_outbound::build_outbound_client(ssrf_guard);
     let email_sender =
         uptimepage::email::build_email_sender(&cfg.email, ssrf_guard, &cfg.storage.postgres.url)
             .map_err(|e| AppError::Other(e.context("email sender")))?;
     let alert_channel_stop_secret = uptimepage::storage::app_secrets::ensure_secret(
-        &pg_pool_for_stores,
+        &pg_pool,
         cipher.as_deref(),
         "alert_channel_stop",
     )
     .await
     .map_err(|e| AppError::Other(anyhow::anyhow!("alert-channel stop secret: {e}")))?;
     let incident_ack_secret = uptimepage::storage::app_secrets::ensure_secret(
-        &pg_pool_for_stores,
+        &pg_pool,
         cipher.as_deref(),
         "incident_ack",
     )
     .await
     .map_err(|e| AppError::Other(anyhow::anyhow!("incident ack secret: {e}")))?;
-    let app_link_secret = uptimepage::storage::app_secrets::ensure_secret(
-        &pg_pool_for_stores,
-        cipher.as_deref(),
-        "app_link",
-    )
-    .await
-    .map_err(|e| AppError::Other(anyhow::anyhow!("app link secret: {e}")))?;
-    let page_feed_secret = uptimepage::storage::app_secrets::ensure_secret(
-        &pg_pool_for_stores,
-        cipher.as_deref(),
-        "page_feed",
-    )
-    .await
-    .map_err(|e| AppError::Other(anyhow::anyhow!("page feed secret: {e}")))?;
-    let org_directory: Arc<dyn uptimepage::storage::orgs::OrgDirectory> = Arc::new(
-        uptimepage::storage::orgs::PgOrgDirectory::new(pg_pool_for_stores.clone()),
-    );
+    let app_link_secret =
+        uptimepage::storage::app_secrets::ensure_secret(&pg_pool, cipher.as_deref(), "app_link")
+            .await
+            .map_err(|e| AppError::Other(anyhow::anyhow!("app link secret: {e}")))?;
+    let page_feed_secret =
+        uptimepage::storage::app_secrets::ensure_secret(&pg_pool, cipher.as_deref(), "page_feed")
+            .await
+            .map_err(|e| AppError::Other(anyhow::anyhow!("page feed secret: {e}")))?;
     let maintenance_store: Arc<dyn MaintenanceStore> =
-        Arc::new(PgMaintenanceStore::new(pg_pool_for_stores.clone()));
-    let escalation_engine_handle: JoinHandle<()> = {
-        let engine = uptimepage::escalation::EscalationEngine::new(
-            incident_signal_rx,
-            uptimepage::escalation::EngineDeps {
-                ops: Arc::new(uptimepage::storage::PgIncidentOpsStore::new(
-                    pg_pool_for_stores.clone(),
-                )),
-                policies: escalation_policy_store.clone(),
-                on_call: on_call_store.clone(),
-                contacts: contact_store.clone(),
-                linked_apps: linked_app_store.clone(),
-                targets: target_store.clone(),
-                groups: Arc::new(uptimepage::storage::PgMonitorGroupStore::new(
-                    pg_pool_for_stores.clone(),
-                )),
-                sources: Arc::new(uptimepage::storage::alert_sources::PgAlertSourceStore::new(
-                    pg_pool_for_stores.clone(),
-                    cipher.clone(),
-                )),
-                channels: notification_channel_store.clone(),
-                maintenance: maintenance_store.clone(),
-                orgs: org_directory.clone(),
-                http: outbound_http.clone(),
-                cfg: cfg.escalation.clone(),
-                base_url: cfg.auth.public_base_url.clone(),
-                alert_channel_stop_secret: alert_channel_stop_secret.clone(),
-                incident_ack_secret: incident_ack_secret.clone(),
-                app_link_secret: app_link_secret.clone(),
-                central_bot: cfg.telegram.enabled().then(|| {
-                    uptimepage::notifier::CentralBotDelivery {
-                        token: cfg.telegram.bot_token.clone(),
-                        budget: telegram_send_budget.clone(),
-                    }
-                }),
-                pressed_apps: cfg.pressed_apps(),
-                central_whatsapp: cfg.whatsapp_app.enabled().then(|| cfg.whatsapp_app.clone()),
-                email: Some(uptimepage::notifier::EmailDelivery {
-                    sender: email_sender.clone(),
-                    from_address: cfg.email.from_address.clone(),
-                    from_name: cfg.email.from_name.clone(),
-                }),
-            },
-        );
-        let token = root.clone();
-        tokio::spawn(async move { engine.run(token).await })
-    };
-
-    // Per-monitor silence: rolls agent liveness up to the customer's monitors so
-    // a dead probe is told to the customer, not just shown as a stale agent gauge.
-    let silence_sweep_handle: JoinHandle<()> = {
-        let store: Arc<dyn uptimepage::storage::SilenceStore> = Arc::new(
-            uptimepage::storage::PgSilenceStore::new(pg_pool_for_stores.clone()),
-        );
-        let delivery: Arc<dyn uptimepage::jobs::silence::SilenceDelivery> =
-            Arc::new(uptimepage::jobs::silence::SilenceNotifier {
-                channels: notification_channel_store.clone(),
-                targets: target_store.clone(),
-                orgs: org_directory.clone(),
-                http: outbound_http.clone(),
-                central_bot: cfg.telegram.enabled().then(|| {
-                    uptimepage::notifier::CentralBotDelivery {
-                        token: cfg.telegram.bot_token.clone(),
-                        budget: telegram_send_budget.clone(),
-                    }
-                }),
-                central_whatsapp: cfg.whatsapp_app.enabled().then(|| cfg.whatsapp_app.clone()),
-                email: Some(uptimepage::notifier::EmailDelivery {
-                    sender: email_sender.clone(),
-                    from_address: cfg.email.from_address.clone(),
-                    from_name: cfg.email.from_name.clone(),
-                }),
-                base_url: cfg.auth.public_base_url.clone(),
-                alert_channel_stop_secret: alert_channel_stop_secret.clone(),
-            });
-        let stale_after = std::time::Duration::from_secs(cfg.operator.agent_stale_after_secs);
-        let token = root.clone();
-        let quotas = Arc::clone(&quotas);
-        tokio::spawn(async move {
-            uptimepage::jobs::silence::run(store, delivery, quotas, stale_after, token).await
-        })
-    };
-
-    let purge_handle: JoinHandle<()> = {
-        let pool = pg_pool_for_stores.clone();
-        let token = root.clone();
-        let grace_days = cfg.tenancy.deletion_grace_period_days;
-        tokio::spawn(retention::run(
-            pool,
-            ch_client_for_purge,
-            cfg.retention,
-            cfg.auth.session.clone(),
-            grace_days,
-            token,
-        ))
-    };
-
-    let status_page_store: Arc<dyn uptimepage::storage::StatusPageStore> = Arc::new(
-        uptimepage::storage::PgStatusPageStore::new(pg_pool_for_stores.clone()),
-    );
+        Arc::new(PgMaintenanceStore::new(pg_pool.clone()));
+    let status_page_store: Arc<dyn uptimepage::storage::StatusPageStore> =
+        Arc::new(uptimepage::storage::PgStatusPageStore::new(pg_pool.clone()));
     let incident_narration_store: Arc<dyn IncidentNarrationStore> =
-        Arc::new(PgIncidentNarrationStore::new(pg_pool_for_stores.clone()));
+        Arc::new(PgIncidentNarrationStore::new(pg_pool.clone()));
 
     let accept_salt_rotation =
         std::env::var(uptimepage::auth::fingerprint::ROTATION_OVERRIDE_ENV).is_ok();
     uptimepage::auth::ensure_fingerprint_salt(
-        &pg_pool_for_stores,
+        &pg_pool,
         &cfg.auth.fingerprint_salt,
         accept_salt_rotation,
     )
@@ -660,7 +461,7 @@ async fn main() -> Result<()> {
     if uptimepage::auth::passkey::login_enabled(&cfg.auth)
         && let Ok(rp_id) = uptimepage::auth::passkey::relying_party_id(&cfg.auth.public_base_url)
         && let Ok(orphaned) =
-            uptimepage::storage::passkeys::orphaned_by_rp_id(&pg_pool_for_stores, &rp_id).await
+            uptimepage::storage::passkeys::orphaned_by_rp_id(&pg_pool, &rp_id).await
         && orphaned > 0
     {
         tracing::warn!(
@@ -672,205 +473,23 @@ async fn main() -> Result<()> {
     }
 
     let unsubscribe_secret = uptimepage::storage::app_secrets::ensure_secret(
-        &pg_pool_for_stores,
+        &pg_pool,
         cipher.as_deref(),
         "subscription_unsubscribe",
     )
     .await
     .map_err(|e| AppError::Other(anyhow::anyhow!("unsubscribe secret: {e}")))?;
     let billing_checkout_secret = uptimepage::storage::app_secrets::ensure_secret(
-        &pg_pool_for_stores,
+        &pg_pool,
         cipher.as_deref(),
         "billing_checkout",
     )
     .await
     .map_err(|e| AppError::Other(anyhow::anyhow!("billing checkout secret: {e}")))?;
 
-    let invitation_purge_handle: JoinHandle<()> = {
-        let keep_days = i64::from(cfg.auth.invitations.expiry_hours / 24).max(1);
-        tokio::spawn(run_purge_loop(
-            pg_pool_for_stores.clone(),
-            root.clone(),
-            Duration::from_secs(6 * 60 * 60),
-            "invitations_cleanup",
-            async move |pool: &sqlx::PgPool| {
-                uptimepage::auth::invitations::purge_old(pool, keep_days).await
-            },
-        ))
-    };
-
-    // 10 min: oauth_states rows carry a 10-minute TTL, so abandoned dances
-    // are swept roughly as fast as they expire.
-    let oauth_state_cleanup_handle: JoinHandle<()> = tokio::spawn(run_purge_loop(
-        pg_pool_for_stores.clone(),
-        root.clone(),
-        Duration::from_secs(10 * 60),
-        "oauth_state_cleanup",
-        uptimepage::auth::oauth_state::purge_expired,
-    ));
-
-    // Matches the ceremony TTL, so an abandoned one is swept about as fast as
-    // it expires. Consumed rows delete themselves as they are read.
-    let webauthn_state_cleanup_handle: JoinHandle<()> = tokio::spawn(run_purge_loop(
-        pg_pool_for_stores.clone(),
-        root.clone(),
-        Duration::from_secs(5 * 60),
-        "webauthn_state_cleanup",
-        uptimepage::storage::passkeys::purge_expired,
-    ));
-
-    let page_access_cleanup_handle: JoinHandle<()> = tokio::spawn(run_purge_loop(
-        pg_pool_for_stores.clone(),
-        root.clone(),
-        Duration::from_secs(5 * 60),
-        "page_access_cleanup",
-        uptimepage::storage::page_access::purge_spent,
-    ));
-
-    let channel_verification_cleanup_handle: JoinHandle<()> = tokio::spawn(run_purge_loop(
-        pg_pool_for_stores.clone(),
-        root.clone(),
-        Duration::from_secs(6 * 60 * 60),
-        "channel_verification_cleanup",
-        uptimepage::storage::channel_verification::purge_old,
-    ));
-
-    let subscriber_dispatch_handle: JoinHandle<()> = {
-        use uptimepage::public_status::subscriber_dispatch::{
-            SubscriberDispatchConfig, SubscriberDispatcher,
-        };
-        let dispatcher = Arc::new(SubscriberDispatcher::new(
-            pg_pool_for_stores.clone(),
-            email_sender.clone(),
-            outbound_http.clone(),
-            page_source,
-            SubscriberDispatchConfig::new(
-                uptimepage::public_status::subscriber_notice::PageLinks {
-                    base_domain: cfg.public_status.base_domain.clone(),
-                    public_base_url: cfg.auth.public_base_url.clone(),
-                    subdomain_routes: cfg.tenancy.subdomain_public_routes,
-                    enforce_plan_features: cfg.quotas.enforce_plan_features,
-                    default_show_powered_by: cfg.public_status.default_show_powered_by,
-                },
-                unsubscribe_secret.clone(),
-                cfg.email.from_address.clone(),
-                cfg.email.from_name.clone(),
-            ),
-        ));
-        let token = root.clone();
-        tokio::spawn(dispatcher.run(token))
-    };
-
-    let subscriber_token_cleanup_handle: JoinHandle<()> = tokio::spawn(run_purge_loop(
-        pg_pool_for_stores.clone(),
-        root.clone(),
-        Duration::from_secs(6 * 60 * 60),
-        "subscriber_token_cleanup",
-        uptimepage::storage::subscribers::purge_old_tokens,
-    ));
-
-    let subscriber_delivery_cleanup_handle: JoinHandle<()> = tokio::spawn(run_purge_loop(
-        pg_pool_for_stores.clone(),
-        root.clone(),
-        Duration::from_secs(6 * 60 * 60),
-        "subscriber_delivery_cleanup",
-        async |pool: &sqlx::PgPool| {
-            let notices = uptimepage::storage::subscriber_notices::purge_old(pool).await?;
-            let outages = uptimepage::storage::subscriber_outages::purge_old(pool).await?;
-            let batches = uptimepage::storage::subscriber_deliveries::purge_batches(pool).await?;
-            Ok::<u64, sqlx::Error>(notices + outages + batches)
-        },
-    ));
-
-    // A plan moves by an operator UPDATE, which notifies nothing, so this turns
-    // a downgrade into holds and an upgrade into their release. It runs at boot
-    // too, because the plan can have moved while the process was down. The
-    // candidate query skips every account that already fits.
-    let plan_holds_handle: JoinHandle<()> = {
-        let quotas = Arc::clone(&quotas);
-        tokio::spawn(run_purge_loop_from_boot(
-            pg_pool_for_stores.clone(),
-            root.clone(),
-            Duration::from_secs(24 * 60 * 60),
-            "plan_holds",
-            async move |pool: &sqlx::PgPool| uptimepage::quotas::holds::sweep(pool, &quotas).await,
-        ))
-    };
-
-    let heartbeat_prev_token_cleanup_handle: JoinHandle<()> = tokio::spawn(run_purge_loop(
-        pg_pool_for_stores.clone(),
-        root.clone(),
-        Duration::from_secs(6 * 60 * 60),
-        "heartbeat_prev_token_cleanup",
-        uptimepage::storage::heartbeats::purge_expired_prev_tokens,
-    ));
-
-    let owner_mail = |docs_path: &str| {
-        Arc::new(uptimepage::jobs::owner_mail::OwnerMail {
-            email: uptimepage::notifier::EmailDelivery {
-                sender: email_sender.clone(),
-                from_address: cfg.email.from_address.clone(),
-                from_name: cfg.email.from_name.clone(),
-            },
-            public_base_url: cfg.auth.public_base_url.clone(),
-            docs_url: Some(uptimepage::templates::filters::docs_link(docs_path)),
-        })
-    };
-
-    // 6h, not daily: the three-day age is the real gate, and the tick only
-    // bounds how late the reminder lands.
-    let heartbeat_nudge_handle: JoinHandle<()> = {
-        let nudge = owner_mail("/monitor-types");
-        tokio::spawn(run_purge_loop(
-            pg_pool_for_stores.clone(),
-            root.clone(),
-            Duration::from_secs(6 * 60 * 60),
-            "heartbeat_nudge",
-            async move |pool: &sqlx::PgPool| {
-                uptimepage::jobs::heartbeat_nudge::nudge_unwired_heartbeats(pool, &nudge).await
-            },
-        ))
-    };
-
-    let long_down_slow_handle: JoinHandle<()> = {
-        let results = results_store.clone();
-        let quotas = Arc::clone(&quotas);
-        let mail = owner_mail("/monitor-types#long-down-monitors");
-        tokio::spawn(run_purge_loop_from_boot(
-            pg_pool_for_stores.clone(),
-            root.clone(),
-            Duration::from_secs(60 * 60),
-            "long_down_slow",
-            async move |pool: &sqlx::PgPool| {
-                uptimepage::jobs::long_down::sweep(pool, results.as_ref(), &quotas, &mail).await
-            },
-        ))
-    };
-    let long_down_restore_handle: JoinHandle<()> = tokio::spawn(run_purge_loop_from_boot(
-        pg_pool_for_stores.clone(),
-        root.clone(),
-        Duration::from_secs(60),
-        "long_down_restore",
-        uptimepage::jobs::long_down::restore_pass,
-    ));
-
-    // Magic-link sweep only runs when the method is wired into the router.
-    // When disabled the routes 404, no rows are ever inserted, and the ticker
-    // would be dead weight.
-    let magic_link_cleanup_handle: Option<JoinHandle<()>> =
-        cfg.auth.magic_link_enabled().then(|| {
-            tokio::spawn(run_purge_loop(
-                pg_pool_for_stores.clone(),
-                root.clone(),
-                Duration::from_secs(6 * 60 * 60),
-                "magic_link_cleanup",
-                uptimepage::auth::magic_link::purge_old,
-            ))
-        });
-
     let state = AppState::new(
         cfg,
-        Some(pg_pool_for_stores),
+        Some(pg_pool.clone()),
         target_store,
         results_store,
         result_sink_for_state,
@@ -891,8 +510,7 @@ async fn main() -> Result<()> {
         .with_heartbeat_ping_sink(heartbeat_ping_sink)
         .with_alert_event_sink(alert_events.clone())
         .with_alert_event_log(alert_events)
-        .with_telegram_send_budget(telegram_send_budget)
-        .with_incident_signals(incident_signal_tx)
+        .with_incident_signals(incident_signal_tx.clone())
         .with_subscription_unsubscribe_secret(unsubscribe_secret)
         .with_alert_channel_stop_secret(alert_channel_stop_secret)
         .with_incident_ack_secret(incident_ack_secret)
@@ -901,30 +519,23 @@ async fn main() -> Result<()> {
         .with_billing_checkout_secret(billing_checkout_secret)
         .with_shutdown(root.clone());
     let billing_for_drain = state.billing.clone();
-    // Scheduled plan changes, grace expiries and payment reminders run on our
-    // clock, not the provider's. From boot, since a deadline can pass while
-    // the process is down.
-    let billing_sweep_handle: Option<JoinHandle<()>> = state
-        .billing
-        .clone()
-        .zip(state.db.clone())
-        .map(|(billing, pool)| {
-            let quotas = Arc::clone(&state.quotas);
-            tokio::spawn(run_purge_loop_from_boot(
-                pool,
-                root.clone(),
-                Duration::from_secs(15 * 60),
-                "billing_sweep",
-                async move |pool: &sqlx::PgPool| billing.sweep(pool, &quotas).await,
-            ))
-        });
+    Background {
+        state: &state,
+        pool: pg_pool,
+        clickhouse: clickhouse_client,
+        pages: page_source,
+        signals_tx: incident_signal_tx,
+        signals_rx: incident_signal_rx,
+        shutdown: root.clone(),
+    }
+    .spawn(&mut tasks);
     // Hot-reload the abuse deny-lists on SIGHUP when enabled (validate then
     // atomic swap; a bad edit is rejected and the running rules stay).
-    let abuse_reload_handle: Option<JoinHandle<()>> = uptimepage::security::abuse_reload::spawn(
+    tasks.track(uptimepage::security::abuse_reload::spawn(
         state.abuse.clone(),
         state.cfg.clone(),
         root.clone(),
-    );
+    ));
 
     // Fill the disposable-email corpus before the listener binds, so the first
     // signup after a restart is judged by the same set as the last one before
@@ -938,54 +549,48 @@ async fn main() -> Result<()> {
     // bound port, so binding is what holds a color out of rotation until it can
     // enforce the policy. A deployment without the subdomain surface sells no
     // custom domains, so it never loads or refreshes one.
-    let custom_domains_handle: Option<JoinHandle<()>> = match state.db.as_ref() {
-        Some(pool) if state.cfg.tenancy.subdomain_public_routes => {
-            uptimepage::jobs::custom_domains::load_before_serving(pool, &state.custom_domains)
-                .await?;
-            Some(uptimepage::jobs::custom_domains::spawn(
-                pool.clone(),
-                state.custom_domains.clone(),
-                root.clone(),
-            ))
-        }
-        _ => None,
-    };
-    let disposable_refresh_handle: Option<JoinHandle<()>> = state.db.as_ref().and_then(|pool| {
-        uptimepage::jobs::disposable_refresh::spawn(
+    if let Some(pool) = state.db.as_ref()
+        && state.cfg.tenancy.subdomain_public_routes
+    {
+        uptimepage::jobs::custom_domains::load_before_serving(pool, &state.custom_domains).await?;
+        tasks.track(uptimepage::jobs::custom_domains::spawn(
+            pool.clone(),
+            state.custom_domains.clone(),
+            root.clone(),
+        ));
+    }
+    if let Some(pool) = state.db.as_ref() {
+        tasks.track(uptimepage::jobs::disposable_refresh::spawn(
             pool.clone(),
             state.outbound_http.clone(),
             Arc::new(state.cfg.email_policy.clone()),
             state.email_policy.clone(),
             root.clone(),
-        )
-    });
+        ));
+    }
 
-    let snitch_handle: Option<JoinHandle<()>> = jobs::snitch::spawn(
+    tasks.track(jobs::snitch::spawn(
         &state.cfg.observability.heartbeat,
         state.outbound_http.clone(),
         state.target_store.clone(),
         state.results_store.clone(),
         root.clone(),
-    );
+    ));
 
     // All-in-one mode: when this process probes its own region in-process
     // (scheduler enabled), also serve interactive test/check-now locally so a
     // self-hosted single process needs no separate agent. A pure control plane
     // (scheduler disabled) leaves this to its regional agents.
-    let local_dispatch_handle: Option<JoinHandle<()>> = if state.cfg.scheduler.enabled {
-        Some(tokio::spawn(
-            uptimepage::ad_hoc_dispatch::run_local_executor(
-                state.ad_hoc.clone(),
-                state.cfg.scheduler.region.clone(),
-                state.worker_pool.clone(),
-                state.http_clients.clone(),
-                state.result_sink.clone(),
-                root.clone(),
-            ),
-        ))
-    } else {
-        None
-    };
+    if state.cfg.scheduler.enabled {
+        tasks.spawn(uptimepage::ad_hoc_dispatch::run_local_executor(
+            state.ad_hoc.clone(),
+            state.cfg.scheduler.region.clone(),
+            state.worker_pool.clone(),
+            state.http_clients.clone(),
+            state.result_sink.clone(),
+            root.clone(),
+        ));
+    }
 
     // Register the central-bot webhook in the background so a Telegram outage
     // never stalls the boot; the next boot re-asserts it idempotently.
@@ -1039,13 +644,15 @@ async fn main() -> Result<()> {
     // Before the api listener: a bind failure here must stop the boot rather
     // than leave a color serving custom domains whose certificates it cannot
     // authorise.
-    let ask_handle = uptimepage::public_status::custom_domain_ask::spawn(
-        &state.cfg.server.custom_domain_ask_bind,
-        state.custom_domains.clone(),
-        root.clone(),
-    )
-    .await
-    .map_err(AppError::Io)?;
+    tasks.track(
+        uptimepage::public_status::custom_domain_ask::spawn(
+            &state.cfg.server.custom_domain_ask_bind,
+            state.custom_domains.clone(),
+            root.clone(),
+        )
+        .await
+        .map_err(AppError::Io)?,
+    );
 
     let listener = TcpListener::bind(&api_bind).await.map_err(AppError::Io)?;
     tracing::info!(
@@ -1073,7 +680,7 @@ async fn main() -> Result<()> {
 
     tracing::info!("draining background tasks");
     let drain = async {
-        let _ = tokio::join!(
+        tokio::join!(
             scheduler::stop_probing(
                 &root,
                 scheduler_handle,
@@ -1082,57 +689,10 @@ async fn main() -> Result<()> {
                 flush,
                 batcher_handle,
             ),
-            org_ttl_handle,
-            sampler_handle,
-            incident_writer_handle,
-            agent_health_handle,
-            inventory_handle,
-            channel_health_handle,
-            region_health_handle,
-            error_class_handle,
-            silence_sweep_handle,
-            escalation_engine_handle,
-            purge_handle,
-            invitation_purge_handle,
-            oauth_state_cleanup_handle,
-            webauthn_state_cleanup_handle,
-            page_access_cleanup_handle,
-            channel_verification_cleanup_handle,
-            subscriber_dispatch_handle,
-            subscriber_token_cleanup_handle,
-            subscriber_delivery_cleanup_handle,
-            heartbeat_prev_token_cleanup_handle,
-            heartbeat_nudge_handle,
-            long_down_slow_handle,
-            long_down_restore_handle,
-            plan_holds_handle,
+            tasks.finished(),
         );
-        if let Some(h) = magic_link_cleanup_handle {
-            let _ = h.await;
-        }
-        if let Some(h) = billing_sweep_handle {
-            let _ = h.await;
-        }
         if let Some(billing) = billing_for_drain {
             billing.drain().await;
-        }
-        if let Some(h) = abuse_reload_handle {
-            let _ = h.await;
-        }
-        if let Some(h) = disposable_refresh_handle {
-            let _ = h.await;
-        }
-        if let Some(h) = custom_domains_handle {
-            let _ = h.await;
-        }
-        if let Some(h) = ask_handle {
-            let _ = h.await;
-        }
-        if let Some(h) = snitch_handle {
-            let _ = h.await;
-        }
-        if let Some(h) = local_dispatch_handle {
-            let _ = h.await;
         }
     };
     if timeout(SHUTDOWN_DEADLINE, drain).await.is_err() {
