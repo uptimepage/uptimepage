@@ -87,6 +87,7 @@ mod manual_monitors_pg_test;
 mod manual_state_test;
 mod mcp_auth_test;
 mod mcp_cross_tenant_test;
+mod mcp_shutdown_test;
 mod me_theme_test;
 mod me_time_format_test;
 mod migrator_pg_test;

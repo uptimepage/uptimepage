@@ -48,11 +48,17 @@ pub(crate) fn tool_names() -> (Vec<String>, Vec<String>) {
 use std::sync::Arc;
 
 use axum::Router;
-use axum::middleware::from_fn_with_state;
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::Method;
+use axum::middleware::{Next, from_fn_with_state};
+use axum::response::Response;
+use futures::StreamExt;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::tower::{
     StreamableHttpServerConfig, StreamableHttpService,
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::app::AppState;
 use server::McpServer;
@@ -64,14 +70,18 @@ use crate::request::{MCP_PATH, MCP_SERVER_CARD_PATH};
 ///
 /// Layer order (outermost first): auth runs first and injects [`AuthContext`],
 /// then the shared per-plan rate limiter keys on the resolved org/user, then
-/// the rmcp transport service handles the JSON-RPC.
+/// a `GET` stream is tied to shutdown, then the rmcp transport service handles
+/// the JSON-RPC.
 pub fn mount(router: Router, state: AppState) -> Router {
     if !state.cfg.mcp.enabled {
         return router;
     }
     let svc = build_service(state.clone());
-    let mcp = Router::new()
-        .nest_service(MCP_PATH, svc)
+    let mut mcp = Router::new().nest_service(MCP_PATH, svc);
+    if let Some(shutdown) = state.shutdown.clone() {
+        mcp = mcp.layer(from_fn_with_state(shutdown, end_streams_on_shutdown));
+    }
+    let mcp = mcp
         // Added inner→outer: rate-limit first (inner) so auth runs before it
         // and the limiter sees the resolved org/user, never the TCP peer.
         .layer(from_fn_with_state(
@@ -87,6 +97,27 @@ pub fn mount(router: Router, state: AppState) -> Router {
         .route(card::WELL_KNOWN_PATH, axum::routing::get(card::server_card))
         .with_state(state);
     router.merge(mcp).merge(discovery)
+}
+
+/// Ends `GET` streams at shutdown: they stay open until the client hangs up,
+/// which would hold the server's drain, and the client reconnects to the next
+/// instance. A `POST` still running keeps its answer and finishes in the drain.
+async fn end_streams_on_shutdown(
+    State(shutdown): State<CancellationToken>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let stream = req.method() == Method::GET;
+    let resp = next.run(req).await;
+    if !stream {
+        return resp;
+    }
+    resp.map(|body| {
+        Body::from_stream(
+            body.into_data_stream()
+                .take_until(shutdown.cancelled_owned()),
+        )
+    })
 }
 
 /// Build the rmcp Streamable-HTTP service. `allowed_origins` feeds the

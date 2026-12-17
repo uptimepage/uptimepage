@@ -207,4 +207,4 @@ No external migrator. The app owns its schema lifecycle symmetrically.
 
 ## Graceful shutdown
 
-The binary listens for SIGINT and SIGTERM, cancels the scheduler and batcher via a shared `CancellationToken`, awaits both background tasks, and exits within 10 s. The batcher's cancel branch drains any pending results before returning. A warning is logged if the deadline is exceeded.
+The binary listens for SIGINT and SIGTERM. It stops accepting connections, ends the MCP clients' open `GET /mcp` streams, and waits up to 15 s for requests still in flight. A connection still open after that is left behind, with a warning. The binary then cancels the scheduler and batcher via a shared `CancellationToken`, awaits the background tasks, and exits within 10 s more. The batcher's cancel branch drains any pending results before returning. A warning is logged if that deadline is exceeded. Allow at least 25 s between SIGTERM and SIGKILL: the Compose file gives 45 s and the Helm chart 30 s.

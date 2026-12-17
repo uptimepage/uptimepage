@@ -35,6 +35,10 @@ use uptimepage::{
 };
 
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(10);
+/// Longest wait for open connections after the signal, so a client that never
+/// hangs up cannot keep the drain from running. With `SHUTDOWN_DEADLINE` it
+/// fits the chart's 30 s termination grace period.
+const CONNECTION_DRAIN: Duration = Duration::from_secs(15);
 /// Inside `SHUTDOWN_DEADLINE`, leaving the last flush time to land.
 const PROBE_SETTLE: Duration = Duration::from_secs(SHUTDOWN_DEADLINE.as_secs() - 2);
 
@@ -673,9 +677,16 @@ async fn main() -> Result<()> {
         ad_hoc.close();
     });
 
-    if let Err(err) = serve.await {
-        tracing::error!(?err, "api server error");
-        root.cancel();
+    match serve_until_drained(serve, &root, CONNECTION_DRAIN).await {
+        Some(Ok(())) => {}
+        Some(Err(err)) => {
+            tracing::error!(?err, "api server error");
+            root.cancel();
+        }
+        None => tracing::warn!(
+            limit_secs = CONNECTION_DRAIN.as_secs(),
+            "connections still open at shutdown, draining without them"
+        ),
     }
 
     tracing::info!("draining background tasks");
@@ -710,6 +721,21 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Runs the server to its end, waiting at most `limit` once `stopping` fires.
+/// `None` when connections were still open at the limit.
+async fn serve_until_drained<F: IntoFuture>(
+    serve: F,
+    stopping: &CancellationToken,
+    limit: Duration,
+) -> Option<F::Output> {
+    let serve = serve.into_future();
+    tokio::pin!(serve);
+    tokio::select! {
+        out = &mut serve => Some(out),
+        () = stopping.cancelled() => timeout(limit, serve).await.ok(),
+    }
+}
+
 async fn wait_for_signal() {
     let ctrl_c = async {
         signal::ctrl_c()
@@ -736,7 +762,66 @@ async fn wait_for_signal() {
 
 #[cfg(test)]
 mod tests {
-    use super::{CAPABILITY_PATH_PREFIXES, scrub_capability_token};
+    use std::time::Duration;
+
+    use axum::body::{Body, Bytes};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::timeout;
+    use tokio_util::sync::CancellationToken;
+
+    use super::{CAPABILITY_PATH_PREFIXES, scrub_capability_token, serve_until_drained};
+
+    #[tokio::test]
+    async fn an_open_response_stream_does_not_hold_the_drain() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(|| async {
+                Body::from_stream(futures::stream::pending::<Result<Bytes, std::io::Error>>())
+            }),
+        );
+        let stop = CancellationToken::new();
+        let serve =
+            axum::serve(listener, app).with_graceful_shutdown(stop.clone().cancelled_owned());
+        let stopping = stop.clone();
+        let server = tokio::spawn(async move {
+            serve_until_drained(serve, &stopping, Duration::from_millis(100))
+                .await
+                .is_some()
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nhost: t\r\n\r\n")
+            .await
+            .unwrap();
+        let mut status = [0u8; 12];
+        client.read_exact(&mut status).await.unwrap();
+        assert_eq!(&status, b"HTTP/1.1 200");
+
+        stop.cancel();
+        let finished = timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the wait for connections is bounded")
+            .unwrap();
+        assert!(
+            !finished,
+            "the server cannot finish while the stream is open"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_with_no_open_connection_finishes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stop = CancellationToken::new();
+        let serve = axum::serve(listener, axum::Router::new())
+            .with_graceful_shutdown(stop.clone().cancelled_owned());
+        stop.cancel();
+        let out = serve_until_drained(serve, &stop, Duration::from_secs(5)).await;
+        assert!(matches!(out, Some(Ok(()))));
+    }
 
     #[test]
     fn the_edge_redacts_the_prefixes_the_app_scrubs() {
