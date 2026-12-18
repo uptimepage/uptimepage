@@ -11,6 +11,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use moka::sync::Cache;
 use parking_lot::Mutex;
+use tracing::Instrument;
 
 use crate::error::{AppError, codes};
 
@@ -195,7 +196,7 @@ pub async fn middleware(State(idem): State<Idempotency>, req: Request, next: Nex
     }
     // Two requests with one key at once would both miss the cache and both
     // run; the second is told to retry, which then replays the first.
-    let Some(_claim) = cache.claim(&cache_key) else {
+    let Some(claim) = cache.claim(&cache_key) else {
         return AppError::conflict(
             codes::IDEMPOTENCY_IN_PROGRESS,
             "a request with this Idempotency-Key is still running; retry it once that one answers",
@@ -206,7 +207,30 @@ pub async fn middleware(State(idem): State<Idempotency>, req: Request, next: Nex
         return rebuild_response(cached);
     }
 
+    // Its own task, so a client that hangs up once the write has committed
+    // still leaves the answer for its retry to replay.
     let req = Request::from_parts(parts, Body::from(body_bytes));
+    let cache = Arc::clone(cache);
+    let run = tokio::spawn(
+        async move {
+            let _claim = claim;
+            run_and_store(&cache, cache_key, next, req).await
+        }
+        .instrument(tracing::Span::current()),
+    );
+    match run.await {
+        Ok(resp) => resp,
+        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+async fn run_and_store(
+    cache: &IdempotencyCache,
+    cache_key: String,
+    next: Next,
+    req: Request,
+) -> Response {
     let resp = next.run(req).await;
     // An error changed nothing, so there is nothing to protect from a retry,
     // and replaying a 429 or a 5xx would refuse the retry the key exists for.
@@ -462,5 +486,50 @@ mod tests {
         assert_eq!(first.await.unwrap(), StatusCode::CREATED);
         assert_eq!(send(&app).await, StatusCode::CREATED, "replayed");
         assert_eq!(calls.load(Ordering::SeqCst), 1, "the handler ran once");
+    }
+
+    #[tokio::test]
+    async fn a_request_whose_client_hangs_up_still_answers_its_retry() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (e, r, c) = (entered.clone(), release.clone(), calls.clone());
+        let app = Router::new()
+            .route(
+                "/bulk",
+                post(move || {
+                    let (e, r, c) = (e.clone(), r.clone(), c.clone());
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        e.notify_one();
+                        r.notified().await;
+                        StatusCode::CREATED
+                    }
+                }),
+            )
+            .layer(from_fn_with_state(
+                Idempotency::new(Arc::new(IdempotencyCache::new()), 1024, "_sm_session"),
+                middleware,
+            ));
+
+        let first = tokio::spawn({
+            let app = app.clone();
+            async move { send(&app).await }
+        });
+        entered.notified().await;
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        release.notify_one();
+
+        let mut status = send(&app).await;
+        for _ in 0..100 {
+            if status != StatusCode::CONFLICT {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            status = send(&app).await;
+        }
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the retry replayed");
     }
 }
