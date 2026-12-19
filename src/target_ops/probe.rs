@@ -110,9 +110,9 @@ impl TargetOps<'_> {
             if self.ad_hoc.region_state(region) == RegionState::Absent {
                 continue;
             }
-            // Fire-and-forget: the dropped receiver is fine — the agent's result
-            // POST still persists the check-now result; we just don't wait for it.
-            let _rx = self.ad_hoc.dispatch(
+            // Fire-and-forget: the agent's result POST still persists the
+            // check-now result; nobody waits for it.
+            self.ad_hoc.dispatch_detached(
                 region,
                 DispatchedCheck {
                     id: Uuid::now_v7(),

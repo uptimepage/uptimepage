@@ -116,9 +116,48 @@ pub enum RegionState {
     Absent,
 }
 
+/// A region's unclaimed checks. A request is waiting on each `waited` one and
+/// nobody on a `detached` one, so the detached lane always gives way: claimed
+/// after the waited lane and evicted first.
+#[derive(Default)]
+struct Queue {
+    waited: VecDeque<DispatchedCheck>,
+    detached: VecDeque<DispatchedCheck>,
+}
+
+impl Queue {
+    fn len(&self) -> usize {
+        self.waited.len() + self.detached.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn clear(&mut self) {
+        self.waited.clear();
+        self.detached.clear();
+    }
+
+    fn remove(&mut self, check_id: Uuid) -> bool {
+        let before = self.len();
+        self.waited.retain(|c| c.id != check_id);
+        self.detached.retain(|c| c.id != check_id);
+        self.len() < before
+    }
+
+    fn take(&mut self, limit: usize) -> Vec<DispatchedCheck> {
+        let from_waited = self.waited.len().min(limit);
+        let mut taken: Vec<_> = self.waited.drain(..from_waited).collect();
+        let from_detached = self.detached.len().min(limit - from_waited);
+        taken.extend(self.detached.drain(..from_detached));
+        taken
+    }
+}
+
 #[derive(Default)]
 struct RegionSlot {
-    queue: Mutex<VecDeque<DispatchedCheck>>,
+    queue: Mutex<Queue>,
     notify: Notify,
     holders: AtomicUsize,
     /// An executor between claims is about to claim again until then.
@@ -218,38 +257,64 @@ impl AdHocDispatch {
 
     /// Queue a check for `region` and return a receiver for its result. Register
     /// the waiter under `check.id`. Caller should check [`Self::region_live`]
-    /// first; at the per-region cap the oldest queued check is evicted and its
-    /// waiter dropped (its request then fails fast).
+    /// first; at the per-region cap the oldest detached check is evicted, or
+    /// failing that the oldest waited one, whose request then fails fast.
     pub fn dispatch(
         &self,
         region: &str,
         check: DispatchedCheck,
     ) -> oneshot::Receiver<DeliveredResult> {
         let (tx, rx) = oneshot::channel();
+        self.enqueue(region, check, Some(tx));
+        rx
+    }
+
+    /// Queue a check nobody waits on. Its result still persists through the
+    /// check's meta. It never displaces a waited check: at the cap it evicts
+    /// only an older detached one, and is dropped when there is none.
+    pub fn dispatch_detached(&self, region: &str, check: DispatchedCheck) {
+        self.enqueue(region, check, None);
+    }
+
+    fn enqueue(
+        &self,
+        region: &str,
+        check: DispatchedCheck,
+        tx: Option<oneshot::Sender<DeliveredResult>>,
+    ) {
         let meta = DispatchMeta {
             kind: check.kind,
             org_id: check.org_id,
             target_id: check.target_id,
         };
+        let waited = tx.is_some();
         let slot = self.slot(region);
         {
             let mut q = slot.queue.lock().unwrap();
             // Under the queue lock, so `close` either sees this check or this
             // sees `close`.
             if self.closed.load(Ordering::SeqCst) {
-                return rx;
+                return;
             }
-            self.pending
-                .insert(check.id, (Arc::new(Mutex::new(Some(tx))), meta));
-            if q.len() >= MAX_QUEUE
-                && let Some(evicted) = q.pop_front()
-            {
+            if q.len() >= MAX_QUEUE {
+                let evicted = match q.detached.pop_front() {
+                    None if waited => q.waited.pop_front(),
+                    detached => detached,
+                };
+                let Some(evicted) = evicted else {
+                    return;
+                };
                 self.pending.invalidate(&evicted.id);
             }
-            q.push_back(check);
+            self.pending
+                .insert(check.id, (Arc::new(Mutex::new(tx)), meta));
+            if waited {
+                q.waited.push_back(check);
+            } else {
+                q.detached.push_back(check);
+            }
         }
         slot.notify.notify_one();
-        rx
     }
 
     /// On shutdown: refuse new checks, drop unclaimed ones, and fail every
@@ -270,12 +335,10 @@ impl AdHocDispatch {
     /// Pull a check nobody claimed out of its queue so it never runs for
     /// nobody, and fail its request. False when an executor already has it.
     fn withdraw(&self, region: &str, check_id: Uuid) -> bool {
-        let withdrawn = self.regions.get(region).is_some_and(|slot| {
-            let mut q = slot.queue.lock().unwrap();
-            let before = q.len();
-            q.retain(|c| c.id != check_id);
-            q.len() < before
-        });
+        let withdrawn = self
+            .regions
+            .get(region)
+            .is_some_and(|slot| slot.queue.lock().unwrap().remove(check_id));
         if withdrawn && let Some((waiter, _)) = self.pending.remove(&check_id) {
             waiter.lock().unwrap().take();
         }
@@ -334,9 +397,8 @@ impl AdHocDispatch {
                 let mut q = slot.queue.lock().unwrap();
                 if !q.is_empty() {
                     let limit = limit.max(1);
-                    let n = q.len().min(limit);
-                    let claimed: Vec<_> = q.drain(..n).collect();
-                    guard.reclaims = n < limit;
+                    let claimed = q.take(limit);
+                    guard.reclaims = claimed.len() < limit;
                     if let Some(busy) = claimed.iter().map(|c| result_wait(&c.spec)).max() {
                         extend_busy(&slot.busy_until, busy);
                     }
@@ -519,6 +581,7 @@ mod tests {
     use super::*;
     use crate::domain::{CheckSpec, CheckStatus};
     use chrono::Utc;
+    use tokio::sync::oneshot::error::TryRecvError;
 
     fn spec() -> CheckSpec {
         serde_json::from_value(serde_json::json!({
@@ -773,6 +836,56 @@ mod tests {
         assert!(closed.expect("sender dropped at once").is_err());
         assert!(d.slot("r").queue.lock().unwrap().is_empty(), "never runs");
         assert!(d.complete(id, result()).is_none(), "nothing to persist");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waited_check_is_claimed_before_detached_ones_queued_ahead() {
+        let d = AdHocDispatch::new();
+        let detached = Uuid::now_v7();
+        d.dispatch_detached("r", dispatched(detached));
+        let waited = Uuid::now_v7();
+        let _rx = d.dispatch("r", dispatched(waited));
+        let claimed: Vec<_> = d.claim("r", 8).await.iter().map(|c| c.id).collect();
+        assert_eq!(claimed, [waited, detached]);
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_evicts_a_detached_check_before_a_waited_one() {
+        let d = AdHocDispatch::new();
+        let mut oldest = d.dispatch("r", dispatched(Uuid::now_v7()));
+        let first_detached = Uuid::now_v7();
+        d.dispatch_detached("r", dispatched(first_detached));
+        for _ in 2..MAX_QUEUE {
+            d.dispatch_detached("r", dispatched(Uuid::now_v7()));
+        }
+        let _rx = d.dispatch("r", dispatched(Uuid::now_v7()));
+        assert!(
+            matches!(oldest.try_recv(), Err(TryRecvError::Empty)),
+            "the oldest check keeps its request"
+        );
+        assert!(
+            d.complete(first_detached, result()).is_none(),
+            "the oldest detached check gave way"
+        );
+        assert_eq!(d.slot("r").queue.lock().unwrap().len(), MAX_QUEUE);
+    }
+
+    #[tokio::test]
+    async fn a_detached_check_is_dropped_when_only_waited_ones_are_queued() {
+        let d = AdHocDispatch::new();
+        let mut waiting: Vec<_> = (0..MAX_QUEUE)
+            .map(|_| d.dispatch("r", dispatched(Uuid::now_v7())))
+            .collect();
+        let detached = Uuid::now_v7();
+        d.dispatch_detached("r", dispatched(detached));
+        assert!(
+            waiting
+                .iter_mut()
+                .all(|rx| matches!(rx.try_recv(), Err(TryRecvError::Empty))),
+            "no waited check gave way"
+        );
+        assert!(d.complete(detached, result()).is_none(), "never queued");
+        assert_eq!(d.slot("r").queue.lock().unwrap().len(), MAX_QUEUE);
     }
 
     #[tokio::test(start_paused = true)]
