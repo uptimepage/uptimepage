@@ -316,9 +316,9 @@ pub trait TargetStore: Send + Sync {
     ) -> Result<Target>;
     /// A `source` of `None` leaves `write_source` as it was, for a writer that
     /// must not claim authorship and erase another tool's marker. An update that
-    /// flips `enabled` writes a `target.paused`/`target.resumed` audit row in the
-    /// same transaction, since a paused monitor simply stops reporting and
-    /// nothing else records who stopped it. A `check` of another kind is
+    /// flips `enabled` writes a `target.paused`/`target.resumed` audit row, and
+    /// one that changes any other setting a `target.updated` row naming those
+    /// settings, both in the same transaction. A `check` of another kind is
     /// refused (`CHECK_KIND_IMMUTABLE`): the row keeps its id and its history.
     async fn update(
         &self,
@@ -333,7 +333,8 @@ pub trait TargetStore: Send + Sync {
     /// the same transaction is the only surviving record that it existed.
     async fn delete(&self, org: OrgId, id: Uuid, actor: Option<UserId>) -> Result<bool>;
     /// Bulk create. Same atomic `(count) + items.len() <= max_targets`
-    /// bound; rows, their region sets and policies land together or not at all.
+    /// bound; rows, their region sets, policies and one `target.bulk_created`
+    /// audit row land together or not at all.
     async fn bulk_create(
         &self,
         org: OrgId,
@@ -375,10 +376,24 @@ pub trait TargetStore: Send + Sync {
     ) -> Result<Vec<Uuid>>;
     /// Adds `tags` to every named target. One whose merged list would go over
     /// the tag cap is left alone and reported in `over_cap`, so the caller can
-    /// say why instead of calling it missing.
-    async fn add_tags(&self, org: OrgId, ids: &[Uuid], tags: &[String]) -> Result<TagAddOutcome>;
+    /// say why instead of calling it missing. Targets that gained a tag are
+    /// named in one `target.bulk_updated` audit row.
+    async fn add_tags(
+        &self,
+        org: OrgId,
+        ids: &[Uuid],
+        tags: &[String],
+        actor: Option<UserId>,
+    ) -> Result<TagAddOutcome>;
     /// Removes `tags` from every named target; returns the set that existed.
-    async fn remove_tags(&self, org: OrgId, ids: &[Uuid], tags: &[String]) -> Result<Vec<Uuid>>;
+    /// Targets that lost a tag are named in one `target.bulk_updated` row.
+    async fn remove_tags(
+        &self,
+        org: OrgId,
+        ids: &[Uuid],
+        tags: &[String],
+        actor: Option<UserId>,
+    ) -> Result<Vec<Uuid>>;
     /// Moves every named target into the group called `group`, created when
     /// new (None or blank clears). Returns the set that existed.
     async fn set_group(
@@ -390,21 +405,25 @@ pub trait TargetStore: Send + Sync {
         caps: WriteCaps,
     ) -> Result<Vec<Uuid>>;
     /// Sets every named target's interval, except those whose check kind is in
-    /// `skip_kinds`, which come back in `skipped`.
+    /// `skip_kinds`, which come back in `skipped`. Targets whose interval
+    /// changed are named in one `target.bulk_updated` audit row.
     async fn set_interval(
         &self,
         org: OrgId,
         ids: &[Uuid],
         interval: std::time::Duration,
         skip_kinds: &[&str],
+        actor: Option<UserId>,
     ) -> Result<IntervalOutcome>;
     /// Applies `edit` to every named target's bindings. Returns the set that
-    /// existed.
+    /// existed. Targets whose bindings changed are named in one
+    /// `target.bulk_updated` audit row.
     async fn edit_channels(
         &self,
         org: OrgId,
         ids: &[Uuid],
         edit: ChannelEdit<'_>,
+        actor: Option<UserId>,
     ) -> Result<Vec<Uuid>>;
     /// Liveness probe for `/readyz` — connection-level, not tenant data.
     async fn ping(&self) -> Result<()>;
@@ -430,12 +449,14 @@ pub trait TargetStore: Send + Sync {
     async fn flow_capable_regions(&self) -> Result<Vec<String>>;
     /// Replace a target's region assignments with `regions`. `false` if the
     /// target is not in the org. Caller validates the regions exist + are
-    /// enabled and within the plan's `max_regions`.
+    /// enabled and within the plan's `max_regions`. A changed set writes a
+    /// `target.updated` audit row.
     async fn set_target_regions(
         &self,
         org: OrgId,
         target_id: Uuid,
         regions: &[String],
+        actor: Option<UserId>,
     ) -> Result<bool>;
 }
 

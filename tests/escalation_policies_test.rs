@@ -181,7 +181,7 @@ async fn resolve_for_target_binding_default_and_delete_fallback_pg() {
 
     assert!(
         store
-            .set_target_policy(org, target, Some(bound.id))
+            .set_target_policy(org, target, Some(bound.id), None)
             .await
             .unwrap()
     );

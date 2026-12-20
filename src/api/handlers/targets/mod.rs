@@ -451,6 +451,7 @@ pub async fn get_target_regions(
 pub async fn set_target_regions(
     State(state): State<AppState>,
     Authorized(org, _): Authorized<TargetsWrite>,
+    CurrentUser(user): CurrentUser,
     Path(id): Path<Uuid>,
     Json(req): Json<TargetRegions>,
 ) -> Result<Json<TargetRegions>> {
@@ -467,7 +468,7 @@ pub async fn set_target_regions(
         .await?;
     if !state
         .target_store
-        .set_target_regions(org, id, &regions)
+        .set_target_regions(org, id, &regions, Some(user))
         .await?
     {
         return Err(AppError::not_found(
@@ -967,7 +968,10 @@ pub async fn bulk_action(
                 ));
             }
             let tags = normalize_tags(tags)?;
-            let outcome = state.target_store.add_tags(org, &req.ids, &tags).await?;
+            let outcome = state
+                .target_store
+                .add_tags(org, &req.ids, &tags, Some(user))
+                .await?;
             let message = format!(
                 "adding these would take it past the {} tag limit",
                 crate::domain::target::MAX_TAGS_PER_TARGET
@@ -990,7 +994,10 @@ pub async fn bulk_action(
                     "action.tags",
                 ));
             }
-            state.target_store.remove_tags(org, &req.ids, tags).await?
+            state
+                .target_store
+                .remove_tags(org, &req.ids, tags, Some(user))
+                .await?
         }
         BulkAction::SetGroup { group } => {
             state
@@ -1016,7 +1023,7 @@ pub async fn bulk_action(
             let skip_kinds: Vec<&str> = reasons.keys().copied().collect();
             let outcome = state
                 .target_store
-                .set_interval(org, &req.ids, interval, &skip_kinds)
+                .set_interval(org, &req.ids, interval, &skip_kinds, Some(user))
                 .await?;
             refused.extend(
                 outcome
@@ -1034,7 +1041,7 @@ pub async fn bulk_action(
                 .await?;
             state
                 .target_store
-                .edit_channels(org, &req.ids, ChannelEdit::Add(channel_ids))
+                .edit_channels(org, &req.ids, ChannelEdit::Add(channel_ids), Some(user))
                 .await?
         }
         // Not verified: unbinding a channel that is already gone is a no-op.
@@ -1042,7 +1049,7 @@ pub async fn bulk_action(
             require_channels(channel_ids, "channel_remove")?;
             state
                 .target_store
-                .edit_channels(org, &req.ids, ChannelEdit::Remove(channel_ids))
+                .edit_channels(org, &req.ids, ChannelEdit::Remove(channel_ids), Some(user))
                 .await?
         }
         BulkAction::SetChannels { channel_ids } => {
@@ -1052,7 +1059,7 @@ pub async fn bulk_action(
                 .await?;
             state
                 .target_store
-                .edit_channels(org, &req.ids, ChannelEdit::Replace(channel_ids))
+                .edit_channels(org, &req.ids, ChannelEdit::Replace(channel_ids), Some(user))
                 .await?
         }
     };

@@ -66,11 +66,13 @@ pub trait EscalationPolicyStore: Send + Sync {
     ) -> Result<std::collections::HashMap<Uuid, Uuid>>;
     /// Bind (or clear) a monitor's policy. Caller validates the policy exists
     /// in the org. Returns `false` when the target does not exist in the org.
+    /// Audited as `target.escalation_policy_set` when it changes the binding.
     async fn set_target_policy(
         &self,
         org: OrgId,
         target_id: Uuid,
         policy_id: Option<Uuid>,
+        actor: Option<UserId>,
     ) -> Result<bool>;
     /// [`Self::resolve_for_target`] for a group that alerts as one.
     async fn resolve_for_group(&self, org: OrgId, group_id: Uuid) -> Result<Option<Uuid>>;
@@ -622,26 +624,49 @@ impl EscalationPolicyStore for PgEscalationPolicyStore {
         org: OrgId,
         target_id: Uuid,
         policy_id: Option<Uuid>,
+        actor: Option<UserId>,
     ) -> Result<bool> {
+        let db = |e: sqlx::Error| AppError::Other(anyhow::anyhow!("set_target_policy: {e}"));
+        let mut tx = self.pool.begin().await.map_err(db)?;
         // Self-guard the bound policy: clearing (NULL) is always allowed, but a
         // non-null id must be a live policy in this org. Belt-and-suspenders
         // behind the handler's validation so no caller can bind a foreign or
         // soft-deleted policy.
-        let result = sqlx::query(
+        let changed: Option<(String, Option<Uuid>)> = sqlx::query_as(
             "UPDATE targets SET escalation_policy_id = $3, updated_at = now() \
              WHERE id = $1 AND org_id = $2 \
                  AND ($3::uuid IS NULL OR EXISTS ( \
                      SELECT 1 FROM escalation_policies p \
                      WHERE p.id = $3 AND p.org_id = $2 AND p.deleted_at IS NULL \
-                 ))",
+                 )) \
+             RETURNING name, old.escalation_policy_id",
         )
         .bind(target_id)
         .bind(org.0)
         .bind(policy_id)
-        .execute(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
-        .map_err(|e| AppError::Other(anyhow::anyhow!("set_target_policy: {e}")))?;
-        Ok(result.rows_affected() > 0)
+        .map_err(db)?;
+        let Some((name, from)) = changed else {
+            return Ok(false);
+        };
+        if from != policy_id {
+            crate::storage::orgs::record_audit_tx(
+                &mut tx,
+                org,
+                actor,
+                "target.escalation_policy_set",
+                serde_json::json!({
+                    "target_id": target_id,
+                    "name": name,
+                    "from": from,
+                    "to": policy_id,
+                }),
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(true)
     }
 
     async fn resolve_for_group(&self, org: OrgId, group_id: Uuid) -> Result<Option<Uuid>> {
@@ -1037,6 +1062,7 @@ impl EscalationPolicyStore for InMemoryEscalationPolicyStore {
         org: OrgId,
         target_id: Uuid,
         policy_id: Option<Uuid>,
+        _actor: Option<UserId>,
     ) -> Result<bool> {
         let mut g = self.inner.lock();
         g.target_policy
@@ -1185,7 +1211,7 @@ mod tests {
         assert_eq!(store.target_policy(org(), target).await.unwrap(), None);
         // A target binding wins over the org default.
         store
-            .set_target_policy(org(), target, Some(bound.id))
+            .set_target_policy(org(), target, Some(bound.id), None)
             .await
             .unwrap();
         assert_eq!(

@@ -257,7 +257,7 @@ async fn a_single_walk_ends_right_after_its_last_page() {
         .await
         .unwrap();
     policies
-        .set_target_policy(org(), tid, Some(p.id))
+        .set_target_policy(org(), tid, Some(p.id), None)
         .await
         .unwrap();
 
@@ -302,7 +302,7 @@ async fn sweep_walks_to_the_next_level_then_exhausts() {
         .await
         .unwrap();
     policies
-        .set_target_policy(org(), tid, Some(p.id))
+        .set_target_policy(org(), tid, Some(p.id), None)
         .await
         .unwrap();
 
@@ -632,7 +632,7 @@ async fn maintenance_parks_the_escalation_timer_without_losing_the_ladder() {
         .await
         .unwrap();
     policies
-        .set_target_policy(org(), tid, Some(p.id))
+        .set_target_policy(org(), tid, Some(p.id), None)
         .await
         .unwrap();
 
@@ -838,7 +838,7 @@ async fn schedule_target_pages_the_on_call_responders_contact_channel() {
     let target = bare_target();
     let tid = target.id;
     policies
-        .set_target_policy(org(), tid, Some(p.id))
+        .set_target_policy(org(), tid, Some(p.id), None)
         .await
         .unwrap();
     let ops = Arc::new(InMemoryIncidentOpsStore::new());

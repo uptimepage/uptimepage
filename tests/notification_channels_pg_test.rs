@@ -1087,7 +1087,7 @@ async fn a_bulk_edit_takes_its_channels_before_any_monitor_live_pg() {
         let only_d = vec![d.id];
         async move {
             store
-                .edit_channels(org, &ids, ChannelEdit::Replace(&only_d))
+                .edit_channels(org, &ids, ChannelEdit::Replace(&only_d), None)
                 .await
         }
     });
@@ -2733,7 +2733,7 @@ async fn a_bulk_remove_and_a_channel_delete_take_shared_bindings_in_one_order_li
         let store = PostgresTargetStore::from_pool(workers.clone(), None);
         async move {
             store
-                .edit_channels(org, &[low, high], ChannelEdit::Remove(&[ch]))
+                .edit_channels(org, &[low, high], ChannelEdit::Remove(&[ch]), None)
                 .await
         }
     });

@@ -318,6 +318,7 @@ pub async fn get_target_policy(
 pub async fn set_target_policy(
     State(state): State<AppState>,
     OwnerAuthorized(org, _): OwnerAuthorized<OnCallWrite>,
+    CurrentUser(user): CurrentUser,
     Path(id): Path<Uuid>,
     Json(b): Json<PolicyBinding>,
 ) -> Result<Json<PolicyBinding>> {
@@ -331,7 +332,7 @@ pub async fn set_target_policy(
     validate_binding(&state, org, &b).await?;
     if !state
         .escalation_policy_store
-        .set_target_policy(org, id, b.policy_id)
+        .set_target_policy(org, id, b.policy_id, Some(user))
         .await?
     {
         return Err(AppError::not_found(

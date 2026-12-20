@@ -48,7 +48,7 @@ async fn ladder_to(policies: &InMemoryEscalationPolicyStore, tid: Uuid, channel:
         .await
         .unwrap();
     policies
-        .set_target_policy(org(), tid, Some(p.id))
+        .set_target_policy(org(), tid, Some(p.id), None)
         .await
         .unwrap();
 }

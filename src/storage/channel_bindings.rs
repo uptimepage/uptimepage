@@ -181,14 +181,14 @@ pub(crate) async fn insert_bindings(
 /// Makes `id`'s bindings exactly `channels`, in that order, writing only the
 /// rows that change: a kept binding is left alone, so a channel delete running
 /// at the same time removes it without waiting on this write. The caller holds
-/// the channels and the owner's row.
+/// the channels and the owner's row. `true` when any binding changed.
 pub(crate) async fn set_bindings(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     org: OrgId,
     owner: BindingOwner,
     id: Uuid,
     channels: &[Uuid],
-) -> Result<()> {
+) -> Result<bool> {
     let (table, column) = (owner.table(), owner.column());
     let current: HashMap<Uuid, i32> = sqlx::query_as(&format!(
         "SELECT channel_id, position FROM {table} WHERE {column} = $1 AND org_id = $2"
@@ -248,6 +248,8 @@ pub(crate) async fn set_bindings(
         .await
         .map_err(|e| AppError::Other(anyhow!("reorder bindings: {e}")))?;
     }
+    let changed = !(removed.is_empty() && moved.is_empty() && added.is_empty());
     let owners = vec![id; added.len()];
-    insert_bindings(tx, org, owner, &owners, &added, &added_at).await
+    insert_bindings(tx, org, owner, &owners, &added, &added_at).await?;
+    Ok(changed)
 }

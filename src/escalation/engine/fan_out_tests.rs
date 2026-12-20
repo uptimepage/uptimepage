@@ -187,7 +187,7 @@ async fn an_escalation_rung_records_every_row_before_it_sends_any() {
         .await
         .unwrap();
     policies
-        .set_target_policy(org(), tid, Some(p.id))
+        .set_target_policy(org(), tid, Some(p.id), None)
         .await
         .unwrap();
     let eng = engine(
@@ -390,7 +390,7 @@ async fn an_empty_first_rung_released_from_a_hold_ends_the_hold_with_its_arming(
         .await
         .unwrap();
     policies
-        .set_target_policy(org(), tid, Some(p.id))
+        .set_target_policy(org(), tid, Some(p.id), None)
         .await
         .unwrap();
     let cfg = EscalationConfig {
@@ -520,7 +520,7 @@ async fn a_rung_whose_channels_are_all_gone_says_it_reached_no_channel() {
         .await
         .unwrap();
     policies
-        .set_target_policy(org(), tid, Some(p.id))
+        .set_target_policy(org(), tid, Some(p.id), None)
         .await
         .unwrap();
     let eng = engine(

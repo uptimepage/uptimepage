@@ -341,10 +341,12 @@ fn pause_action(enabled: bool) -> &'static str {
     }
 }
 
-/// Shared shape for a pause/resume audit row, so a bulk flip and a single one
-/// read the same way to whoever is asking who stopped watching a monitor.
-fn pause_metadata<'a>(flipped: impl Iterator<Item = (&'a Uuid, &'a String)>) -> serde_json::Value {
-    let named: Vec<(&Uuid, &String)> = flipped.collect();
+/// Shared shape for an audit row naming many monitors, so a bulk call and a
+/// single one read the same way to whoever is asking what happened to one.
+fn named_targets_metadata<'a>(
+    named: impl Iterator<Item = (&'a Uuid, &'a String)>,
+) -> serde_json::Value {
+    let named: Vec<(&Uuid, &String)> = named.collect();
     let sample: Vec<serde_json::Value> = named
         .iter()
         .take(AUDIT_SAMPLE)
@@ -377,6 +379,60 @@ fn group_change_metadata<'a>(
         "targets": sample,
         "truncated": moved.len() > AUDIT_SAMPLE,
     })
+}
+
+/// The settings an edit changed, by name only: a check can carry credentials.
+/// Pausing and group moves write rows of their own.
+fn changed_settings(before: &Target, after: &Target) -> Vec<&'static str> {
+    let check = |t: &Target| serde_json::to_value(&t.check).ok();
+    [
+        ("name", before.name != after.name),
+        ("check", check(before) != check(after)),
+        ("interval", before.interval != after.interval),
+        ("tags", before.tags != after.tags),
+        ("region_policy", before.region_policy != after.region_policy),
+        (
+            "alert_confirmations",
+            before.alert_confirmations != after.alert_confirmations,
+        ),
+        (
+            "notify_recovery",
+            before.notify_recovery != after.notify_recovery,
+        ),
+        (
+            "renotify_interval_secs",
+            before.renotify_interval_secs != after.renotify_interval_secs,
+        ),
+        (
+            "recovery_period_secs",
+            before.recovery_period_secs != after.recovery_period_secs,
+        ),
+        ("owner_user_id", before.owner_user_id != after.owner_user_id),
+    ]
+    .into_iter()
+    .filter_map(|(field, differs)| differs.then_some(field))
+    .collect()
+}
+
+fn updated_metadata(id: Uuid, name: &str, changed: &[&str]) -> serde_json::Value {
+    serde_json::json!({ "target_id": id, "name": name, "changed": changed })
+}
+
+/// One `target.bulk_updated` row for a bulk edit, naming only the monitors it
+/// changed: a call that changed nothing leaves no row.
+async fn record_bulk_update(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org: OrgId,
+    actor: Option<UserId>,
+    changed: &[&str],
+    targets: &[(Uuid, String)],
+) -> Result<()> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let mut metadata = named_targets_metadata(targets.iter().map(|(id, name)| (id, name)));
+    metadata["changed"] = serde_json::json!(changed);
+    crate::storage::orgs::record_audit_tx(tx, org, actor, "target.bulk_updated", metadata).await
 }
 
 /// Starts or ends the pause on the open incidents of monitors whose `enabled`
@@ -942,6 +998,18 @@ impl TargetStore for PostgresTargetStore {
             to: group_id,
         };
         follow_moves(&mut tx, org, &[joined], caps.public_components, actor).await?;
+        crate::storage::orgs::record_audit_tx(
+            &mut tx,
+            org,
+            actor,
+            "target.created",
+            serde_json::json!({
+                "target_id": row.id,
+                "name": new.name,
+                "kind": new.check.kind(),
+            }),
+        )
+        .await?;
         tx.commit().await.context("create target: commit")?;
         // Returned before the bindings above were written.
         let mut target = self.decode_row(row)?;
@@ -986,44 +1054,33 @@ impl TargetStore for PostgresTargetStore {
             .alerts
             .as_ref()
             .map(|a| a.iter().map(|b| b.channel_id).collect());
-        // Only a flip of `enabled` or a group change has an audit row to
-        // bundle and only a write that sends `alerts` has bindings to write, so
-        // only those paths pay for a transaction. Every other edit stays the
-        // single statement it was, which matters for the per-target writes a
-        // bulk create fans out.
-        let mut tx =
-            if update.enabled.is_some() || channel_ids.is_some() || update.group_choice().is_some()
-            {
-                Some(self.pool.begin().await.context("update target: begin")?)
-            } else {
-                None
-            };
+        let mut tx = self.pool.begin().await.context("update target: begin")?;
         // LOCK ORDER: the account for a group change, channels, then the
         // groups left and joined, then the `targets` row, then its bindings.
         let choice = update.group_choice();
-        if let (Some(tx), Some(_)) = (tx.as_mut(), choice) {
-            let account = accounts::account_for_org(&mut **tx, org).await?;
-            advisory_xact_lock(&mut **tx, &account_lock_key(account))
+        if choice.is_some() {
+            let account = accounts::account_for_org(&mut *tx, org).await?;
+            advisory_xact_lock(&mut *tx, &account_lock_key(account))
                 .await
                 .context("update target: account lock")?;
         }
-        if let (Some(tx), Some(ids)) = (tx.as_mut(), &channel_ids) {
-            lock_bound_channels(tx, org, ids, ALERT_CHANNEL_FIELD).await?;
+        if let Some(ids) = &channel_ids {
+            lock_bound_channels(&mut tx, org, ids, ALERT_CHANNEL_FIELD).await?;
         }
         let mut left: Option<Uuid> = None;
-        let group_id = match (tx.as_mut(), choice) {
-            (Some(tx), Some(choice)) => {
+        let group_id = match choice {
+            Some(choice) => {
                 left = sqlx::query_scalar(
                     "SELECT group_id FROM targets WHERE id = $1 AND org_id = $2",
                 )
                 .bind(id)
                 .bind(org.0)
-                .fetch_optional(&mut **tx)
+                .fetch_optional(&mut *tx)
                 .await
                 .context("update target: current group")?
                 .flatten();
                 let joined = resolve_group(
-                    tx,
+                    &mut tx,
                     org,
                     choice,
                     source.unwrap_or_default(),
@@ -1032,13 +1089,13 @@ impl TargetStore for PostgresTargetStore {
                 )
                 .await?;
                 if let Some(from) = left.filter(|g| Some(*g) != joined) {
-                    crate::storage::group_incidents::lock_group(tx, org, from).await?;
+                    crate::storage::group_incidents::lock_group(&mut tx, org, from).await?;
                 }
                 Some(joined)
             }
-            _ => None,
+            None => None,
         };
-        // Read under a row lock, so a concurrent flip can't land between the
+        // Read under a row lock, so a concurrent edit can't land between the
         // state this compares against and the write that follows, and two
         // saves of one monitor's bindings run one after the other.
         //
@@ -1046,30 +1103,29 @@ impl TargetStore for PostgresTargetStore {
         // touches `heartbeat_monitors`, matching `set_enabled`. Hoisting the
         // rearm ahead of this read would invert the pair and deadlock a resume
         // racing a bulk resume of the same monitor.
-        let before: Option<(bool, Option<Uuid>)> = match tx.as_mut() {
-            Some(tx) => sqlx::query_as(
-                "SELECT enabled, group_id FROM targets WHERE id = $1 AND org_id = $2 FOR UPDATE",
-            )
-            .bind(id)
-            .bind(org.0)
-            .fetch_optional(&mut **tx)
-            .await
-            .context("update target: read enabled")?,
-            None => None,
-        };
-        if tx.is_some() && before.is_none() {
+        let Some(before) = sqlx::query_as::<_, TargetRow>(&format!(
+            "SELECT {TARGET_COLUMNS} FROM targets WHERE id = $1 AND org_id = $2 FOR UPDATE"
+        ))
+        .bind(id)
+        .bind(org.0)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("update target: read current")?
+        else {
             return Ok(None);
-        }
+        };
+        let before = self.decode_row(before)?;
         // Group changes hold the account lock, so the group read above holds.
-        if group_id.is_some() && before.is_some_and(|(_, from)| from != left) {
+        if group_id.is_some() && before.group_id != left {
             return Err(AppError::conflict(
                 crate::error::codes::GROUP_CHANGE_CONFLICT,
                 "the group changed while saving; try again",
             ));
         }
-        if let (Some(tx), Some(ids), Some(_)) = (tx.as_mut(), &channel_ids, before) {
-            set_bindings(tx, org, BindingOwner::Target, id, ids).await?;
-        }
+        let rebound = match &channel_ids {
+            Some(ids) => set_bindings(&mut tx, org, BindingOwner::Target, id, ids).await?,
+            None => false,
+        };
         let sql = format!(
             r#"{rearm_cte}UPDATE targets SET
                  name = COALESCE($2, name),
@@ -1107,63 +1163,65 @@ impl TargetStore for PostgresTargetStore {
             .bind(update.notify_recovery)
             .bind(update.renotify_interval_secs.map(|n| n as i32))
             .bind(update.recovery_period_secs.map(|n| n as i32));
-        let row: Option<TargetRow> = match tx.as_mut() {
-            Some(tx) => query.fetch_optional(&mut **tx).await,
-            None => query.fetch_optional(&self.pool).await,
+        let after = query
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| {
+                if owner_left_the_org(&e) {
+                    owner_not_member()
+                } else if kind_changed(&e) {
+                    AppError::check_kind_immutable()
+                } else {
+                    anyhow::Error::new(e).context("update target").into()
+                }
+            })
+            .and_then(|row| self.decode_row(row))?;
+        if after.enabled != before.enabled {
+            mark_incident_pauses(&mut tx, org, &[id], after.enabled).await?;
+            crate::storage::orgs::record_audit_tx(
+                &mut tx,
+                org,
+                actor,
+                pause_action(after.enabled),
+                named_targets_metadata(std::iter::once((&after.id, &after.name))),
+            )
+            .await?;
         }
-        .map_err(|e| {
-            if owner_left_the_org(&e) {
-                owner_not_member()
-            } else if kind_changed(&e) {
-                AppError::check_kind_immutable()
-            } else {
-                anyhow::Error::new(e).context("update target").into()
-            }
-        })?;
-        if let Some(mut tx) = tx {
-            // Only the enabled flip is audited here. The rest of an edit is
-            // recoverable from the row itself; a paused monitor stops answering,
-            // and nothing else records who stopped it.
-            if let (Some(r), Some((was, _))) = (row.as_ref(), before)
-                && r.enabled != was
-            {
-                mark_incident_pauses(&mut tx, org, &[r.id], r.enabled).await?;
-                crate::storage::orgs::record_audit_tx(
-                    &mut tx,
-                    org,
-                    actor,
-                    pause_action(r.enabled),
-                    pause_metadata(std::iter::once((&r.id, &r.name))),
-                )
-                .await?;
-            }
-            if let (Some(r), Some((_, from))) = (row.as_ref(), before)
-                && r.group_id != from
-            {
-                crate::storage::orgs::record_audit_tx(
-                    &mut tx,
-                    org,
-                    actor,
-                    "target.group_changed",
-                    group_change_metadata(
-                        r.group_id.zip(r.group_name.as_deref()),
-                        std::iter::once((r.id, r.name.as_str(), from)),
-                    ),
-                )
-                .await?;
-                let moved = GroupMove {
-                    target: r.id,
-                    from,
-                    to: r.group_id,
-                };
-                follow_moves(&mut tx, org, &[moved], caps.public_components, actor).await?;
-            }
-            tx.commit().await.context("update target: commit")?;
+        if after.group_id != before.group_id {
+            crate::storage::orgs::record_audit_tx(
+                &mut tx,
+                org,
+                actor,
+                "target.group_changed",
+                group_change_metadata(
+                    after.group_id.zip(after.group_name.as_deref()),
+                    std::iter::once((id, after.name.as_str(), before.group_id)),
+                ),
+            )
+            .await?;
+            let moved = GroupMove {
+                target: id,
+                from: before.group_id,
+                to: after.group_id,
+            };
+            follow_moves(&mut tx, org, &[moved], caps.public_components, actor).await?;
         }
-        match row {
-            Some(r) => Ok(Some(self.decode_row(r)?)),
-            None => Ok(None),
+        let mut changed = changed_settings(&before, &after);
+        if rebound {
+            changed.push("alerts");
         }
+        if !changed.is_empty() {
+            crate::storage::orgs::record_audit_tx(
+                &mut tx,
+                org,
+                actor,
+                "target.updated",
+                updated_metadata(id, &after.name, &changed),
+            )
+            .await?;
+        }
+        tx.commit().await.context("update target: commit")?;
+        Ok(Some(after))
     }
 
     async fn delete(&self, org: OrgId, id: Uuid, actor: Option<UserId>) -> Result<bool> {
@@ -1430,6 +1488,14 @@ impl TargetStore for PostgresTargetStore {
             .zip(region_sets.iter().map(Vec::as_slice))
             .collect();
         self.assign_regions(&mut tx, &sets).await?;
+        crate::storage::orgs::record_audit_tx(
+            &mut tx,
+            org,
+            actor,
+            "target.bulk_created",
+            named_targets_metadata(rows.iter().map(|r| (&r.id, &r.name))),
+        )
+        .await?;
         tx.commit().await.context("bulk create: commit")?;
         let position: HashMap<Uuid, usize> =
             ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
@@ -1571,7 +1637,7 @@ impl TargetStore for PostgresTargetStore {
                 org,
                 actor,
                 pause_action(enabled),
-                pause_metadata(flipped.iter().map(|(id, name, _)| (id, name))),
+                named_targets_metadata(flipped.iter().map(|(id, name, _)| (id, name))),
             )
             .await?;
         }
@@ -1601,25 +1667,14 @@ impl TargetStore for PostgresTargetStore {
         .await
         .context("bulk delete")?;
         if !rows.is_empty() {
-            // A 10 000-entry JSONB blob answers "what did they wipe" no better
-            // than the count plus a readable sample.
-            const SAMPLE: usize = 100;
-            let sample: Vec<serde_json::Value> = rows
-                .iter()
-                .take(SAMPLE)
-                .map(|(id, name)| serde_json::json!({ "id": id, "name": name }))
-                .collect();
+            let mut metadata = named_targets_metadata(rows.iter().map(|(id, name)| (id, name)));
+            metadata["incidents_closed"] = serde_json::json!(incidents_closed);
             crate::storage::orgs::record_audit_tx(
                 &mut tx,
                 org,
                 actor,
                 "target.bulk_deleted",
-                serde_json::json!({
-                    "count": rows.len(),
-                    "targets": sample,
-                    "truncated": rows.len() > SAMPLE,
-                    "incidents_closed": incidents_closed,
-                }),
+                metadata,
             )
             .await?;
         }
@@ -1627,7 +1682,13 @@ impl TargetStore for PostgresTargetStore {
         Ok(rows.into_iter().map(|(id, _)| id).collect())
     }
 
-    async fn add_tags(&self, org: OrgId, ids: &[Uuid], tags: &[String]) -> Result<TagAddOutcome> {
+    async fn add_tags(
+        &self,
+        org: OrgId,
+        ids: &[Uuid],
+        tags: &[String],
+        actor: Option<UserId>,
+    ) -> Result<TagAddOutcome> {
         if ids.is_empty() || tags.is_empty() {
             return Ok(TagAddOutcome::default());
         }
@@ -1635,7 +1696,8 @@ impl TargetStore for PostgresTargetStore {
         // under READ COMMITTED a concurrent add re-runs them against the row it
         // re-fetched, where a snapshot would write back a list missing whatever
         // the other statement just added.
-        let rows: Vec<(Uuid, bool)> = sqlx::query_as(
+        let mut tx = self.pool.begin().await.context("bulk add_tags: begin")?;
+        let rows: Vec<(Uuid, Option<String>, bool)> = sqlx::query_as(
             r#"WITH candidates AS (
                  SELECT id FROM targets WHERE id = ANY($1) AND org_id = $3
                ),
@@ -1650,29 +1712,46 @@ impl TargetStore for PostgresTargetStore {
                    AND cardinality((
                          SELECT array_agg(DISTINCT x) FROM unnest(t.tags || $2) AS x
                        )) <= $4
-                 RETURNING t.id
+                 RETURNING t.id, t.name, NOT (old.tags @> $2) AS gained
                )
-               SELECT id, id IN (SELECT id FROM applied) AS applied FROM candidates"#,
+               SELECT c.id, a.name, COALESCE(a.gained, false)
+               FROM candidates c LEFT JOIN applied a ON a.id = c.id"#,
         )
         .bind(ids)
         .bind(tags)
         .bind(org.0)
         .bind(MAX_TAGS_PER_TARGET as i32)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await
         .context("bulk add_tags")?;
-        let (updated, over_cap) = rows.into_iter().partition::<Vec<_>, _>(|(_, ok)| *ok);
+        let gained: Vec<(Uuid, String)> = rows
+            .iter()
+            .filter(|(_, _, gained)| *gained)
+            .filter_map(|(id, name, _)| Some((*id, name.clone()?)))
+            .collect();
+        record_bulk_update(&mut tx, org, actor, &["tags"], &gained).await?;
+        tx.commit().await.context("bulk add_tags: commit")?;
+        let (updated, over_cap) = rows
+            .into_iter()
+            .partition::<Vec<_>, _>(|(_, name, _)| name.is_some());
         Ok(TagAddOutcome {
-            updated: updated.into_iter().map(|(id, _)| id).collect(),
-            over_cap: over_cap.into_iter().map(|(id, _)| id).collect(),
+            updated: updated.into_iter().map(|(id, _, _)| id).collect(),
+            over_cap: over_cap.into_iter().map(|(id, _, _)| id).collect(),
         })
     }
 
-    async fn remove_tags(&self, org: OrgId, ids: &[Uuid], tags: &[String]) -> Result<Vec<Uuid>> {
+    async fn remove_tags(
+        &self,
+        org: OrgId,
+        ids: &[Uuid],
+        tags: &[String],
+        actor: Option<UserId>,
+    ) -> Result<Vec<Uuid>> {
         if ids.is_empty() || tags.is_empty() {
             return Ok(Vec::new());
         }
-        let rows: Vec<(Uuid,)> = sqlx::query_as(
+        let mut tx = self.pool.begin().await.context("bulk remove_tags: begin")?;
+        let rows: Vec<(Uuid, String, bool)> = sqlx::query_as(
             r#"UPDATE targets
                SET tags = COALESCE((
                  SELECT array_agg(t)
@@ -1681,15 +1760,22 @@ impl TargetStore for PostgresTargetStore {
                ), ARRAY[]::text[]),
                updated_at = now()
                WHERE id = ANY($1) AND org_id = $3
-               RETURNING id"#,
+               RETURNING id, name, old.tags && $2 AS dropped"#,
         )
         .bind(ids)
         .bind(tags)
         .bind(org.0)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await
         .context("bulk remove_tags")?;
-        Ok(rows.into_iter().map(|(id,)| id).collect())
+        let dropped: Vec<(Uuid, String)> = rows
+            .iter()
+            .filter(|(_, _, dropped)| *dropped)
+            .map(|(id, name, _)| (*id, name.clone()))
+            .collect();
+        record_bulk_update(&mut tx, org, actor, &["tags"], &dropped).await?;
+        tx.commit().await.context("bulk remove_tags: commit")?;
+        Ok(rows.into_iter().map(|(id, _, _)| id).collect())
     }
 
     async fn set_group(
@@ -1782,11 +1868,17 @@ impl TargetStore for PostgresTargetStore {
         ids: &[Uuid],
         interval: std::time::Duration,
         skip_kinds: &[&str],
+        actor: Option<UserId>,
     ) -> Result<IntervalOutcome> {
         if ids.is_empty() {
             return Ok(IntervalOutcome::default());
         }
-        let rows: Vec<(Uuid, String, bool)> = sqlx::query_as(
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("bulk set_interval: begin")?;
+        let rows: Vec<(Uuid, String, Option<String>, bool)> = sqlx::query_as(
             r#"WITH candidates AS (
                  SELECT id, kind FROM targets WHERE id = ANY($1) AND org_id = $3
                ),
@@ -1794,23 +1886,30 @@ impl TargetStore for PostgresTargetStore {
                  UPDATE targets t SET interval_secs = $2, updated_at = now()
                  FROM candidates c
                  WHERE t.id = c.id AND t.org_id = $3 AND NOT (c.kind = ANY($4))
-                 RETURNING t.id
+                 RETURNING t.id, t.name, old.interval_secs <> $2 AS moved
                )
-               SELECT id, kind, id IN (SELECT id FROM applied) FROM candidates"#,
+               SELECT c.id, c.kind, a.name, COALESCE(a.moved, false)
+               FROM candidates c LEFT JOIN applied a ON a.id = c.id"#,
         )
         .bind(ids)
         .bind(interval.as_secs() as i32)
         .bind(org.0)
         .bind(skip_kinds)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await
         .context("bulk set_interval")?;
+        let moved: Vec<(Uuid, String)> = rows
+            .iter()
+            .filter(|(_, _, _, moved)| *moved)
+            .filter_map(|(id, _, name, _)| Some((*id, name.clone()?)))
+            .collect();
+        record_bulk_update(&mut tx, org, actor, &["interval"], &moved).await?;
+        tx.commit().await.context("bulk set_interval: commit")?;
         let mut outcome = IntervalOutcome::default();
-        for (id, kind, applied) in rows {
-            if applied {
-                outcome.updated.push(id);
-            } else {
-                outcome.skipped.push((id, kind));
+        for (id, kind, name, _) in rows {
+            match name {
+                Some(_) => outcome.updated.push(id),
+                None => outcome.skipped.push((id, kind)),
             }
         }
         Ok(outcome)
@@ -1821,6 +1920,7 @@ impl TargetStore for PostgresTargetStore {
         org: OrgId,
         ids: &[Uuid],
         edit: ChannelEdit<'_>,
+        actor: Option<UserId>,
     ) -> Result<Vec<Uuid>> {
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -1836,8 +1936,8 @@ impl TargetStore for PostgresTargetStore {
         if !matches!(edit, ChannelEdit::Remove(_)) {
             lock_bound_channels(&mut tx, org, &channels, BULK_CHANNELS_FIELD).await?;
         }
-        let locked: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM targets WHERE id = ANY($1) AND org_id = $2 ORDER BY id FOR UPDATE",
+        let locked: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT id, name FROM targets WHERE id = ANY($1) AND org_id = $2 ORDER BY id FOR UPDATE",
         )
         .bind(ids)
         .bind(org.0)
@@ -1845,74 +1945,87 @@ impl TargetStore for PostgresTargetStore {
         .await
         .context("bulk edit_channels: lock")?;
         if locked.is_empty() {
-            return Ok(locked);
+            return Ok(Vec::new());
         }
-        match edit {
+        let locked_ids: Vec<Uuid> = locked.iter().map(|(id, _)| *id).collect();
+        let touched: Vec<Uuid> = match edit {
             // After each monitor's last binding, in the order named.
-            ChannelEdit::Add(_) => sqlx::query(
+            ChannelEdit::Add(_) => sqlx::query_scalar(
                 "INSERT INTO target_channels (target_id, channel_id, org_id, position) \
                  SELECT t.id, u.c, $3, (SELECT COALESCE(max(x.position), -1) \
                                           FROM target_channels x WHERE x.target_id = t.id) \
                                        + u.n::int \
                    FROM unnest($1::uuid[]) AS t(id) \
                   CROSS JOIN unnest($2::uuid[]) WITH ORDINALITY AS u(c, n) \
-                 ON CONFLICT (target_id, channel_id) DO NOTHING",
+                 ON CONFLICT (target_id, channel_id) DO NOTHING \
+                 RETURNING target_id",
             )
-            .bind(&locked)
+            .bind(&locked_ids)
             .bind(&channels)
             .bind(org.0)
-            .execute(&mut *tx)
+            .fetch_all(&mut *tx)
             .await
             .context("bulk edit_channels: add")?,
-            ChannelEdit::Remove(_) => sqlx::query(
+            ChannelEdit::Remove(_) => sqlx::query_scalar(
                 "DELETE FROM target_channels WHERE (target_id, channel_id) IN ( \
                      SELECT target_id, channel_id FROM target_channels \
                       WHERE target_id = ANY($1) AND org_id = $3 AND channel_id = ANY($2) \
-                      ORDER BY target_id, channel_id FOR UPDATE)",
+                      ORDER BY target_id, channel_id FOR UPDATE) \
+                 RETURNING target_id",
             )
-            .bind(&locked)
+            .bind(&locked_ids)
             .bind(&channels)
             .bind(org.0)
-            .execute(&mut *tx)
+            .fetch_all(&mut *tx)
             .await
             .context("bulk edit_channels: remove")?,
             ChannelEdit::Replace(_) => {
-                sqlx::query(
+                let mut dropped: Vec<Uuid> = sqlx::query_scalar(
                     "DELETE FROM target_channels WHERE (target_id, channel_id) IN ( \
                          SELECT target_id, channel_id FROM target_channels \
                           WHERE target_id = ANY($1) AND org_id = $3 AND channel_id <> ALL($2) \
-                          ORDER BY target_id, channel_id FOR UPDATE)",
+                          ORDER BY target_id, channel_id FOR UPDATE) \
+                     RETURNING target_id",
                 )
-                .bind(&locked)
+                .bind(&locked_ids)
                 .bind(&channels)
                 .bind(org.0)
-                .execute(&mut *tx)
+                .fetch_all(&mut *tx)
                 .await
                 .context("bulk edit_channels: replace, drop")?;
-                sqlx::query(
+                let set: Vec<Uuid> = sqlx::query_scalar(
                     "INSERT INTO target_channels (target_id, channel_id, org_id, position) \
                      SELECT t.id, u.c, $3, (u.n - 1)::int \
                        FROM unnest($1::uuid[]) AS t(id) \
                       CROSS JOIN unnest($2::uuid[]) WITH ORDINALITY AS u(c, n) \
                      ON CONFLICT (target_id, channel_id) DO UPDATE SET position = EXCLUDED.position \
-                     WHERE target_channels.position <> EXCLUDED.position",
+                     WHERE target_channels.position <> EXCLUDED.position \
+                     RETURNING target_id",
                 )
-                .bind(&locked)
+                .bind(&locked_ids)
                 .bind(&channels)
                 .bind(org.0)
-                .execute(&mut *tx)
+                .fetch_all(&mut *tx)
                 .await
-                .context("bulk edit_channels: replace, set")?
+                .context("bulk edit_channels: replace, set")?;
+                dropped.extend(set);
+                dropped
             }
         };
         sqlx::query("UPDATE targets SET updated_at = now() WHERE id = ANY($1) AND org_id = $2")
-            .bind(&locked)
+            .bind(&locked_ids)
             .bind(org.0)
             .execute(&mut *tx)
             .await
             .context("bulk edit_channels: touch")?;
+        let touched: std::collections::HashSet<Uuid> = touched.into_iter().collect();
+        let rebound: Vec<(Uuid, String)> = locked
+            .into_iter()
+            .filter(|(id, _)| touched.contains(id))
+            .collect();
+        record_bulk_update(&mut tx, org, actor, &["alerts"], &rebound).await?;
         tx.commit().await.context("bulk edit_channels: commit")?;
-        Ok(locked)
+        Ok(locked_ids)
     }
 
     async fn ping(&self) -> Result<()> {
@@ -2025,24 +2138,27 @@ impl TargetStore for PostgresTargetStore {
         org: OrgId,
         target_id: Uuid,
         regions: &[String],
+        actor: Option<UserId>,
     ) -> Result<bool> {
         let mut tx = self.pool.begin().await.context("set regions: begin")?;
-        let touched =
-            sqlx::query("UPDATE targets SET updated_at = now() WHERE id = $1 AND org_id = $2")
-                .bind(target_id)
-                .bind(org.0)
-                .execute(&mut *tx)
-                .await
-                .context("set regions: touch")?;
-        if touched.rows_affected() == 0 {
+        let name: Option<String> = sqlx::query_scalar(
+            "UPDATE targets SET updated_at = now() WHERE id = $1 AND org_id = $2 RETURNING name",
+        )
+        .bind(target_id)
+        .bind(org.0)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("set regions: touch")?;
+        let Some(name) = name else {
             tx.rollback().await.ok();
             return Ok(false);
-        }
-        sqlx::query("DELETE FROM target_regions WHERE target_id = $1")
-            .bind(target_id)
-            .execute(&mut *tx)
-            .await
-            .context("set regions: clear")?;
+        };
+        let mut was: Vec<String> =
+            sqlx::query_scalar("DELETE FROM target_regions WHERE target_id = $1 RETURNING region")
+                .bind(target_id)
+                .fetch_all(&mut *tx)
+                .await
+                .context("set regions: clear")?;
         sqlx::query(
             "INSERT INTO target_regions (target_id, region) \
              SELECT $1, unnest($2::text[])",
@@ -2052,6 +2168,19 @@ impl TargetStore for PostgresTargetStore {
         .execute(&mut *tx)
         .await
         .context("set regions: insert")?;
+        let mut now = regions.to_vec();
+        was.sort_unstable();
+        now.sort_unstable();
+        if was != now {
+            crate::storage::orgs::record_audit_tx(
+                &mut tx,
+                org,
+                actor,
+                "target.updated",
+                updated_metadata(target_id, &name, &["regions"]),
+            )
+            .await?;
+        }
         tx.commit().await.context("set regions: commit")?;
         Ok(true)
     }

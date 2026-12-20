@@ -1224,7 +1224,13 @@ impl TargetStore for InMemoryTargetStore {
         Ok(hit)
     }
 
-    async fn add_tags(&self, _org: OrgId, ids: &[Uuid], tags: &[String]) -> Result<TagAddOutcome> {
+    async fn add_tags(
+        &self,
+        _org: OrgId,
+        ids: &[Uuid],
+        tags: &[String],
+        _actor: Option<UserId>,
+    ) -> Result<TagAddOutcome> {
         let mut guard = self.targets.lock();
         let now = Utc::now();
         let mut outcome = TagAddOutcome::default();
@@ -1250,7 +1256,13 @@ impl TargetStore for InMemoryTargetStore {
         Ok(outcome)
     }
 
-    async fn remove_tags(&self, _org: OrgId, ids: &[Uuid], tags: &[String]) -> Result<Vec<Uuid>> {
+    async fn remove_tags(
+        &self,
+        _org: OrgId,
+        ids: &[Uuid],
+        tags: &[String],
+        _actor: Option<UserId>,
+    ) -> Result<Vec<Uuid>> {
         let mut guard = self.targets.lock();
         let now = Utc::now();
         let mut hit = Vec::new();
@@ -1292,6 +1304,7 @@ impl TargetStore for InMemoryTargetStore {
         ids: &[Uuid],
         interval: std::time::Duration,
         skip_kinds: &[&str],
+        _actor: Option<UserId>,
     ) -> Result<IntervalOutcome> {
         let mut guard = self.targets.lock();
         let now = Utc::now();
@@ -1314,6 +1327,7 @@ impl TargetStore for InMemoryTargetStore {
         _org: OrgId,
         ids: &[Uuid],
         edit: ChannelEdit<'_>,
+        _actor: Option<UserId>,
     ) -> Result<Vec<Uuid>> {
         let channels = edit.channels();
         let mut guard = self.targets.lock();
@@ -1383,6 +1397,7 @@ impl TargetStore for InMemoryTargetStore {
         _org: OrgId,
         target_id: Uuid,
         _regions: &[String],
+        _actor: Option<UserId>,
     ) -> Result<bool> {
         let mut guard = self.targets.lock();
         let Some(t) = guard.iter_mut().find(|t| t.id == target_id) else {
@@ -1590,7 +1605,7 @@ mod tests {
             .id;
 
         let outcome = store
-            .add_tags(org, &[crowded, roomy], &["fresh".to_string()])
+            .add_tags(org, &[crowded, roomy], &["fresh".to_string()], None)
             .await
             .unwrap();
         assert_eq!(outcome.updated, vec![roomy]);
@@ -1601,7 +1616,7 @@ mod tests {
 
         // A tag it already carries is not a new one, so a full monitor takes it.
         let outcome = store
-            .add_tags(org, &[crowded], &["t0".to_string()])
+            .add_tags(org, &[crowded], &["t0".to_string()], None)
             .await
             .unwrap();
         assert_eq!(outcome.updated, vec![crowded]);

@@ -256,11 +256,11 @@ async fn region_filter_and_distinct_groups_are_org_wide() {
     let b = seed(&store, org.id, "b", http(), Some("beta")).await;
     seed(&store, org.id, "c", http(), None).await;
     store
-        .set_target_regions(org.id, a, &["eu-west".into()])
+        .set_target_regions(org.id, a, &["eu-west".into()], None)
         .await
         .unwrap();
     store
-        .set_target_regions(org.id, b, &["us-east".into()])
+        .set_target_regions(org.id, b, &["us-east".into()], None)
         .await
         .unwrap();
 
@@ -659,7 +659,7 @@ async fn a_bulk_tag_add_stops_at_the_cap_and_says_which_monitor_was_full() {
         .id;
 
     let outcome = store
-        .add_tags(org.id, &[crowded, roomy], &["fresh".to_string()])
+        .add_tags(org.id, &[crowded, roomy], &["fresh".to_string()], None)
         .await
         .unwrap();
     assert_eq!(outcome.updated, vec![roomy]);
@@ -671,7 +671,7 @@ async fn a_bulk_tag_add_stops_at_the_cap_and_says_which_monitor_was_full() {
 
     // A tag already present is not a new one, so a full monitor still accepts it.
     let outcome = store
-        .add_tags(org.id, &[crowded], &["t0".to_string()])
+        .add_tags(org.id, &[crowded], &["t0".to_string()], None)
         .await
         .unwrap();
     assert_eq!(outcome.updated, vec![crowded]);
@@ -724,6 +724,7 @@ async fn a_bulk_interval_skips_the_named_kinds() {
             &[web, db_port, foreign],
             Duration::from_secs(300),
             &["tcp"],
+            None,
         )
         .await
         .unwrap();
@@ -773,7 +774,7 @@ async fn a_bulk_channel_edit_merges_into_each_monitors_bindings() {
     let bound = seed(&store, org.id, "bound", http(), None).await;
     let bare = seed(&store, org.id, "bare", http(), None).await;
     store
-        .edit_channels(org.id, &[bound], ChannelEdit::Replace(&[slack]))
+        .edit_channels(org.id, &[bound], ChannelEdit::Replace(&[slack]), None)
         .await
         .unwrap();
 
@@ -793,7 +794,12 @@ async fn a_bulk_channel_edit_merges_into_each_monitors_bindings() {
     };
 
     let hit = store
-        .edit_channels(org.id, &[bound, bare], ChannelEdit::Add(&[slack, pager]))
+        .edit_channels(
+            org.id,
+            &[bound, bare],
+            ChannelEdit::Add(&[slack, pager]),
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(hit.len(), 2);
@@ -801,11 +807,11 @@ async fn a_bulk_channel_edit_merges_into_each_monitors_bindings() {
     assert_eq!(channels(bare).await, vec![slack, pager]);
 
     store
-        .edit_channels(org.id, &[bound], ChannelEdit::Add(&[email, email]))
+        .edit_channels(org.id, &[bound], ChannelEdit::Add(&[email, email]), None)
         .await
         .unwrap();
     store
-        .edit_channels(org.id, &[bound, bare], ChannelEdit::Remove(&[pager]))
+        .edit_channels(org.id, &[bound, bare], ChannelEdit::Remove(&[pager]), None)
         .await
         .unwrap();
     assert_eq!(channels(bound).await, vec![slack, email]);
@@ -819,11 +825,11 @@ async fn a_bulk_channel_edit_merges_into_each_monitors_bindings() {
     let foreign = seed(&store, other.id, "foreign", http(), None).await;
     let theirs = channel(&pool, other.id, "theirs").await;
     store
-        .edit_channels(other.id, &[foreign], ChannelEdit::Replace(&[theirs]))
+        .edit_channels(other.id, &[foreign], ChannelEdit::Replace(&[theirs]), None)
         .await
         .unwrap();
     let err = store
-        .edit_channels(org.id, &[bound], ChannelEdit::Add(&[theirs]))
+        .edit_channels(org.id, &[bound], ChannelEdit::Add(&[theirs]), None)
         .await
         .unwrap_err();
     assert!(
@@ -832,7 +838,12 @@ async fn a_bulk_channel_edit_merges_into_each_monitors_bindings() {
     );
 
     let hit = store
-        .edit_channels(org.id, &[bound, bare, foreign], ChannelEdit::Replace(&[]))
+        .edit_channels(
+            org.id,
+            &[bound, bare, foreign],
+            ChannelEdit::Replace(&[]),
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(

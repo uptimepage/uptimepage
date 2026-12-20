@@ -242,7 +242,7 @@ async fn set_and_read_target_regions_honours_enabled_and_org() {
     // Assignment replaces the set and reads back.
     assert!(
         store
-            .set_target_regions(OrgId(org), target, &["eu-assign".to_string()])
+            .set_target_regions(OrgId(org), target, &["eu-assign".to_string()], None)
             .await
             .unwrap()
     );
@@ -262,7 +262,7 @@ async fn set_and_read_target_regions_honours_enabled_and_org() {
     );
     assert!(
         !store
-            .set_target_regions(OrgId(other), target, &["eu-assign".to_string()])
+            .set_target_regions(OrgId(other), target, &["eu-assign".to_string()], None)
             .await
             .unwrap()
     );
@@ -293,7 +293,7 @@ async fn set_target_regions_moves_updated_at_for_the_owner_only() {
 
     assert!(
         !store
-            .set_target_regions(OrgId(other), target, &["eu-touch".to_string()])
+            .set_target_regions(OrgId(other), target, &["eu-touch".to_string()], None)
             .await
             .unwrap()
     );
@@ -301,7 +301,7 @@ async fn set_target_regions_moves_updated_at_for_the_owner_only() {
 
     assert!(
         store
-            .set_target_regions(OrgId(org), target, &["eu-touch".to_string()])
+            .set_target_regions(OrgId(org), target, &["eu-touch".to_string()], None)
             .await
             .unwrap()
     );

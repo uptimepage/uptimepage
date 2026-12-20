@@ -313,7 +313,7 @@ pub(super) async fn two_step_ladder_with(
         .await
         .unwrap();
     policies
-        .set_target_policy(org(), tid, Some(p.id))
+        .set_target_policy(org(), tid, Some(p.id), None)
         .await
         .unwrap();
 

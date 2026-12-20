@@ -159,6 +159,7 @@ mod status_pages_pg_test;
 mod subscribe_test;
 mod subscribers_pg_test;
 mod support_request_test;
+mod target_change_audit_test;
 mod target_delete_audit_test;
 mod target_owner_default_pg_test;
 mod target_pause_audit_test;

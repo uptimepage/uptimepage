@@ -340,7 +340,7 @@ async fn a_reopen_that_overtook_its_resolve_signal_still_pages_and_rearms() {
         .await
         .unwrap();
     policies
-        .set_target_policy(org(), tid, Some(policy.id))
+        .set_target_policy(org(), tid, Some(policy.id), None)
         .await
         .unwrap();
     let eng = engine(
