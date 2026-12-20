@@ -10,6 +10,7 @@ use crate::storage::{ClampedRange, TimeRange};
 use crate::targets::{FailureNote, failure_note};
 use crate::templates::format::fmt_ts;
 use crate::web::error::{WebError, WebResult};
+use crate::web::views::region_display::labeled_regions;
 
 use super::charts::{
     KpiInputs, SPARK_SEGMENTS, bucket_counts, build_kpi_trend, confirmed_uptime_pct,
@@ -468,15 +469,8 @@ async fn load_live_data(
         .map(ResultRow::from)
         .collect::<Vec<_>>()
         .into();
-    let failure = failure_note(
-        state.results_store.as_ref(),
-        org,
-        target,
-        last_status,
-        region,
-        fixed_lookback,
-    )
-    .await;
+    let failure =
+        labeled_failure_note(state, org, target, last_status, region, fixed_lookback).await;
     let last_status = reads_as(last_status, folded.is_some(), failure.as_ref(), row_word);
 
     Ok(LiveData {
@@ -490,6 +484,35 @@ async fn load_live_data(
         segments,
         pings,
     })
+}
+
+/// [`failure_note`] with its refused regions as the page labels them.
+async fn labeled_failure_note(
+    state: &AppState,
+    org: OrgId,
+    target: &Target,
+    status: &str,
+    region: Option<&str>,
+    lookback: Option<ClampedRange>,
+) -> Option<FailureNote> {
+    let mut note = failure_note(
+        state.results_store.as_ref(),
+        org,
+        target,
+        status,
+        region,
+        lookback,
+        crate::quotas::effective_interval(&state.quotas, org, target).await,
+    )
+    .await?;
+    if !note.refused_regions.is_empty() {
+        let catalog = state.regions_detailed().await.unwrap_or_default();
+        note.refused_regions = labeled_regions(&catalog, std::mem::take(&mut note.refused_regions))
+            .into_iter()
+            .map(|r| r.label)
+            .collect();
+    }
+    Some(note)
 }
 
 /// The badge's window: current status as of `to`, whatever history range the
@@ -616,15 +639,7 @@ pub(crate) async fn load_incidents_data(
         .map(|r| fmt_ts(r.timestamp))
         .unwrap_or_default();
     let last_status = folded.map_or(raw_status, CheckStatus::as_str);
-    let failure = failure_note(
-        state.results_store.as_ref(),
-        org,
-        target,
-        last_status,
-        None,
-        None,
-    )
-    .await;
+    let failure = labeled_failure_note(state, org, target, last_status, None, None).await;
     let row_word = latest
         .as_ref()
         .map(|r| status_word(r.status, r.error.as_deref()));

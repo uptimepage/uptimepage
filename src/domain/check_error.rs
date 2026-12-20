@@ -556,6 +556,9 @@ pub enum CheckHint {
     /// A pass to an address the probes refuse, so no check reaches the host
     /// through it.
     ResolvesToPrivate,
+    /// Refused from some regions while another gets through: the target
+    /// blocks where the probe comes from, not the check.
+    RefusedInSomeRegions,
 }
 
 impl CheckHint {
@@ -571,6 +574,7 @@ impl CheckHint {
             Self::NotFound => "not_found",
             Self::ResolvesOnly => "resolves_only",
             Self::ResolvesToPrivate => "resolves_to_private",
+            Self::RefusedInSomeRegions => "refused_in_some_regions",
         }
     }
 
@@ -601,6 +605,9 @@ impl CheckHint {
             Self::ResolvesToPrivate => {
                 "The name resolves to a private or reserved address, and that is all a DNS check verifies. Probes do not connect to those, so no check reaches the host through this address. If the host has no public address, a heartbeat sent by a job inside your network tells you it is up."
             }
+            Self::RefusedInSomeRegions => {
+                "Some regions are refused while others get through, so the site or a firewall in front of it blocks traffic from where those checks come from. Allow the check past the block with a secret header it sends, or remove the refused regions from this monitor."
+            }
         }
     }
 
@@ -614,6 +621,7 @@ impl CheckHint {
             | Self::NameNotPublic
             | Self::NoAnswer => Some(UNREACHABLE_DOCS_PATH),
             Self::ResolvesOnly | Self::ResolvesToPrivate => Some(DNS_DOCS_PATH),
+            Self::RefusedInSomeRegions => Some(REFUSED_IN_SOME_REGIONS_DOCS_PATH),
             Self::AccessRefused | Self::NotFound => None,
         }
     }
@@ -622,6 +630,17 @@ impl CheckHint {
 const UNREACHABLE_DOCS_PATH: &str =
     "/monitor-types#a-new-monitor-fails-but-the-service-works-for-you";
 const DNS_DOCS_PATH: &str = "/monitor-types#dns";
+const REFUSED_IN_SOME_REGIONS_DOCS_PATH: &str = "/monitor-types#refused-from-some-regions";
+
+/// The server or an edge in front of it would not serve this client: a block
+/// the probe recognised, or a status that means the same.
+pub fn is_refusal(error: Option<&str>, diagnostic: Option<CheckDiagnosticKind>) -> bool {
+    diagnostic == Some(CheckDiagnosticKind::AccessInterference)
+        || error
+            .and_then(strip_served_stale)
+            .and_then(|raw| raw.strip_prefix("unexpected status "))
+            .is_some_and(|code| matches!(code, "403" | "451"))
+}
 
 /// Narrows inside the class where the class is wider than the advice: a class
 /// is a metric label, so it cannot be split to fit a sentence.
@@ -1393,7 +1412,24 @@ mod tests {
         CheckHint::NotFound,
         CheckHint::ResolvesOnly,
         CheckHint::ResolvesToPrivate,
+        CheckHint::RefusedInSomeRegions,
     ];
+
+    /// Stops compiling when a hint is added without joining the list above.
+    const fn _every_hint_is_listed(hint: CheckHint) {
+        match hint {
+            CheckHint::IcmpNoReply
+            | CheckHint::PrivateAddress
+            | CheckHint::HandshakeDropped
+            | CheckHint::NameNotPublic
+            | CheckHint::NoAnswer
+            | CheckHint::AccessRefused
+            | CheckHint::NotFound
+            | CheckHint::ResolvesOnly
+            | CheckHint::ResolvesToPrivate
+            | CheckHint::RefusedInSomeRegions => {}
+        }
+    }
 
     #[test]
     fn hint_codes_are_unique_and_every_hint_is_reachable() {
@@ -1407,7 +1443,11 @@ mod tests {
                 refuses_private,
             )
         });
-        for hint in ALL_HINTS {
+        // Read across regions rather than off one result: `targets::failure` covers it.
+        let per_result = ALL_HINTS
+            .iter()
+            .filter(|h| **h != CheckHint::RefusedInSomeRegions);
+        for hint in per_result {
             assert!(
                 HINTED.iter().any(|(_, h)| h == hint) || passed.contains(&Some(*hint)),
                 "no emitted result leads to {}",
@@ -1544,7 +1584,7 @@ mod tests {
             assert_eq!(page, "/monitor-types");
             let found = docs
                 .lines()
-                .filter_map(|line| line.strip_prefix("## "))
+                .filter_map(|line| line.strip_prefix("## ").or(line.strip_prefix("### ")))
                 .any(|heading| {
                     let slug: String = heading
                         .chars()

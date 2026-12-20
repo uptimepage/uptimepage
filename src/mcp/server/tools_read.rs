@@ -391,10 +391,16 @@ impl McpServer {
             state,
             None,
             None,
+            crate::quotas::effective_interval(&self.state.quotas, org, &target).await,
         )
         .await
-        .and_then(|note| note.advice?.hint())
-        .map(|hint| hint.text().to_string());
+        .and_then(|note| {
+            let text = note.advice?.hint()?.text();
+            Some(match note.refused_regions.as_slice() {
+                [] => text.to_owned(),
+                regions => format!("{text} Refused: {}.", regions.join(", ")),
+            })
+        });
         let (_, address) = target.check.describe();
         Ok(Json(MonitorDetail {
             id: target.id.to_string(),

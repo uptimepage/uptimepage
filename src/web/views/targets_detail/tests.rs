@@ -215,6 +215,7 @@ fn refused_note(word: Option<&'static str>) -> FailureNote {
         more_causes: 0,
         region_count: 1,
         advice: None,
+        refused_regions: Vec::new(),
         word,
     }
 }
@@ -1723,6 +1724,7 @@ fn silent_ping_note(regions: usize, advice: Option<crate::domain::CheckAdvice>) 
         more_causes: 0,
         region_count: regions,
         advice,
+        refused_regions: Vec::new(),
         word: None,
     }
 }
@@ -1757,6 +1759,28 @@ fn a_single_region_cause_needs_no_count_and_no_hint_line() {
 }
 
 #[test]
+fn a_regional_refusal_names_the_refused_regions() {
+    use crate::domain::{CheckAdvice, CheckHint};
+    let mut page = sample_page();
+    page.last_status = "down";
+    page.failure = Some(FailureNote {
+        causes: vec![crate::targets::FailureCause {
+            text: "unexpected status 403".into(),
+            regions: 2,
+        }],
+        more_causes: 0,
+        region_count: 3,
+        advice: Some(CheckAdvice::Hint(CheckHint::RefusedInSomeRegions)),
+        refused_regions: vec!["Frankfurt".into(), "Virginia".into()],
+        word: None,
+    });
+    let html = page.render().unwrap();
+    assert!(html.contains(CheckHint::RefusedInSomeRegions.text()));
+    assert!(html.contains("Refused: Frankfurt, Virginia."));
+    assert!(html.contains("refused-from-some-regions"));
+}
+
+#[test]
 fn a_diagnosed_block_reads_as_recommended_with_no_generic_hint() {
     use crate::domain::{CheckAdvice, CheckDiagnosticKind, CheckHint};
     let mut page = sample_page();
@@ -1772,6 +1796,7 @@ fn a_diagnosed_block_reads_as_recommended_with_no_generic_hint() {
         advice: Some(CheckAdvice::Diagnosed(
             CheckDiagnosticKind::AccessInterference,
         )),
+        refused_regions: Vec::new(),
         word: None,
     });
     let html = page.render().unwrap();

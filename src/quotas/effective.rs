@@ -56,6 +56,13 @@ pub async fn govern(quotas: &QuotaService, targets: &mut [(OrgId, Target)]) {
     govern_with(&plans, targets);
 }
 
+/// The rate one monitor runs at, governed as the scheduler governs it.
+pub async fn effective_interval(quotas: &QuotaService, org: OrgId, target: &Target) -> Duration {
+    let mut one = [(org, target.clone())];
+    govern(quotas, &mut one).await;
+    one[0].1.interval
+}
+
 /// For a caller that already resolved the plans, so the same resolution can
 /// also decide whether the work needed sending at all.
 pub fn govern_with(plans: &PlanMap, targets: &mut [(OrgId, Target)]) {

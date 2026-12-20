@@ -18,7 +18,7 @@ pub mod overrides;
 pub mod ratelimit;
 pub mod service;
 
-pub use effective::{PlanGoverned, governed_interval};
+pub use effective::{PlanGoverned, effective_interval, governed_interval};
 pub use holds::{PlanSource, Reconciled, reconcile_account, reconcile_after_change};
 pub use ratelimit::{RateLimitCategory, RateLimitKey, RateLimitService};
 pub use service::QuotaService;

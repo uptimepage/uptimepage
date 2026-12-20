@@ -72,7 +72,8 @@ pub use check_details::{
 };
 pub use check_error::{
     CheckAdvice, CheckHint, ErrorClass, ErrorFamily, NOT_RESPONDING, UNREACHABLE,
-    classify_check_error, explain_check_error, humanize_check_error, is_timeout_error, status_word,
+    classify_check_error, explain_check_error, humanize_check_error, is_refusal, is_timeout_error,
+    status_word,
 };
 pub use credential::{CredentialAction, CredentialOrigin, LinkedIdentity, OauthProvider, WaysIn};
 pub use escalation_policy::{

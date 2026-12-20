@@ -3,7 +3,10 @@
 
 use chrono::{DateTime, Duration, Utc};
 
-use crate::domain::{CheckAdvice, CheckStatus, OrgId, Target, explain_check_error, status_word};
+use crate::domain::{
+    CheckAdvice, CheckHint, CheckStatus, OrgId, Target, explain_check_error, is_refusal,
+    status_word,
+};
 use crate::storage::traits::{ClampedRange, RegionNewest};
 use crate::storage::{ResultsStore, TimeRange};
 
@@ -32,8 +35,12 @@ pub struct FailureNote {
     /// to have passed since the monitor was created or last edited: after a
     /// pass the check has shown it fits the target, and the same error is news
     /// about the target instead. A diagnostic's guidance rests on evidence, so
-    /// it holds either way.
+    /// it holds either way, as does a refusal some regions get and others do
+    /// not.
     pub advice: Option<CheckAdvice>,
+    /// Region ids, sorted, while every failing region is refused and another
+    /// gets through. The monitor page swaps in their labels.
+    pub refused_regions: Vec<String>,
     /// What the monitor's `error` reads as when every region in view whose
     /// check reached no verdict says the same thing about the host. `None`
     /// when they differ, or when any of them is a fault on the probe's side.
@@ -43,18 +50,29 @@ pub struct FailureNote {
 impl FailureNote {
     /// `region` narrows the causes to that region's own. The advice is a
     /// statement about the monitor, so it reads every region either way.
-    fn fold(rows: &[RegionNewest], region: Option<&str>, at: DateTime<Utc>) -> Option<Self> {
+    /// `interval` is the monitor's check interval.
+    fn fold(
+        rows: &[RegionNewest],
+        region: Option<&str>,
+        at: DateTime<Utc>,
+        interval: Duration,
+    ) -> Option<Self> {
         // The denominator the status fold votes by: a region that stopped
         // reporting must not freeze its last verdict into the answer.
         let reporting_since = at - Duration::hours(FOLD_LOOKBACK_HOURS);
         let reporting: Vec<&RegionNewest> =
             rows.iter().filter(|r| r.at >= reporting_since).collect();
         let passed = rows.iter().any(|r| r.passed);
+        let refused_regions = refused_regions(&reporting, interval);
         let advice =
             CheckAdvice::agreed(reporting.iter().map(|r| {
                 CheckAdvice::of(r.error.as_deref(), r.diagnostic.as_ref().map(|d| d.kind))
             }))
-            .filter(|advice| advice.hint().is_none() || !passed);
+            .filter(|advice| advice.hint().is_none() || !passed)
+            .or_else(|| {
+                (!refused_regions.is_empty())
+                    .then_some(CheckAdvice::Hint(CheckHint::RefusedInSomeRegions))
+            });
 
         let in_view: Vec<&RegionNewest> = reporting
             .into_iter()
@@ -90,16 +108,45 @@ impl FailureNote {
             more_causes,
             region_count: in_view.len(),
             advice,
+            refused_regions,
             word,
         })
     }
 }
 
+/// A pass counts only from a region still reporting alongside the refusals:
+/// the last pass of a region gone quiet says nothing about the block. A slow
+/// region still gets through, so it neither counts as passing nor breaks the
+/// pattern.
+fn refused_regions(reporting: &[&RegionNewest], interval: Duration) -> Vec<String> {
+    let failing: Vec<&&RegionNewest> = reporting
+        .iter()
+        .filter(|r| matches!(r.status, CheckStatus::Down | CheckStatus::Error))
+        .collect();
+    let Some(newest_refusal) = failing.iter().map(|r| r.at).max() else {
+        return Vec::new();
+    };
+    let live_since = newest_refusal - interval * 2;
+    let split = reporting
+        .iter()
+        .any(|r| r.status == CheckStatus::Up && r.at >= live_since)
+        && failing
+            .iter()
+            .all(|r| is_refusal(r.error.as_deref(), r.diagnostic.as_ref().map(|d| d.kind)));
+    if !split {
+        return Vec::new();
+    }
+    let mut regions: Vec<String> = failing.iter().map(|r| r.region.clone()).collect();
+    regions.sort();
+    regions
+}
+
 /// `status` is the one the caller shows for the monitor, read now or, for a
 /// window with a fixed end, over `lookback`: the span before that end the
 /// status was read from, already clamped to what the plan shows. Nothing is
-/// read for a status that is not failing. Best-effort: a failed read costs the
-/// note, never the page around it.
+/// read for a status that is not failing. `checked_every` is the rate the
+/// monitor runs at once its plan and slowing apply. Best-effort: a failed read
+/// costs the note, never the page around it.
 pub async fn failure_note(
     results: &dyn ResultsStore,
     org: OrgId,
@@ -107,6 +154,7 @@ pub async fn failure_note(
     status: &str,
     region: Option<&str>,
     lookback: Option<ClampedRange>,
+    checked_every: std::time::Duration,
 ) -> Option<FailureNote> {
     if !matches!(status, "down" | "error" | "degraded") {
         return None;
@@ -142,7 +190,9 @@ pub async fn failure_note(
         .await
         .map_err(|err| tracing::warn!(error = %err, "failure note unavailable"))
         .ok()?;
-    FailureNote::fold(&rows, region, at)
+    let interval =
+        Duration::from_std(checked_every).unwrap_or_else(|_| Duration::hours(FOLD_LOOKBACK_HOURS));
+    FailureNote::fold(&rows, region, at, interval)
 }
 
 #[cfg(test)]
@@ -156,6 +206,7 @@ mod tests {
     use uuid::Uuid;
 
     const SILENT_HOST: CheckAdvice = CheckAdvice::Hint(CheckHint::IcmpNoReply);
+    const INTERVAL: Duration = Duration::minutes(1);
 
     fn region(name: &str, status: CheckStatus, error: Option<&str>) -> RegionNewest {
         RegionNewest {
@@ -177,7 +228,7 @@ mod tests {
     }
 
     fn fold(rows: &[RegionNewest]) -> Option<FailureNote> {
-        FailureNote::fold(rows, None, Utc::now())
+        FailureNote::fold(rows, None, Utc::now(), INTERVAL)
     }
 
     #[test]
@@ -288,10 +339,75 @@ mod tests {
         );
     }
 
+    const REFUSED_SOMEWHERE: CheckAdvice = CheckAdvice::Hint(CheckHint::RefusedInSomeRegions);
+
+    fn passing(name: &str) -> RegionNewest {
+        RegionNewest {
+            passed: true,
+            ..region(name, CheckStatus::Up, None)
+        }
+    }
+
+    #[test]
+    fn refused_in_some_regions_while_others_pass_names_them() {
+        let rows = [
+            blocked("eu"),
+            passing("ap"),
+            region("us", CheckStatus::Down, Some("unexpected status 403")),
+        ];
+        let both = vec!["eu".to_owned(), "us".to_owned()];
+        let note = fold(&rows).unwrap();
+        assert_eq!(note.advice, Some(REFUSED_SOMEWHERE));
+        assert_eq!(note.refused_regions, both);
+
+        let narrowed = FailureNote::fold(&rows, Some("eu"), Utc::now(), INTERVAL).unwrap();
+        assert_eq!(narrowed.advice, Some(REFUSED_SOMEWHERE));
+        assert_eq!(
+            narrowed.refused_regions, both,
+            "a statement about the monitor"
+        );
+    }
+
+    #[test]
+    fn a_region_failing_another_way_is_not_a_regional_block() {
+        let note = fold(&[blocked("eu"), passing("ap"), silent("us")]).unwrap();
+        assert_eq!(note.advice, None);
+        assert!(note.refused_regions.is_empty());
+
+        let note = fold(&[blocked("eu"), blocked("us")]).unwrap();
+        assert!(note.refused_regions.is_empty(), "nowhere gets through");
+    }
+
+    #[test]
+    fn a_pass_from_a_region_gone_quiet_does_not_make_a_block_regional() {
+        let mut quiet = passing("ap");
+        quiet.at = Utc::now() - INTERVAL * 3;
+        let note = fold(&[blocked("eu"), blocked("us"), quiet.clone()]).unwrap();
+        assert!(note.refused_regions.is_empty());
+        assert_eq!(note.advice, None);
+
+        quiet.at = Utc::now() - INTERVAL;
+        let note = fold(&[blocked("eu"), blocked("us"), quiet]).unwrap();
+        assert_eq!(note.advice, Some(REFUSED_SOMEWHERE));
+    }
+
+    #[test]
+    fn a_slow_region_neither_passes_nor_breaks_a_regional_block() {
+        let slow = region("ap", CheckStatus::Degraded, Some("slow response"));
+        let note = fold(&[blocked("eu"), slow.clone(), passing("us")]).unwrap();
+        assert_eq!(note.refused_regions, vec!["eu".to_owned()]);
+        assert!(
+            fold(&[blocked("eu"), slow])
+                .unwrap()
+                .refused_regions
+                .is_empty()
+        );
+    }
+
     #[test]
     fn a_region_filter_narrows_causes_and_leaves_the_advice_alone() {
         let rows = [silent("eu"), silent("us")];
-        let note = FailureNote::fold(&rows, Some("eu"), Utc::now()).unwrap();
+        let note = FailureNote::fold(&rows, Some("eu"), Utc::now(), INTERVAL).unwrap();
         assert_eq!(note.region_count, 1);
         assert_eq!(note.causes[0].regions, 1);
         assert_eq!(note.advice, Some(SILENT_HOST));
@@ -362,7 +478,16 @@ mod tests {
     ) -> Option<FailureNote> {
         let sink = InMemorySink::new();
         sink.write_batch(results).await.unwrap();
-        failure_note(&sink, OrgId(Uuid::nil()), target, status, None, None).await
+        failure_note(
+            &sink,
+            OrgId(Uuid::nil()),
+            target,
+            status,
+            None,
+            None,
+            target.interval,
+        )
+        .await
     }
 
     fn monitor(created: Duration, edited: Duration) -> Target {
@@ -444,8 +569,17 @@ mod tests {
         latest.timestamp = Utc::now() - Duration::minutes(1);
         let sink = InMemorySink::new();
         sink.write_batch(&[then, just_after, latest]).await.unwrap();
-        let read =
-            |lookback| failure_note(&sink, OrgId(Uuid::nil()), &target, "error", None, lookback);
+        let read = |lookback| {
+            failure_note(
+                &sink,
+                OrgId(Uuid::nil()),
+                &target,
+                "error",
+                None,
+                lookback,
+                target.interval,
+            )
+        };
         assert_eq!(read(None).await.unwrap().word, Some(UNREACHABLE));
         let lookback = ClampedRange::unclamped(TimeRange {
             from: end - Duration::days(SETUP_LOOKBACK_DAYS),
