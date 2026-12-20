@@ -1,0 +1,9 @@
+HTTP/2 403 
+date: Sun, 20 Dec 2026 09:00:37 GMT
+content-type: application/json; charset=utf-8
+cache-control: private, max-age=0, no-store, no-cache, must-revalidate, post-check=0, pre-check=0
+expires: Thu, 01 Jan 1970 00:00:01 GMT
+referrer-policy: same-origin
+x-frame-options: SAMEORIGIN
+server: cloudflare
+cf-ray: a6cd752fd8ebfd58-XXX

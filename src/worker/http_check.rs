@@ -674,6 +674,18 @@ fn detect_access_interference(
 
     let prefix = &decoded_body[..decoded_body.len().min(DIAGNOSTIC_BODY_BYTES)];
     let body = String::from_utf8_lossy(prefix).to_ascii_lowercase();
+    if cloudflare_block_page(fingerprint, &body) {
+        return Some(CheckDiagnostic::access_interference(
+            DiagnosticConfidence::High,
+            Some(EdgeProvider::Cloudflare),
+            vec![
+                DiagnosticEvidence::EdgeServer,
+                DiagnosticEvidence::BlockPage,
+                DiagnosticEvidence::ReferenceId,
+            ],
+        ));
+    }
+
     let access_denied = body.contains("access denied");
     let akamai_reference =
         body.contains("errors.edgesuite.net") || body.contains("errors&#46;edgesuite&#46;net");
@@ -766,12 +778,43 @@ fn detect_access_interference(
     None
 }
 
-/// Edge marker, no relay marker, on a code the edge serves itself.
+/// Edge marker, no relay marker: headers of a response the edge wrote itself.
+fn cloudflare_authored(fingerprint: &ResponseFingerprint) -> bool {
+    fingerprint.cloudflare_edge && fingerprint.cloudflare_ray && !fingerprint.cloudflare_relayed
+}
+
+/// Cloudflare's own headers on a code the edge serves itself.
 fn cloudflare_error_page_headers(fingerprint: &ResponseFingerprint, status_code: u16) -> bool {
-    fingerprint.cloudflare_edge
-        && fingerprint.cloudflare_ray
-        && !fingerprint.cloudflare_relayed
-        && CLOUDFLARE_ORIGIN_ERROR_CODES.contains(&status_code)
+    cloudflare_authored(fingerprint) && CLOUDFLARE_ORIGIN_ERROR_CODES.contains(&status_code)
+}
+
+/// A firewall rule, or a ban on the client's address, network, country or
+/// browser.
+fn is_cloudflare_access_code(code: u16) -> bool {
+    matches!(code, 1005..=1012 | 1020)
+}
+
+/// The fields of Cloudflare's problem document that say it wrote the error.
+#[derive(serde::Deserialize)]
+struct CloudflareProblem {
+    cloudflare_error: bool,
+    error_code: u16,
+}
+
+/// A refusal Cloudflare wrote itself: a coded access-denied page, the problem
+/// document a monitor asking for JSON gets instead, or the WAF block page,
+/// which carries no code.
+fn cloudflare_block_page(fingerprint: &ResponseFingerprint, lowercased_body: &str) -> bool {
+    if !cloudflare_authored(fingerprint) {
+        return false;
+    }
+    if let Ok(problem) = serde_json::from_str::<CloudflareProblem>(lowercased_body) {
+        return problem.cloudflare_error && is_cloudflare_access_code(problem.error_code);
+    }
+    let page = lowercased_body.contains("id=\"cf-error-details\"")
+        || lowercased_body.contains("class=\"cf-code-label\"");
+    page && (lowercased_body.contains("data-translate=\"block_headline\"")
+        || parse_cloudflare_error_code(lowercased_body).is_some_and(is_cloudflare_access_code))
 }
 
 /// The code proves nothing: 5xx above 511 is unassigned and other vendors
@@ -1369,6 +1412,21 @@ mod tests {
     const CF_TUNNEL_DOWN_530_HEADERS: &str =
         include_str!("../../tests/fixtures/cloudflare/tunnel_down_530.headers");
 
+    /// Cloudflare's own previews at `/cdn-cgi/error/<code>`, fetched with the
+    /// checker's `Accept` and `Accept-Encoding`, or `Accept: application/json`.
+    const CF_ACCESS_DENIED_1020: &str =
+        include_str!("../../tests/fixtures/cloudflare/access_denied_1020.html");
+    const CF_ACCESS_DENIED_1020_HEADERS: &str =
+        include_str!("../../tests/fixtures/cloudflare/access_denied_1020.headers");
+    const CF_COUNTRY_BANNED_1009: &str =
+        include_str!("../../tests/fixtures/cloudflare/country_banned_1009.html");
+    const CF_COUNTRY_BANNED_1009_HEADERS: &str =
+        include_str!("../../tests/fixtures/cloudflare/country_banned_1009.headers");
+    const CF_ACCESS_DENIED_1020_JSON: &str =
+        include_str!("../../tests/fixtures/cloudflare/access_denied_1020.json");
+    const CF_ACCESS_DENIED_1020_JSON_HEADERS: &str =
+        include_str!("../../tests/fixtures/cloudflare/access_denied_1020_json.headers");
+
     fn captured_fingerprint(raw: &str) -> ResponseFingerprint {
         let mut headers = hyper::HeaderMap::new();
         for line in raw.lines().skip(1).filter(|line| !line.trim().is_empty()) {
@@ -1397,6 +1455,64 @@ mod tests {
                 "a Cloudflare-authored error page omits cf-cache-status"
             );
         }
+    }
+
+    #[test]
+    fn cloudflare_block_pages_attribute_from_captured_responses() {
+        for (headers, body) in [
+            (CF_ACCESS_DENIED_1020_HEADERS, CF_ACCESS_DENIED_1020),
+            (CF_COUNTRY_BANNED_1009_HEADERS, CF_COUNTRY_BANNED_1009),
+            (
+                CF_ACCESS_DENIED_1020_JSON_HEADERS,
+                CF_ACCESS_DENIED_1020_JSON,
+            ),
+        ] {
+            let fingerprint = captured_fingerprint(headers);
+            assert!(
+                !fingerprint.cloudflare_relayed,
+                "a Cloudflare-authored block omits cf-cache-status"
+            );
+            let hit = detect_access_interference(&fingerprint, body.as_bytes())
+                .expect("captured Cloudflare block");
+            assert_eq!(hit.kind, CheckDiagnosticKind::AccessInterference);
+            assert_eq!(hit.provider, Some(EdgeProvider::Cloudflare));
+            assert_eq!(hit.confidence, DiagnosticConfidence::High);
+        }
+    }
+
+    /// A WAF custom rule's page has no preview and no code. These lines are
+    /// verbatim from a recorded one.
+    #[test]
+    fn cloudflare_waf_block_page_attributes_without_a_code() {
+        let page = r#"    <div id="cf-error-details" class="cf-error-details-wrapper">
+        <h1 data-translate="block_headline">Sorry, you have been blocked</h1>"#;
+        let hit = detect_access_interference(
+            &captured_fingerprint(CF_ACCESS_DENIED_1020_HEADERS),
+            page.as_bytes(),
+        )
+        .expect("WAF block page");
+        assert_eq!(hit.provider, Some(EdgeProvider::Cloudflare));
+    }
+
+    #[test]
+    fn cloudflare_block_needs_a_page_cloudflare_wrote_with_an_access_code() {
+        let relayed = captured_fingerprint(CF_UP_200_HEADERS);
+        assert!(
+            detect_access_interference(&relayed, CF_ACCESS_DENIED_1020.as_bytes()).is_none(),
+            "an origin relaying a copy of the page is not Cloudflare refusing"
+        );
+        let authored = captured_fingerprint(CF_ACCESS_DENIED_1020_HEADERS);
+        assert!(
+            detect_access_interference(&authored, CF_TUNNEL_DOWN_530.as_bytes()).is_none(),
+            "a Cloudflare page for another code is not a block"
+        );
+        assert!(
+            detect_access_interference(
+                &authored,
+                b"{\"cloudflare_error\":true,\"error_code\":1016}"
+            )
+            .is_none()
+        );
     }
 
     #[test]
