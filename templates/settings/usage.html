@@ -14,7 +14,7 @@
     </header>
     <div class="usage-grid p-5">
       {% for b in bars %}
-      <span class="usage-row__label usage-grid__label">{{ b.label }}</span>
+      <span class="usage-row__label usage-grid__label"><a href="{{ b.href }}" class="hover:underline decoration-dotted underline-offset-2">{{ b.label }}</a></span>
       {% if b.unlimited %}
       <span class="usage-cells usage-grid__track" role="img" aria-label="unlimited"><span class="usage-cells__c"></span></span>
       {% else %}
@@ -142,6 +142,7 @@
   <div class="sticker-card space-y-1 p-4 font-mono text-xs leading-relaxed text-muted">
     <p class="text-quiet"># usage --help</p>
     <p># cells ...... one per unit; filled = used, hatched = free</p>
+    <p># counts ..... cover every organization on the account; links open the current one</p>
     <p># color ...... green ok · amber ≥80% · red at the limit</p>
     <p># ∞ .......... no ceiling on your plan</p>
     <p># limits ..... rate limits are per-minute, per API token; alert-events per account</p>

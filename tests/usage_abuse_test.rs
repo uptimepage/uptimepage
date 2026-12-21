@@ -174,6 +174,9 @@ async fn org_usage_reports_accurate_counts_and_limits() {
     assert_eq!(b["plan"]["id"], "free");
     assert_eq!(b["quotas"]["max_targets"]["current"], 2);
     assert_eq!(b["quotas"]["max_targets"]["limit"], 20);
+    assert_eq!(b["quotas"]["max_flow_checks"]["current"], 0);
+    assert_eq!(b["quotas"]["max_flow_checks"]["limit"], 0);
+    assert_eq!(b["quotas"]["max_status_pages"]["limit"], 1);
     // The seeded owner is the only member.
     assert_eq!(b["quotas"]["max_members"]["current"], 1);
     assert_eq!(b["quotas"]["max_members"]["limit"], 3);

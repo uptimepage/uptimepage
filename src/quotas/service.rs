@@ -171,6 +171,7 @@ pub struct AccountUsage {
     /// Live orgs the account holds, against `plan.max_orgs`.
     pub orgs: i64,
     pub targets: i64,
+    pub flow_checks: i64,
     pub members: i64,
     pub pending_invitations: i64,
     pub public_components: i64,
@@ -624,6 +625,7 @@ impl QuotaService {
                 plan: Arc::new(unlimited_plan()),
                 orgs: 0,
                 targets: 0,
+                flow_checks: 0,
                 members: 0,
                 pending_invitations: 0,
                 public_components: 0,
@@ -638,6 +640,7 @@ impl QuotaService {
                 plan: r.plan,
                 orgs: 0,
                 targets: 0,
+                flow_checks: 0,
                 members: 0,
                 pending_invitations: 0,
                 public_components: 0,
@@ -658,6 +661,13 @@ impl QuotaService {
                 account,
                 usage_keys::TARGETS,
                 self.count(&count_sql::targets(), account),
+            )
+            .await?;
+        let flow_checks = self
+            .cached_count(
+                account,
+                usage_keys::FLOW_CHECKS,
+                self.count(&count_sql::flow(), account),
             )
             .await?;
         let members = self
@@ -713,6 +723,7 @@ impl QuotaService {
             plan: r.plan,
             orgs,
             targets,
+            flow_checks,
             members,
             pending_invitations,
             public_components,

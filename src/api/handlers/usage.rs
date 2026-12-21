@@ -51,8 +51,11 @@ pub struct PlanSummary {
 pub struct OrgQuotas {
     pub max_orgs: QuotaUsage,
     pub max_targets: QuotaUsage,
+    /// Browser flow monitors, which also count in `max_targets`. A limit of 0 means the plan has none.
+    pub max_flow_checks: QuotaUsage,
     pub max_members: QuotaUsage,
     pub max_pending_invitations: QuotaUsage,
+    pub max_status_pages: QuotaUsage,
     pub max_public_components: QuotaUsage,
     /// Counts windows that have not ended (upcoming and active). Completed windows are history and do not count.
     pub max_maintenance_windows: QuotaUsage,
@@ -153,11 +156,13 @@ pub async fn get_org_usage(
         quotas: OrgQuotas {
             max_orgs: QuotaUsage::new(u.orgs, p.max_orgs),
             max_targets: QuotaUsage::new(u.targets, p.max_targets),
+            max_flow_checks: QuotaUsage::new(u.flow_checks, p.max_flow_checks),
             max_members: QuotaUsage::new(u.members, p.max_members),
             max_pending_invitations: QuotaUsage::new(
                 u.pending_invitations,
                 p.max_pending_invitations,
             ),
+            max_status_pages: QuotaUsage::new(u.status_pages, p.max_status_pages),
             max_public_components: QuotaUsage::new(u.public_components, p.max_public_components),
             max_maintenance_windows: QuotaUsage::new(
                 u.maintenance_windows,

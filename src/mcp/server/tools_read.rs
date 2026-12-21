@@ -1332,6 +1332,10 @@ impl McpServer {
                 used: u.targets,
                 cap: p.max_targets.into(),
             },
+            flow_monitors: Quota {
+                used: u.flow_checks,
+                cap: p.max_flow_checks.into(),
+            },
             status_pages: Quota {
                 used: u.status_pages,
                 cap: p.max_status_pages.into(),

@@ -282,6 +282,7 @@ pub mod settings {
     use crate::app::AppState;
     use crate::auth::{account, api_tokens, session as session_store};
     use crate::error::AppError;
+    use crate::quotas::service::AccountUsage;
     use crate::request::auth::{CurrentOrg, Session};
     use crate::storage::orgs::list_orgs_for_user;
     use crate::templates::filters;
@@ -768,6 +769,8 @@ pub mod settings {
     /// `cells` is the per-segment filled state (empty when unlimited).
     pub struct UsageBar {
         pub label: &'static str,
+        /// The page that lists what the row counts.
+        pub href: &'static str,
         pub current: i64,
         pub limit_display: String,
         pub pct: i64,
@@ -777,7 +780,7 @@ pub mod settings {
     }
 
     impl UsageBar {
-        fn new(label: &'static str, current: i64, limit: i32) -> Self {
+        fn new(label: &'static str, href: &'static str, current: i64, limit: i32) -> Self {
             let unlimited = limit == i32::MAX;
             let limit = i64::from(limit);
             let pct = if unlimited {
@@ -799,6 +802,7 @@ pub mod settings {
             };
             Self {
                 label,
+                href,
                 current,
                 limit_display: if unlimited {
                     "∞".to_string()
@@ -815,6 +819,68 @@ pub mod settings {
                 },
             }
         }
+    }
+
+    /// A cap of 0 is something the plan does not have, so its row shows only
+    /// while something still counts against it.
+    fn resource_bars(u: &AccountUsage) -> Vec<UsageBar> {
+        let p = &u.plan;
+        [
+            (
+                "organizations",
+                "/settings/organizations",
+                u.orgs,
+                p.max_orgs,
+            ),
+            ("monitors", "/targets", u.targets, p.max_targets),
+            (
+                "browser-flows",
+                "/targets?kind=FLOW",
+                u.flow_checks,
+                p.max_flow_checks,
+            ),
+            (
+                "status-pages",
+                "/settings/pages",
+                u.status_pages,
+                p.max_status_pages,
+            ),
+            (
+                "public-components",
+                "/settings/pages",
+                u.public_components,
+                p.max_public_components,
+            ),
+            ("members", "/settings/team", u.members, p.max_members),
+            (
+                "pending-invitations",
+                "/settings/team",
+                u.pending_invitations,
+                p.max_pending_invitations,
+            ),
+            (
+                "maintenance-windows",
+                "/maintenance",
+                u.maintenance_windows,
+                p.max_maintenance_windows,
+            ),
+            (
+                "notification-channels",
+                "/settings/notifications",
+                u.notification_channels,
+                p.max_notification_channels,
+            ),
+            (
+                "alert-sources",
+                "/settings/alert-sources",
+                u.alert_sources,
+                p.max_alert_sources,
+            ),
+        ]
+        .into_iter()
+        .filter(|&(_, _, current, limit)| limit > 0 || current > 0)
+        .map(|(label, href, current, limit)| UsageBar::new(label, href, current, limit))
+        .collect()
     }
 
     /// One monitor or page in the keep picker.
@@ -905,38 +971,7 @@ pub mod settings {
             holds_locked: holds.locked,
             holds_too_large: holds.too_large,
             held_sources: holds.sources,
-            bars: vec![
-                UsageBar::new("organisations", u.orgs, p.max_orgs),
-                UsageBar::new("targets", u.targets, p.max_targets),
-                UsageBar::new("members", u.members, p.max_members),
-                UsageBar::new(
-                    "public-components",
-                    u.public_components,
-                    p.max_public_components,
-                ),
-                UsageBar::new(
-                    "pending-invitations",
-                    u.pending_invitations,
-                    p.max_pending_invitations,
-                ),
-                UsageBar::new(
-                    "maintenance-windows",
-                    u.maintenance_windows,
-                    p.max_maintenance_windows,
-                ),
-                UsageBar::new(
-                    "notification-channels",
-                    u.notification_channels,
-                    p.max_notification_channels,
-                ),
-            ]
-            .into_iter()
-            // A plan without alert sources has nothing to show a bar for.
-            .chain(
-                (p.max_alert_sources > 0 || u.alert_sources > 0)
-                    .then(|| UsageBar::new("alert-sources", u.alert_sources, p.max_alert_sources)),
-            )
-            .collect(),
+            bars: resource_bars(&u),
             min_check_interval_secs: p.min_check_interval_secs,
             retention_days: p.retention_days,
             max_logo_size_label: human_bytes(u64::try_from(p.max_logo_size_bytes).unwrap_or(0)),
@@ -1121,7 +1156,7 @@ pub mod settings {
                 holds_locked: false,
                 holds_too_large: false,
                 held_sources: Vec::new(),
-                bars: vec![UsageBar::new("Targets", 7, 10)],
+                bars: vec![UsageBar::new("monitors", "/targets", 7, 10)],
                 min_check_interval_secs: 60,
                 retention_days: 90,
                 max_logo_size_label: "1 MB".into(),
@@ -1216,7 +1251,7 @@ pub mod settings {
                 holds_locked: false,
                 holds_too_large: true,
                 held_sources: vec!["Prod Alertmanager".into()],
-                bars: vec![UsageBar::new("Targets", 7, 10)],
+                bars: vec![UsageBar::new("monitors", "/targets", 7, 10)],
                 min_check_interval_secs: 60,
                 retention_days: 90,
                 max_logo_size_label: "1 MB".into(),
@@ -1247,7 +1282,7 @@ pub mod settings {
                 holds_locked: true,
                 holds_too_large: false,
                 held_sources: Vec::new(),
-                bars: vec![UsageBar::new("Targets", 7, 10)],
+                bars: vec![UsageBar::new("monitors", "/targets", 7, 10)],
                 min_check_interval_secs: 60,
                 retention_days: 90,
                 max_logo_size_label: "1 MB".into(),
@@ -1268,6 +1303,34 @@ pub mod settings {
             );
         }
 
+        fn usage_on(max_flow_checks: i32, flow_checks: i64) -> AccountUsage {
+            AccountUsage {
+                plan: std::sync::Arc::new(crate::domain::Plan {
+                    max_flow_checks,
+                    ..crate::quotas::service::unlimited_plan()
+                }),
+                orgs: 1,
+                targets: 3,
+                flow_checks,
+                members: 1,
+                pending_invitations: 0,
+                public_components: 2,
+                status_pages: 1,
+                maintenance_windows: 0,
+                notification_channels: 1,
+                alert_sources: 0,
+            }
+        }
+
+        #[test]
+        fn flows_get_a_row_only_on_a_plan_that_has_them_or_while_some_remain() {
+            let has_row =
+                |u: &AccountUsage| resource_bars(u).iter().any(|b| b.label == "browser-flows");
+            assert!(has_row(&usage_on(3, 0)));
+            assert!(has_row(&usage_on(0, 1)), "held flows still count");
+            assert!(!has_row(&usage_on(0, 0)));
+        }
+
         #[test]
         fn usage_page_renders_progress_bars_and_contact_link() {
             let html = UsagePage {
@@ -1279,8 +1342,8 @@ pub mod settings {
                 holds_too_large: false,
                 held_sources: Vec::new(),
                 bars: vec![
-                    UsageBar::new("Targets", 7, 10),
-                    UsageBar::new("Members", 1, i32::MAX),
+                    UsageBar::new("monitors", "/targets", 7, 10),
+                    UsageBar::new("members", "/settings/team", 1, i32::MAX),
                 ],
                 min_check_interval_secs: 60,
                 retention_days: 90,
@@ -1304,6 +1367,7 @@ pub mod settings {
             assert!(html.contains(r#"usage-grid__fig">10</span>"#));
             assert!(html.contains(r#"aria-valuenow="70""#));
             assert!(html.contains("usage-cells__c--on-"));
+            assert!(html.contains(r#"<a href="/targets""#));
             // Unlimited (self-host) cap renders ∞ + a single empty cell.
             assert!(html.contains(r#"usage-grid__fig">∞</span>"#));
             assert!(html.contains(r#"aria-label="unlimited""#));

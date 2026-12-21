@@ -2052,6 +2052,8 @@ pub struct OrgUsage {
     /// Plan id (e.g. `free`, `pro`).
     pub plan: String,
     pub targets: Quota,
+    /// Browser flow monitors, which also count in `targets`. A cap of 0 means the plan has none.
+    pub flow_monitors: Quota,
     pub status_pages: Quota,
     pub members: Quota,
     pub public_components: Quota,
