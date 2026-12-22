@@ -11,7 +11,9 @@ use super::forms::*;
 use super::reports::*;
 use super::*;
 use crate::domain::{
-    ActorType, IncidentAcknowledgement, IncidentEvent, IncidentState, OpsIncident, UserId,
+    ActorType, IncidentAcknowledgement, IncidentEvent, IncidentMetrics, IncidentState,
+    IncidentTrendBucket, MetricBucket, MonitorIncidentCount, OpsIncident, PreviousIncidentWindow,
+    TrendStep, UserId,
 };
 use crate::web::views::PageSizeLink;
 
@@ -90,6 +92,10 @@ fn page(rows: Vec<ConsoleRow>) -> IncidentsConsolePage {
         search: String::new(),
         state_value: "all",
         severity_value: None,
+        report_value: None,
+        cause_value: None,
+        monitor_value: None,
+        active_filters: Vec::new(),
         total: 0,
         data: data(rows),
     }
@@ -930,66 +936,179 @@ fn fmt_secs_humanises() {
     assert_eq!(fmt_secs(Some(3780.0)).as_deref(), Some("1h 3m"));
 }
 
-#[test]
-fn reports_page_renders_kpis_and_top_monitors() {
-    let page = IncidentsReportPage {
-        active_tab: "incidents",
+fn metrics() -> IncidentMetrics {
+    let bucket = |key: &str, count| MetricBucket {
+        key: key.into(),
+        count,
+    };
+    let monitor = |name: &str, live: bool, count, downtime_secs| {
+        let id = Uuid::now_v7();
+        MonitorIncidentCount {
+            target_id: live.then_some(id),
+            target_ref: id,
+            name: name.into(),
+            count,
+            downtime_secs,
+        }
+    };
+    let day = |d| chrono::NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+    IncidentMetrics {
         window_days: 30,
-        windows: WINDOW_DAYS
-            .iter()
-            .map(|d| WindowOption {
-                days: *d,
-                active: *d == 30,
-            })
-            .collect(),
         total: 4,
-        mtta: Some("5m 0s".into()),
-        mttr: Some("1h 2m".into()),
-        by_severity: vec![ReportBucket {
-            label: "major".into(),
-            count: 3,
-        }],
-        by_state: vec![ReportBucket {
-            label: "resolved".into(),
-            count: 3,
-        }],
-        by_cause: vec![ReportBucket {
-            label: "http_5xx".into(),
-            count: 2,
-        }],
+        mtta_secs: Some(900.0),
+        mtta_median_secs: Some(300.0),
+        mtta_max_secs: Some(2_400.0),
+        mtta_max_incident_id: Some(Uuid::from_u128(1)),
+        acknowledged: 3,
+        mttr_secs: Some(16_227.8),
+        mttr_median_secs: Some(840.0),
+        mttr_max_secs: Some(79_198.0),
+        mttr_max_incident_id: Some(Uuid::from_u128(2)),
+        downtime_secs: 81_120,
+        previous: Some(PreviousIncidentWindow {
+            total: 6,
+            downtime_secs: 3_600,
+        }),
+        trend_step: TrendStep::Day,
+        trend: vec![
+            IncidentTrendBucket {
+                start: day(1),
+                count: 1,
+            },
+            IncidentTrendBucket {
+                start: day(2),
+                count: 0,
+            },
+            IncidentTrendBucket {
+                start: day(3),
+                count: 3,
+            },
+        ],
+        by_severity: vec![bucket("major", 4)],
+        by_state: vec![bucket("resolved", 3), bucket("triggered", 1)],
+        by_cause: vec![bucket("http_5xx", 2)],
         auto_resolved: 1,
         human_resolved: 1,
         closed_with_monitor: 1,
-        top_monitors: vec![
-            ReportMonitorRow {
-                id: Some(Uuid::now_v7().to_string()),
-                name: "api-gateway".into(),
-                count: 2,
-            },
-            ReportMonitorRow {
-                id: None,
-                name: "old-worker".into(),
-                count: 1,
-            },
+        top_monitors: Vec::new(),
+        top_monitors_by_downtime: vec![
+            monitor("api-gateway", true, 1, 79_200),
+            monitor("old-worker", false, 3, 1_920),
         ],
+    }
+}
+
+#[test]
+fn a_report_leads_with_medians_and_names_the_outlier() {
+    let html = IncidentsReportPage::new(30, metrics(), None)
+        .render()
+        .unwrap();
+    let longest = |id, span| {
+        let id = Uuid::from_u128(id);
+        let link = html.split(&format!("/incidents/{id}\"")).nth(1);
+        assert!(link.is_some_and(|l| l.contains(span)), "{span}: {html}");
     };
-    let html = page.render().unwrap();
-    assert!(html.contains("5m 0s"));
-    assert!(html.contains("1h 2m"));
-    assert!(html.contains("api-gateway"));
-    assert!(html.contains("by cause"), "{html}");
-    assert!(html.contains(">http_5xx</span>"), "{html}");
-    // Every resolved incident is accounted for.
+    longest(1, ">longest 40m</a> · 3 of 4 acknowledged");
+    longest(2, ">longest 21h 59m</a>");
+    assert!(html.contains(">14m</p>"), "{html}");
+    assert!(!html.contains("4h 30m"), "{html}");
+    assert!(html.contains("↓ -2 vs prior 30d"), "{html}");
+    assert!(html.contains("↑ +21h 32m vs prior 30d"), "{html}");
+}
+
+#[test]
+fn a_report_links_each_count_and_names_a_deleted_monitor() {
+    let m = metrics();
+    let gone = m.top_monitors_by_downtime[1].target_ref;
+    let html = IncidentsReportPage::new(30, m, None).render().unwrap();
+    for query in [
+        "severity=major",
+        "state=triggered",
+        "cause=http_5xx",
+        &format!("monitor={gone}"),
+    ] {
+        assert!(
+            html.contains(&format!("/incidents?report=30&#38;{query}\"")),
+            "{query}: {html}"
+        );
+    }
     assert!(
-        html.contains("1 closed when their monitor or group was deleted"),
+        html.contains("1 closed by deleting a monitor or group"),
         "{html}"
     );
-    // A deleted monitor is still named, with nothing to link to.
     assert!(html.contains("old-worker (deleted)"), "{html}");
     assert_eq!(html.matches("href=\"/targets/").count(), 1, "{html}");
     // Shares the dashboard's range tabs, so labels are bare keys.
     assert!(html.contains("range-tabs__btn"), "{html}");
     assert!(html.contains(">7d</a>"), "{html}");
+}
+
+#[test]
+fn a_trend_draws_a_bar_per_busy_day_and_counts_the_peak() {
+    let html = IncidentsReportPage::new(30, metrics(), None)
+        .render()
+        .unwrap();
+    assert!(html.contains("opened per day"), "{html}");
+    assert_eq!(html.matches("report-trend__slot").count(), 3, "{html}");
+    assert_eq!(html.matches("report-trend__bar").count(), 2, "{html}");
+    assert_eq!(html.matches("report-trend__cap").count(), 1, "{html}");
+    assert!(html.contains("Dec 2: 0"), "{html}");
+}
+
+#[test]
+fn a_young_org_gets_no_comparison() {
+    let m = IncidentMetrics {
+        previous: None,
+        ..metrics()
+    };
+    let html = IncidentsReportPage::new(30, m, None).render().unwrap();
+    assert!(!html.contains("vs prior"), "{html}");
+}
+
+#[test]
+fn a_quiet_window_does_not_look_clear_while_an_incident_is_open() {
+    let quiet = || IncidentMetrics {
+        total: 0,
+        top_monitors_by_downtime: Vec::new(),
+        ..metrics()
+    };
+    let render = |last| {
+        IncidentsReportPage::new(30, quiet(), Some(last))
+            .render()
+            .unwrap()
+    };
+    let open = render(ops(IncidentState::Triggered));
+    assert!(open.contains("no new incidents"), "{open}");
+    assert!(open.contains("still open"), "{open}");
+    assert!(!open.contains("✓"), "{open}");
+
+    let closed = render(OpsIncident {
+        ended_at: Some(Utc::now()),
+        ..ops(IncidentState::Resolved)
+    });
+    assert!(closed.contains("✓"), "{closed}");
+    assert!(closed.contains("last one"), "{closed}");
+}
+
+#[test]
+fn a_group_member_row_sends_its_actions_to_the_group_incident() {
+    let group = Uuid::now_v7();
+    let mut member = ops(IncidentState::Triggered);
+    let row = |inc: &OpsIncident| {
+        let row = row_from(inc.clone(), None, AckList::default(), None, None, false);
+        page(vec![row]).render().unwrap()
+    };
+    let own = row(&member);
+    assert!(own.contains(r#"data-incident-action="acknowledge""#));
+    assert!(own.contains(r#"data-incident-action="resolve""#));
+
+    member.group.group_incident_id = Some(group);
+    let attached = row(&member);
+    assert!(!attached.contains("data-incident-action="), "{attached}");
+    assert!(
+        attached.contains(&format!("/incidents/{group}")),
+        "{attached}"
+    );
 }
 
 #[test]

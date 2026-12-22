@@ -139,14 +139,20 @@ Publishing a postmortem surfaces it on the public incident page: customers see t
 
 `/incidents/reports` is a metrics dashboard over a trailing window (7 / 30 / 90 days):
 
-- **MTTA** — mean time to acknowledge (`acknowledged_at − started_at`).
-- **MTTR** — mean time to resolve (`ended_at − started_at`).
-- Total incidents, counts by severity and by state, auto-resolved vs human-resolved, and the noisiest monitors.
+- **Incidents**: how many opened in the window.
+- **Downtime**: time down inside the window, summed across monitors and weighed as uptime weighs it: a partial outage counts for 30% of its length and degraded performance not at all. An outage that began before the window counts for the part inside it.
+- **Time to acknowledge**: the median of `acknowledged_at − started_at`, with the longest beside it and how many incidents were acknowledged at all. One nobody acknowledged is in no figure here, nor is one split off when its group was deleted.
+- **Time to resolve**: the median of `ended_at − started_at`, with the longest beside it. The median is shown rather than the mean because one long outage can move a mean by hours.
+- **Opened per day**, or per week in the 90-day window. Days are UTC and weeks start on Monday.
+- **Most downtime**: the ten monitors that were down the longest, with how many incidents each opened.
+- Counts by severity and by state, and how many closed themselves on recovery or were resolved by hand.
 - **By cause**: monitor incidents grouped by what their checks failed with: `dns`, `tls`, `timeout`, `connection_refused`, `http_5xx`, `http_4xx`, `content_mismatch` or `other`. The cause is read from the incident's stored error each time, so it needs no setup and no outside service. An incident counts by the error recorded when it opened, or when it worsened to `down` if it opened as `degraded` or `error` and later did. A group incident counts once, by the member that started first among those that reached `down`, or among all of them when none did; a member with no recorded error is passed over. Declared and alert incidents have no probe error, and a monitor incident may have none recorded; both are left out, so these counts can add up to less than the total.
 
-A group incident counts once: the member incidents attached to it are left out of MTTA, MTTR and the counts, and one that deleting its group closed counts toward neither MTTR nor the resolved totals.
+A group incident counts once: the member incidents attached to it are left out of both times and the counts, and one that deleting its group closed counts toward neither the time to resolve nor the resolved totals. Downtime and the incidents listed per monitor do take members in, since each monitor was down.
 
-The same numbers are available to automation through the MCP `get_incident_metrics` tool.
+Incidents and downtime are compared with the window of the same length just before, once your organization is old enough to have one. The total and the counts by cause, severity, state and monitor open the incidents behind them, in a list you can narrow further, and each longest time opens its incident. A window with no incidents and no downtime names the last incident instead, or one that is still open.
+
+The same numbers are available to automation through `GET /api/v1/incidents/metrics` and the MCP `get_incident_metrics` tool. Both also carry the means, as `mtta_secs` and `mttr_secs`, and the monitors with the most incidents.
 
 ## MCP tools
 

@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::domain::metrics::{DashboardSparkBucket, FleetRibbonBucket, PriorPeriodSummary};
 use crate::domain::uptime_pct_from_downtime;
 use crate::storage::{IncidentSpan, TimeRange, downtime_by_target, weighted_downtime_by_target};
-use crate::templates::format::fmt_ts;
+use crate::templates::format::{HumanDur, fmt_ts};
 
 use super::*;
 
@@ -245,6 +245,19 @@ pub(crate) fn count_delta(cur: u64, prior: u64, polarity: Polarity) -> KpiDelta 
         return flat_delta();
     }
     signed_delta(polarity, diff as f64, format!("{diff:+}"))
+}
+
+pub(crate) fn downtime_delta(cur_secs: u64, prior_secs: u64) -> KpiDelta {
+    let diff = cur_secs as i64 - prior_secs as i64;
+    if diff == 0 {
+        return flat_delta();
+    }
+    let sign = if diff > 0 { "+" } else { "-" };
+    signed_delta(
+        Polarity::LowerIsBetter,
+        diff as f64,
+        format!("{sign}{}", HumanDur(diff.abs())),
+    )
 }
 
 fn uptime_pct(s: &PriorPeriodSummary) -> Option<f64> {

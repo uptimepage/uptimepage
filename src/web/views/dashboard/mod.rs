@@ -37,8 +37,8 @@ mod rows;
 mod tests;
 
 pub(crate) use charts::{
-    Polarity, count_delta, pct_label, render_spark_path, render_spark_path_domain, ribbon_class,
-    uptime_pp_delta,
+    Polarity, count_delta, downtime_delta, pct_label, render_spark_path, render_spark_path_domain,
+    ribbon_class, uptime_pp_delta,
 };
 pub use rows::{
     DashboardActiveIncident, DashboardIncidentAck, DashboardIncidentUpdate, DashboardKpis,

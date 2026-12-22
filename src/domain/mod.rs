@@ -88,13 +88,14 @@ pub use incident::{
     Incident, IncidentAcknowledgement, IncidentAlertLink, IncidentAlertSourceRef,
     IncidentAlertState, IncidentEvent, IncidentEventKind, IncidentGroupLink, IncidentGroupRef,
     IncidentMetrics, IncidentNarrationUpdate, IncidentNotification, IncidentOrigin,
-    IncidentPostmortem, IncidentState, IncidentTransition, IncidentUrgency, IncidentVisibility,
-    MONITOR_DELETED_MESSAGE, MetricBucket, MonitorIncidentCount, NewIncidentNotification,
-    NewIncidentUpdate, NewManualIncident, NotificationOutcome, NotificationReason,
-    NotificationStatus, OpsIncident, PostmortemUpsert, TransitionError, coalesce_incidents,
-    confirmed_downtime_secs, elapsed_at, next_state, uptime_pct_from_downtime,
+    IncidentPostmortem, IncidentState, IncidentTransition, IncidentTrendBucket, IncidentUrgency,
+    IncidentVisibility, MONITOR_DELETED_MESSAGE, MetricBucket, MonitorIncidentCount,
+    NewIncidentNotification, NewIncidentUpdate, NewManualIncident, NotificationOutcome,
+    NotificationReason, NotificationStatus, OpsIncident, PostmortemUpsert, PreviousIncidentWindow,
+    TransitionError, TrendStep, coalesce_incidents, confirmed_downtime_secs, elapsed_at,
+    next_state, uptime_pct_from_downtime,
 };
-pub use incident_cause::CauseTally;
+pub use incident_cause::{CauseTally, IncidentCause};
 pub use linked_app::{ExternalId, Linked, LinkedAppAccount};
 pub use locale::Locale;
 pub use maintenance::{

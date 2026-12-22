@@ -72,6 +72,7 @@ mod incident_acknowledge_page_test;
 mod incident_briefs_pg_test;
 mod incident_monitor_history_test;
 mod incident_ops_test;
+mod incident_reports_test;
 mod incident_writer_pg_test;
 mod integration_test;
 mod invitation_browser_flows_test;

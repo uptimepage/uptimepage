@@ -5,28 +5,32 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use futures::TryStreamExt;
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
 
 use crate::domain::{
-    ActorType, CauseTally, IncidentAcknowledgement, IncidentEvent, IncidentEventKind,
-    IncidentMetrics, IncidentNotification, IncidentState, IncidentTransition, MetricBucket,
-    MonitorIncidentCount, NewIncidentNotification, NewManualIncident, NotificationOutcome,
-    NotificationReason, OpsIncident, OrgId, StatusPageId, UserId,
+    ActorType, CauseTally, IncidentAcknowledgement, IncidentCause, IncidentEvent,
+    IncidentEventKind, IncidentMetrics, IncidentNotification, IncidentState, IncidentTransition,
+    IncidentTrendBucket, MetricBucket, MonitorIncidentCount, NewIncidentNotification,
+    NewManualIncident, NotificationOutcome, NotificationReason, OpsIncident, OrgId,
+    PreviousIncidentWindow, StatusPageId, TrendStep, UserId,
 };
 use crate::error::Result;
+use crate::storage::TimeRange;
 use crate::storage::admin::NOT_HELD_PREDICATE;
 use crate::storage::group_incidents::{self, BelowRule, GroupChange, GroupLock, lock_group_of};
+use crate::storage::incidents::downtime_spans_with_deleted;
 use crate::storage::locks::{advisory_xact_lock, incident_lock_key};
 
 use super::{
     Acknowledged, Actor, ClaimedEscalation, ClosingNotice, DueClosingNotices, DueIncident,
     EPISODE_EVENT_KINDS, EmergencyAck, FanOut, FanOutKind, INCIDENT_DETAIL_ROW_CAP,
-    IncidentOpsFilter, IncidentOpsStore, IncidentStateCounts, LifecycleOutcome, OwedPage,
-    PendingNotification, QUEUED_TAKEOVER_SECS, UpdateText, may_page_predicate,
-    notify_needs_monitor, opening_update_message, pages_with_monitor, status_page_required,
+    IncidentOpsFilter, IncidentOpsStore, IncidentStateCounts, LifecycleOutcome, MonitorDowntime,
+    OwedPage, PendingNotification, QUEUED_TAKEOVER_SECS, UpdateText, may_page_predicate,
+    notify_needs_monitor, opening_update_message, pages_with_monitor, report_windows,
+    status_page_required,
 };
 
 mod fan_out;
@@ -145,18 +149,76 @@ fn like_contains(s: &str) -> String {
 const CLOSED_BY_DELETE: &str =
     "(closed_by_monitor_delete OR closed_by_group_delete OR closed_by_source_delete)";
 
-/// A group incident one of whose members' monitor name matches `param`, so a
-/// search finds the outage whose member rows the list leaves out.
-fn member_named(param: &str) -> String {
-    format!(
-        "EXISTS (SELECT 1 FROM incidents m WHERE m.org_id = incidents.org_id \
-         AND m.group_incident_id = incidents.id AND m.target_name ILIKE {param})"
-    )
-}
-
 /// An incident that counts as an outage of its own in the metrics: not a
 /// member of a group incident, and not one that waited below its group's rule.
 const OWN_OUTAGE: &str = "group_incident_id IS NULL AND group_waiting_since IS NULL";
+
+/// Every monitor and group incident of `$1` opened since `$2` with the probe
+/// error its cause is read from. A group incident stores no error of its own;
+/// the first-started of its members that reached `down` stands for it, or of
+/// all its members when none did, as a monitor's own incident keeps the error
+/// recorded when it reached `down`. An `error` member ranks with a degraded
+/// one: an error never escalates an incident either. A member with no recorded
+/// error is passed over.
+const CAUSE_ERRORS: &str = "SELECT i.id, CASE i.origin WHEN 'monitor' THEN i.error_sample ELSE ( \
+         SELECT m.error_sample FROM incidents m \
+         WHERE m.org_id = i.org_id AND m.group_incident_id = i.id \
+           AND m.error_sample IS NOT NULL \
+         ORDER BY (m.status_at_start = 'down') DESC, m.started_at, m.id \
+         LIMIT 1) END AS error \
+     FROM incidents i \
+     WHERE i.org_id = $1 AND i.started_at >= $2 AND i.group_incident_id IS NULL \
+       AND i.group_waiting_since IS NULL \
+       AND i.origin IN ('monitor', 'group')";
+
+/// Narrows a query already bound to its org.
+fn push_filter(q: &mut QueryBuilder<'_, Postgres>, filter: &IncidentOpsFilter) {
+    if let Some(state) = filter.state {
+        q.push(" AND state = ").push_bind(state.as_db_str());
+    }
+    if let Some(severity) = filter.severity {
+        q.push(" AND severity = ").push_bind(severity.as_db_str());
+    }
+    if let Some(assignee) = filter.assignee {
+        q.push(" AND assigned_to = ").push_bind(assignee.0);
+    }
+    if let Some(query) = filter.query.as_deref().filter(|s| !s.is_empty()) {
+        let like = like_contains(query);
+        for (open, column) in [
+            (" AND (", "title"),
+            (" OR ", "target_name"),
+            (" OR ", "group_name"),
+        ] {
+            q.push(open).push(column).push(" ILIKE ");
+            q.push_bind(like.clone());
+        }
+        // The list leaves out member rows, so a member's name finds its group.
+        q.push(
+            " OR EXISTS (SELECT 1 FROM incidents m WHERE m.org_id = incidents.org_id \
+             AND m.group_incident_id = incidents.id AND m.target_name ILIKE ",
+        )
+        .push_bind(like)
+        .push("))");
+    }
+    if filter.top_level {
+        q.push(" AND group_incident_id IS NULL");
+    }
+    if filter.own_outages {
+        q.push(" AND ").push(OWN_OUTAGE);
+    }
+    if let Some(source) = filter.alert_source {
+        q.push(" AND alert_source_ref = ").push_bind(source);
+    }
+    if let Some(monitor) = filter.monitor {
+        q.push(" AND target_ref = ").push_bind(monitor);
+    }
+    if let Some(since) = filter.since {
+        q.push(" AND started_at >= ").push_bind(since);
+    }
+    if let Some(ids) = &filter.ids {
+        q.push(" AND id = ANY(").push_bind(ids.clone()).push(")");
+    }
+}
 
 impl PgIncidentOpsStore {
     /// [`transition_tx`] in a transaction of its own.
@@ -261,39 +323,17 @@ impl IncidentOpsStore for PgIncidentOpsStore {
     }
 
     async fn list(&self, org: OrgId, filter: IncidentOpsFilter) -> Result<Vec<OpsIncident>> {
-        let cap = filter.limit.unwrap_or(100).clamp(1, 1000) as i64;
-        let off = filter.offset as i64;
-        let state = filter.state.map(|s| s.as_db_str());
-        let severity = filter.severity.map(|s| s.as_db_str());
-        let assignee = filter.assignee.map(|u| u.0);
-        let query = filter
-            .query
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(like_contains);
-        let sql = format!(
-            "SELECT {OPS_COLS} FROM incidents \
-             WHERE org_id = $1 AND ($2::text IS NULL OR state = $2) \
-                 AND ($3::text IS NULL OR severity = $3) \
-                 AND ($4::uuid IS NULL OR assigned_to = $4) \
-                 AND ($7::text IS NULL OR title ILIKE $7 OR target_name ILIKE $7 \
-                      OR group_name ILIKE $7 OR {named_7}) \
-                 AND (NOT $8 OR group_incident_id IS NULL) \
-                 AND ($9::uuid IS NULL OR alert_source_ref = $9) \
-             ORDER BY {} LIMIT $5 OFFSET $6",
-            filter.sort.order_sql(),
-            named_7 = member_named("$7"),
-        );
-        let rows: Vec<OpsIncidentRow> = sqlx::query_as(&sql)
-            .bind(org.0)
-            .bind(state)
-            .bind(severity)
-            .bind(assignee)
-            .bind(cap)
-            .bind(off)
-            .bind(query)
-            .bind(filter.top_level)
-            .bind(filter.alert_source)
+        let mut q = QueryBuilder::new(format!("SELECT {OPS_COLS} FROM incidents WHERE org_id = "));
+        q.push_bind(org.0);
+        push_filter(&mut q, &filter);
+        q.push(" ORDER BY ")
+            .push(filter.sort.order_sql())
+            .push(" LIMIT ")
+            .push_bind(filter.limit.unwrap_or(100).clamp(1, 1000) as i64)
+            .push(" OFFSET ")
+            .push_bind(filter.offset as i64);
+        let rows: Vec<OpsIncidentRow> = q
+            .build_query_as()
             .fetch_all(&self.pool)
             .await
             .map_err(|e| anyhow::anyhow!("list ops incidents: {e}"))?;
@@ -301,35 +341,14 @@ impl IncidentOpsStore for PgIncidentOpsStore {
     }
 
     async fn count(&self, org: OrgId, filter: &IncidentOpsFilter) -> Result<usize> {
-        let state = filter.state.map(|s| s.as_db_str());
-        let severity = filter.severity.map(|s| s.as_db_str());
-        let assignee = filter.assignee.map(|u| u.0);
-        let query = filter
-            .query
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(like_contains);
-        let n: i64 = sqlx::query_scalar(&format!(
-            "SELECT count(*) FROM incidents \
-             WHERE org_id = $1 AND ($2::text IS NULL OR state = $2) \
-                 AND ($3::text IS NULL OR severity = $3) \
-                 AND ($4::uuid IS NULL OR assigned_to = $4) \
-                 AND ($5::text IS NULL OR title ILIKE $5 OR target_name ILIKE $5 \
-                      OR group_name ILIKE $5 OR {named_5}) \
-                 AND (NOT $6 OR group_incident_id IS NULL) \
-                 AND ($7::uuid IS NULL OR alert_source_ref = $7)",
-            named_5 = member_named("$5"),
-        ))
-        .bind(org.0)
-        .bind(state)
-        .bind(severity)
-        .bind(assignee)
-        .bind(query)
-        .bind(filter.top_level)
-        .bind(filter.alert_source)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| anyhow::anyhow!("count ops incidents: {e}"))?;
+        let mut q = QueryBuilder::new("SELECT count(*) FROM incidents WHERE org_id = ");
+        q.push_bind(org.0);
+        push_filter(&mut q, filter);
+        let n: i64 = q
+            .build_query_scalar()
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| anyhow::anyhow!("count ops incidents: {e}"))?;
         Ok(n.max(0) as usize)
     }
 
@@ -338,33 +357,19 @@ impl IncidentOpsStore for PgIncidentOpsStore {
         org: OrgId,
         filter: &IncidentOpsFilter,
     ) -> Result<IncidentStateCounts> {
-        let severity = filter.severity.map(|s| s.as_db_str());
-        let assignee = filter.assignee.map(|u| u.0);
-        let query = filter
-            .query
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(like_contains);
-        let rows: Vec<(String, i64)> = sqlx::query_as(&format!(
-            "SELECT state, count(*) FROM incidents \
-             WHERE org_id = $1 AND ($2::text IS NULL OR severity = $2) \
-                 AND ($3::uuid IS NULL OR assigned_to = $3) \
-                 AND ($4::text IS NULL OR title ILIKE $4 OR target_name ILIKE $4 \
-                      OR group_name ILIKE $4 OR {named_4}) \
-                 AND (NOT $5 OR group_incident_id IS NULL) \
-                 AND ($6::uuid IS NULL OR alert_source_ref = $6) \
-             GROUP BY state",
-            named_4 = member_named("$4"),
-        ))
-        .bind(org.0)
-        .bind(severity)
-        .bind(assignee)
-        .bind(query)
-        .bind(filter.top_level)
-        .bind(filter.alert_source)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| anyhow::anyhow!("counts_by_state: {e}"))?;
+        let any_state = IncidentOpsFilter {
+            state: None,
+            ..filter.clone()
+        };
+        let mut q = QueryBuilder::new("SELECT state, count(*) FROM incidents WHERE org_id = ");
+        q.push_bind(org.0);
+        push_filter(&mut q, &any_state);
+        q.push(" GROUP BY state");
+        let rows: Vec<(String, i64)> = q
+            .build_query_as()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| anyhow::anyhow!("counts_by_state: {e}"))?;
         let mut c = IncidentStateCounts::default();
         for (state, n) in rows {
             let n = n.max(0) as usize;
@@ -378,13 +383,22 @@ impl IncidentOpsStore for PgIncidentOpsStore {
     }
 
     async fn metrics(&self, org: OrgId, window_days: u32) -> Result<IncidentMetrics> {
-        let since = Utc::now() - chrono::Duration::days(window_days.clamp(1, 365) as i64);
+        let now = Utc::now();
+        let (previous, current) = report_windows(now, window_days);
+        let since = current.from;
 
         #[derive(sqlx::FromRow)]
         struct Scalars {
             total: i64,
+            acknowledged: i64,
             mtta: Option<f64>,
+            mtta_median: Option<f64>,
+            mtta_max: Option<f64>,
+            mtta_max_id: Option<Uuid>,
             mttr: Option<f64>,
+            mttr_median: Option<f64>,
+            mttr_max: Option<f64>,
+            mttr_max_id: Option<Uuid>,
             auto_resolved: i64,
             human_resolved: i64,
             closed_with_monitor: i64,
@@ -395,18 +409,31 @@ impl IncidentOpsStore for PgIncidentOpsStore {
         // outage.
         let s: Scalars = sqlx::query_as(&format!(
             "SELECT count(*) AS total, \
-                 (avg(extract(epoch FROM (acknowledged_at - started_at))) \
-                     FILTER (WHERE acknowledged_at IS NOT NULL AND detached_at IS NULL))::float8 AS mtta, \
-                 (avg(extract(epoch FROM (ended_at - started_at))) \
-                     FILTER (WHERE ended_at IS NOT NULL AND NOT {deleted} \
-                         AND detached_at IS NULL))::float8 AS mttr, \
+                 count(ack_secs) AS acknowledged, \
+                 avg(ack_secs) AS mtta, \
+                 percentile_cont(0.5) WITHIN GROUP (ORDER BY ack_secs) AS mtta_median, \
+                 max(ack_secs) AS mtta_max, \
+                 (array_agg(id ORDER BY ack_secs DESC, id) \
+                     FILTER (WHERE ack_secs IS NOT NULL))[1] AS mtta_max_id, \
+                 avg(resolve_secs) AS mttr, \
+                 percentile_cont(0.5) WITHIN GROUP (ORDER BY resolve_secs) AS mttr_median, \
+                 max(resolve_secs) AS mttr_max, \
+                 (array_agg(id ORDER BY resolve_secs DESC, id) \
+                     FILTER (WHERE resolve_secs IS NOT NULL))[1] AS mttr_max_id, \
                  count(*) FILTER (WHERE state = 'resolved' AND resolved_by IS NULL \
                      AND NOT {deleted}) AS auto_resolved, \
                  count(*) FILTER (WHERE state = 'resolved' AND resolved_by IS NOT NULL \
                      AND NOT {deleted}) AS human_resolved, \
                  count(*) FILTER (WHERE {deleted}) AS closed_with_monitor \
-             FROM incidents \
-             WHERE org_id = $1 AND started_at >= $2 AND {OWN_OUTAGE}",
+             FROM (SELECT *, \
+                     CASE WHEN detached_at IS NULL THEN \
+                         extract(epoch FROM (acknowledged_at - started_at))::float8 \
+                     END AS ack_secs, \
+                     CASE WHEN detached_at IS NULL AND NOT {deleted} THEN \
+                         extract(epoch FROM (ended_at - started_at))::float8 \
+                     END AS resolve_secs \
+                 FROM incidents \
+                 WHERE org_id = $1 AND started_at >= $2 AND {OWN_OUTAGE}) i",
             deleted = CLOSED_BY_DELETE,
         ))
         .bind(org.0)
@@ -442,32 +469,18 @@ impl IncidentOpsStore for PgIncidentOpsStore {
              GROUP BY state"
         ))
         .await?;
-        // A group incident stores no error of its own; the first-started of
-        // its members that reached `down` stands for it, or of all its members
-        // when none did, as a monitor's own incident keeps the error recorded
-        // when it reached `down`. An `error` member ranks with a degraded one:
-        // an error never escalates an incident either. A member with no
-        // recorded error is passed over. Rows are added up as they stream in,
-        // so the app never buffers every distinct error.
+        // Added up as they stream in, so the app never buffers every distinct
+        // error.
         let by_cause = {
             let mut causes = CauseTally::default();
-            let mut rows = sqlx::query_as::<_, (String, i64)>(
-                "SELECT error, count(*) FROM ( \
-                     SELECT CASE i.origin WHEN 'monitor' THEN i.error_sample ELSE ( \
-                         SELECT m.error_sample FROM incidents m \
-                         WHERE m.org_id = i.org_id AND m.group_incident_id = i.id \
-                           AND m.error_sample IS NOT NULL \
-                         ORDER BY (m.status_at_start = 'down') DESC, m.started_at, m.id \
-                         LIMIT 1) END AS error \
-                     FROM incidents i \
-                     WHERE i.org_id = $1 AND i.started_at >= $2 AND i.group_incident_id IS NULL \
-                       AND i.group_waiting_since IS NULL \
-                       AND i.origin IN ('monitor', 'group') \
-                 ) causes WHERE error IS NOT NULL GROUP BY error",
-            )
-            .bind(org.0)
-            .bind(since)
-            .fetch(&self.pool);
+            let sql = format!(
+                "SELECT error, count(*) FROM ({CAUSE_ERRORS}) causes \
+                 WHERE error IS NOT NULL GROUP BY error"
+            );
+            let mut rows = sqlx::query_as::<_, (String, i64)>(&sql)
+                .bind(org.0)
+                .bind(since)
+                .fetch(&self.pool);
             while let Some((error, count)) = rows
                 .try_next()
                 .await
@@ -478,40 +491,120 @@ impl IncidentOpsStore for PgIncidentOpsStore {
             causes.into_buckets()
         };
 
+        let step = TrendStep::for_window(window_days);
+        let opened: Vec<(NaiveDate, i64)> = sqlx::query_as(&format!(
+            "SELECT date_trunc($3, started_at AT TIME ZONE 'UTC')::date, count(*) FROM incidents \
+             WHERE org_id = $1 AND started_at >= $2 AND {OWN_OUTAGE} GROUP BY 1"
+        ))
+        .bind(org.0)
+        .bind(since)
+        .bind(step.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| anyhow::anyhow!("incident metrics trend: {e}"))?;
+        let opened = opened
+            .into_iter()
+            .map(|(start, count)| (start, count.max(0) as u64))
+            .collect();
+
+        let (existed, previous_total): (Option<bool>, i64) = sqlx::query_as(&format!(
+            "SELECT (SELECT created_at <= $2 FROM organizations WHERE id = $1), count(*) \
+             FROM incidents \
+             WHERE org_id = $1 AND started_at >= $2 AND started_at < $3 AND {OWN_OUTAGE}"
+        ))
+        .bind(org.0)
+        .bind(previous.from)
+        .bind(previous.to)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| anyhow::anyhow!("incident metrics previous window: {e}"))?;
+
+        let both = TimeRange {
+            from: previous.from,
+            to: current.to,
+        };
+        let spans = downtime_spans_with_deleted(&self.pool, org, both).await?;
+        let downtime = MonitorDowntime::over(&spans, current);
+
         // Grouped by the monitor's kept id, so two deleted monitors that shared
         // a name stay two rows.
-        let top: Vec<(Option<Uuid>, String, i64)> = sqlx::query_as(
-            "SELECT target_id, target_name, count(*) FROM incidents \
-             WHERE org_id = $1 AND started_at >= $2 AND target_ref IS NOT NULL \
-             GROUP BY target_ref, target_id, target_name \
-             ORDER BY count DESC, target_name, target_ref LIMIT 10",
+        let monitors: Vec<(Option<Uuid>, Uuid, String, i64)> = sqlx::query_as(
+            "SELECT target_id, target_ref, target_name, count(*) FILTER (WHERE started_at >= $2) \
+             FROM incidents \
+             WHERE org_id = $1 AND target_ref IS NOT NULL \
+                 AND (started_at >= $2 OR ended_at IS NULL OR ended_at >= $2) \
+             GROUP BY target_ref, target_id, target_name",
         )
         .bind(org.0)
         .bind(since)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| anyhow::anyhow!("incident metrics top monitors: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("incident metrics monitors: {e}"))?;
+        let monitors: Vec<MonitorIncidentCount> = monitors
+            .into_iter()
+            .map(
+                |(target_id, target_ref, name, count)| MonitorIncidentCount {
+                    target_id,
+                    target_ref,
+                    name,
+                    count: count.max(0) as u64,
+                    downtime_secs: downtime.of(target_ref),
+                },
+            )
+            .collect();
 
         Ok(IncidentMetrics {
             window_days,
             total: s.total.max(0) as u64,
             mtta_secs: s.mtta,
+            mtta_median_secs: s.mtta_median,
+            mtta_max_secs: s.mtta_max,
+            mtta_max_incident_id: s.mtta_max_id,
+            acknowledged: s.acknowledged.max(0) as u64,
             mttr_secs: s.mttr,
+            mttr_median_secs: s.mttr_median,
+            mttr_max_secs: s.mttr_max,
+            mttr_max_incident_id: s.mttr_max_id,
+            downtime_secs: downtime.total(),
+            previous: (existed == Some(true)).then(|| PreviousIncidentWindow {
+                total: previous_total.max(0) as u64,
+                downtime_secs: MonitorDowntime::over(&spans, previous).total(),
+            }),
+            trend_step: step,
+            trend: IncidentTrendBucket::series(step, since, now, &opened),
             by_severity,
             by_state,
             by_cause,
             auto_resolved: s.auto_resolved.max(0) as u64,
             human_resolved: s.human_resolved.max(0) as u64,
             closed_with_monitor: s.closed_with_monitor.max(0) as u64,
-            top_monitors: top
-                .into_iter()
-                .map(|(target_id, name, count)| MonitorIncidentCount {
-                    target_id,
-                    name,
-                    count: count.max(0) as u64,
-                })
-                .collect(),
+            top_monitors: MonitorIncidentCount::noisiest(&monitors),
+            top_monitors_by_downtime: MonitorIncidentCount::longest_down(&monitors),
         })
+    }
+
+    async fn ids_by_cause(
+        &self,
+        org: OrgId,
+        since: DateTime<Utc>,
+        cause: IncidentCause,
+    ) -> Result<Vec<Uuid>> {
+        let sql = format!("SELECT id, error FROM ({CAUSE_ERRORS}) causes WHERE error IS NOT NULL");
+        let mut rows = sqlx::query_as::<_, (Uuid, String)>(&sql)
+            .bind(org.0)
+            .bind(since)
+            .fetch(&self.pool);
+        let mut ids = Vec::new();
+        while let Some((id, error)) = rows
+            .try_next()
+            .await
+            .map_err(|e| anyhow::anyhow!("incidents by cause: {e}"))?
+        {
+            if IncidentCause::of(&error) == cause {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
     }
 
     async fn declare(

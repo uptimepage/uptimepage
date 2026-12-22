@@ -116,6 +116,15 @@ fn group_label(inc: &crate::domain::OpsIncident) -> Option<String> {
     })
 }
 
+/// The monitor, group or alert source it is about, as last named before a
+/// delete.
+fn subject(inc: &crate::domain::OpsIncident) -> Option<String> {
+    inc.target_name
+        .clone()
+        .or_else(|| group_label(inc))
+        .or_else(|| inc.alert.source_name())
+}
+
 /// Title, else the monitor it is about.
 fn incident_label(title: Option<String>, monitor_name: Option<String>) -> String {
     title

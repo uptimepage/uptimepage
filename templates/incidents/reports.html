@@ -1,5 +1,27 @@
 {% extends "base.html" %}
 {% block title %}Incident reports · Uptimepage{% endblock %}
+
+{% macro breakdown(title, buckets) %}
+<section class="sticker-card p-5">
+  <h2 class="panel-label">{{ title }}</h2>
+  {% if buckets.is_empty() %}
+  <p class="mt-2 font-mono text-xs text-quiet"># nothing recorded in this window</p>
+  {% else %}
+  <ul class="mt-2 text-sm">
+    {% for b in buckets %}
+    <li>
+      <a href="{{ b.href }}" class="report-row">
+        <span class="dashboard-chip">{{ b.label }}</span>
+        <span class="report-row__count">{{ b.count }}</span>
+      </a>
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  {{ caller() }}
+</section>
+{% endmacro %}
+
 {% block content %}
 <section class="space-y-5">
   <header class="flex flex-wrap items-end justify-between gap-3">
@@ -18,113 +40,96 @@
     </div>
   </header>
 
+  {% if quiet %}
+  <section class="sticker-card p-6">
+    <p class="font-mono text-sm text-body">{% if !still_open() %}<span class="text-state-ok" aria-hidden="true">✓</span> {% endif %}no {% if still_open() %}new {% endif %}incidents in the last {{ window_days }} days</p>
+    <p class="mt-2 font-mono text-xs text-quiet">
+      {% if let Some(i) = last_incident %}
+      # {% if i.open %}still open{% else %}last one{% endif %}: <a href="{{ i.href }}" class="text-muted underline hover:text-body">{{ i.label }}</a>,
+      {% if i.open %}since {% endif %}<time datetime="{{ i.started_at|iso_ts }}" data-tz="date">{{ i.started_at|human_ts }}</time>{% if let Some(lasted) = i.lasted %}, lasted {{ lasted }}{% endif %}
+      {% else %}
+      # none before that either
+      {% endif %}
+    </p>
+  </section>
+  {% else %}
   <section class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+    {% for k in kpis %}
     <article class="sticker-card dashboard-kpi-card corner-frame">
-      <p class="dashboard-kpi-card__label">Incidents</p>
+      <p class="dashboard-kpi-card__label">{{ k.label }}</p>
       <div class="dashboard-kpi-card__row">
-        <p class="dashboard-kpi-card__value{% if total == 0 %} dashboard-kpi-card__value--quiet{% endif %}">{{ total }}</p>
+        <p class="dashboard-kpi-card__value{% if k.quiet %} dashboard-kpi-card__value--quiet{% endif %}">{% if let Some(href) = k.href %}<a href="{{ href }}" class="hover:underline">{{ k.value }}</a>{% else %}{{ k.value }}{% endif %}</p>
       </div>
-      <p class="dashboard-kpi-card__hint">opened in this window</p>
+      {% if let Some(delta) = k.delta %}
+      <p class="dashboard-kpi-card__delta">
+        <span class="{{ delta.class }}">{{ delta.arrow }} {{ delta.body }} vs prior {{ window_days }}d</span>
+      </p>
+      {% endif %}
+      <p class="dashboard-kpi-card__hint">{% if let Some(l) = k.longest %}median, <a href="{{ l.href }}" class="underline decoration-dotted underline-offset-2 hover:text-body">longest {{ l.span }}</a>{% endif %}{{ k.hint }}</p>
     </article>
-    <article class="sticker-card dashboard-kpi-card corner-frame">
-      <p class="dashboard-kpi-card__label">MTTA</p>
-      <div class="dashboard-kpi-card__row">
-        {% match mtta %}{% when Some with (v) %}
-        <p class="dashboard-kpi-card__value">{{ v }}</p>
-        {% when None %}
-        <p class="dashboard-kpi-card__value dashboard-kpi-card__value--quiet">no data</p>
-        {% endmatch %}
-      </div>
-      <p class="dashboard-kpi-card__hint">mean time to acknowledge</p>
-    </article>
-    <article class="sticker-card dashboard-kpi-card corner-frame">
-      <p class="dashboard-kpi-card__label">MTTR</p>
-      <div class="dashboard-kpi-card__row">
-        {% match mttr %}{% when Some with (v) %}
-        <p class="dashboard-kpi-card__value">{{ v }}</p>
-        {% when None %}
-        <p class="dashboard-kpi-card__value dashboard-kpi-card__value--quiet">no data</p>
-        {% endmatch %}
-      </div>
-      <p class="dashboard-kpi-card__hint">mean time to resolve</p>
-    </article>
-    <article class="sticker-card dashboard-kpi-card corner-frame">
-      <p class="dashboard-kpi-card__label">Resolved by hand</p>
-      <div class="dashboard-kpi-card__row">
-        <p class="dashboard-kpi-card__value{% if human_resolved == 0 %} dashboard-kpi-card__value--quiet{% endif %}">{{ human_resolved }}</p>
-      </div>
-      <p class="dashboard-kpi-card__hint">{{ auto_resolved }} closed themselves when the monitor recovered{% if closed_with_monitor > 0 %}; {{ closed_with_monitor }} closed when their monitor or group was deleted{% endif %}</p>
-    </article>
+    {% endfor %}
   </section>
 
-  <div class="grid gap-4 lg:grid-cols-2">
-    <section class="sticker-card p-5">
-      <h2 class="panel-label">by severity</h2>
-      {% if by_severity.is_empty() %}
-      <p class="mt-2 font-mono text-xs text-quiet"># no incidents in this window</p>
+  {% if let Some(t) = trend %}
+  <section class="sticker-card p-5">
+    <h2 class="panel-label" id="report-trend">opened per {{ t.step }}</h2>
+    <ol class="report-trend" aria-labelledby="report-trend">
+      {% for b in t.bars %}
+      <li class="report-trend__slot">
+        {% if b.count > 0 %}<span class="report-trend__bar" style="--share: {{ b.share }}">{% if b.peak %}<span class="report-trend__cap" aria-hidden="true">{{ b.count }}</span>{% endif %}</span>{% endif %}
+        <span class="report-trend__tip">{{ b.label }}: {{ b.count }}</span>
+      </li>
+      {% endfor %}
+    </ol>
+    <div class="mt-1.5 flex justify-between font-mono text-xs text-quiet" aria-hidden="true">
+      <span>{{ t.first }}</span><span>{{ t.last }}</span>
+    </div>
+  </section>
+  {% endif %}
+
+  <div class="grid gap-4 lg:grid-cols-3">
+    <section class="sticker-card p-5 lg:col-span-3">
+      <h2 class="panel-label">most downtime</h2>
+      {% if worst_monitors.is_empty() %}
+      <p class="mt-2 font-mono text-xs text-quiet"># no monitor was down in this window</p>
       {% else %}
-      <ul class="mt-2 space-y-1 text-sm">
-        {% for b in by_severity %}
-        <li class="flex items-center justify-between gap-2">
-          <span class="status-badge status-badge--{{ b.label }}">{{ b.label }}</span>
-          <span class="tabular-nums">{{ b.count }}</span>
-        </li>
-        {% endfor %}
-      </ul>
+      <table class="mt-2 w-full text-sm">
+        <thead class="table-head">
+          <tr>
+            <th scope="col" class="py-1.5">Monitor</th>
+            <th scope="col" class="py-1.5 pl-3 text-right">Incidents</th>
+            <th scope="col" class="py-1.5 pl-3 text-right">Downtime</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for m in worst_monitors %}
+          <tr class="border-t border-[color:var(--theme-line)]">
+            <td class="w-full max-w-0 truncate py-1.5" title="{{ m.name }}">
+              {% if let Some(id) = m.id %}
+              <a href="/targets/{{ id }}" class="hover:underline">{{ m.name }}</a>
+              {% else %}
+              <span class="text-quiet">{{ m.name }} (deleted)</span>
+              {% endif %}
+            </td>
+            <td class="py-1.5 pl-3 text-right tabular-nums">
+              {% if m.count > 0 %}<a href="{{ m.incidents_href }}" class="underline decoration-dotted underline-offset-2 hover:text-body">{{ m.count }}</a>{% else %}<span class="text-quiet" title="Opened before this window">0</span>{% endif %}
+            </td>
+            <td class="whitespace-nowrap py-1.5 pl-3 text-right tabular-nums">{{ m.downtime }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
       {% endif %}
     </section>
 
-    <section class="sticker-card p-5">
-      <h2 class="panel-label">by state</h2>
-      {% if by_state.is_empty() %}
-      <p class="mt-2 font-mono text-xs text-quiet"># no incidents in this window</p>
-      {% else %}
-      <ul class="mt-2 space-y-1 text-sm">
-        {% for b in by_state %}
-        <li class="flex items-center justify-between gap-2">
-          <span class="dashboard-chip">{{ b.label }}</span>
-          <span class="tabular-nums">{{ b.count }}</span>
-        </li>
-        {% endfor %}
-      </ul>
-      {% endif %}
-    </section>
-
-    <section class="sticker-card p-5">
-      <h2 class="panel-label">by cause</h2>
-      {% if by_cause.is_empty() %}
-      <p class="mt-2 font-mono text-xs text-quiet"># no failure causes recorded in this window</p>
-      {% else %}
-      <ul class="mt-2 space-y-1 text-sm">
-        {% for b in by_cause %}
-        <li class="flex items-center justify-between gap-2">
-          <span class="dashboard-chip">{{ b.label }}</span>
-          <span class="tabular-nums">{{ b.count }}</span>
-        </li>
-        {% endfor %}
-      </ul>
-      {% endif %}
-    </section>
-
-    <section class="sticker-card p-5">
-      <h2 class="panel-label">noisiest monitors</h2>
-      {% if top_monitors.is_empty() %}
-      <p class="mt-2 font-mono text-xs text-quiet"># no incidents in this window</p>
-      {% else %}
-      <ul class="mt-2 space-y-1 text-sm">
-        {% for m in top_monitors %}
-        <li class="flex items-center justify-between gap-2">
-          {% if let Some(id) = m.id %}
-          <a href="/targets/{{ id }}" class="truncate hover:underline">{{ m.name }}</a>
-          {% else %}
-          <span class="truncate text-quiet">{{ m.name }} (deleted)</span>
-          {% endif %}
-          <span class="tabular-nums">{{ m.count }}</span>
-        </li>
-        {% endfor %}
-      </ul>
-      {% endif %}
-    </section>
+    {% call breakdown("by cause", by_cause) %}{% endcall %}
+    {% call breakdown("by severity", by_severity) %}{% endcall %}
+    {% call breakdown("by state", by_state) %}
+    {% if auto_resolved + human_resolved + closed_with_monitor > 0 %}
+    <p class="mt-3 text-xs text-quiet">{{ auto_resolved }} closed themselves on recovery, {{ human_resolved }} resolved by hand{% if closed_with_monitor > 0 %}, {{ closed_with_monitor }} closed by deleting a monitor or group{% endif %}</p>
+    {% endif %}
+    {% endcall %}
   </div>
+  {% endif %}
 </section>
 {% endblock %}

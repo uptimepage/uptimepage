@@ -19,13 +19,15 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::domain::{
-    ActorType, ExternalId, GeneratedUpdate, IncidentAcknowledgement, IncidentEvent,
+    ActorType, ExternalId, GeneratedUpdate, IncidentAcknowledgement, IncidentCause, IncidentEvent,
     IncidentEventKind, IncidentMetrics, IncidentNotification, IncidentSeverity, IncidentState,
     LinkedApp, NewIncidentNotification, NewManualIncident, NotificationOutcome, NotificationReason,
     OpsIncident, OrgId, StatusPageId, TransitionError, UserId,
 };
 use crate::error::Result;
+use crate::storage::TimeRange;
 pub use crate::storage::group_incidents::{Attach, BelowRule, GroupChange};
+use crate::storage::incidents::{IncidentSpan, weighted_downtime_by_target};
 
 mod memory;
 mod pg;
@@ -163,6 +165,13 @@ pub struct IncidentOpsFilter {
     pub top_level: bool,
     /// Only incidents this alert source opened, including after its delete.
     pub alert_source: Option<Uuid>,
+    /// Only this monitor's incidents, including after its delete.
+    pub monitor: Option<Uuid>,
+    /// Only incidents opened at or after this.
+    pub since: Option<DateTime<Utc>>,
+    /// Only what [`IncidentOpsStore::metrics`] counts in its totals.
+    pub own_outages: bool,
+    pub ids: Option<Vec<Uuid>>,
     pub sort: IncidentSort,
     pub limit: Option<usize>,
     pub offset: usize,
@@ -193,6 +202,37 @@ impl IncidentSort {
                  started_at DESC"
             }
         }
+    }
+}
+
+/// The window a report on the last `days` covers, after the equal one before it.
+fn report_windows(now: DateTime<Utc>, days: u32) -> (TimeRange, TimeRange) {
+    let length = chrono::Duration::days(days.clamp(1, 365).into());
+    let current = TimeRange {
+        from: now - length,
+        to: now,
+    };
+    let previous = TimeRange {
+        from: current.from - length,
+        to: current.from,
+    };
+    (previous, current)
+}
+
+/// Seconds of weighted downtime per monitor in one window.
+struct MonitorDowntime(HashMap<Uuid, i64>);
+
+impl MonitorDowntime {
+    fn over(spans: &[IncidentSpan], window: TimeRange) -> Self {
+        Self(weighted_downtime_by_target(spans, window))
+    }
+
+    fn of(&self, monitor: Uuid) -> u64 {
+        self.0.get(&monitor).map_or(0, |secs| secs.unsigned_abs())
+    }
+
+    fn total(&self) -> u64 {
+        self.0.values().map(|secs| secs.unsigned_abs()).sum()
     }
 }
 
@@ -537,6 +577,14 @@ pub trait IncidentOpsStore: Send + Sync {
     /// Aggregate incident reporting (MTTA/MTTR, counts, noisiest monitors) over
     /// a trailing window of `window_days`, scoped to `org`.
     async fn metrics(&self, org: OrgId, window_days: u32) -> Result<IncidentMetrics>;
+    /// The incidents opened at or after `since` that [`Self::metrics`] counts
+    /// under `cause`.
+    async fn ids_by_cause(
+        &self,
+        org: OrgId,
+        since: DateTime<Utc>,
+        cause: IncidentCause,
+    ) -> Result<Vec<Uuid>>;
     async fn declare(
         &self,
         org: OrgId,

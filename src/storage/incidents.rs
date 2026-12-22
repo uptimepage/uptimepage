@@ -677,43 +677,64 @@ impl IncidentNarrationStore for PgIncidentNarrationStore {
         range: TimeRange,
         targets: Option<&[Uuid]>,
     ) -> Result<Vec<IncidentSpan>> {
-        let rows: Vec<IncidentSpanRow> = sqlx::query_as(
-            r#"SELECT target_id, started_at, COALESCE(ended_at, recovering_since) AS ended_at,
-                      origin, severity, status_at_start, regions_up, recovered_from, recovered_until,
-                      paused_from, paused_until, paused_since
-               FROM incidents
-               WHERE org_id = $1 AND target_id IS NOT NULL AND started_at < $3
-                 AND (ended_at IS NULL OR ended_at >= $2)
-                 AND counts_as_downtime
-                 AND ($4::uuid[] IS NULL OR target_id = ANY($4))
-               ORDER BY started_at"#,
-        )
-        .bind(org.0)
-        .bind(range.from)
-        .bind(range.to)
-        .bind(targets)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| anyhow::anyhow!("downtime_spans: {e}"))?;
-        Ok(rows
-            .into_iter()
-            .flat_map(|r| {
-                let span = IncidentSpan {
-                    target_id: r.target_id,
-                    started_at: r.started_at,
-                    ended_at: r.ended_at,
-                    origin: r.origin,
-                    severity: IncidentSeverity::from_db_str(&r.severity),
-                    status_at_start: r.status_at_start,
-                    regions_up: r.regions_up.unwrap_or_default(),
-                };
-                span.split(
-                    &Recovered::paired(r.recovered_from, r.recovered_until),
-                    &Paused::stored(r.paused_from, r.paused_until, r.paused_since),
-                )
-            })
-            .collect())
+        spans_keyed_by(&self.pool, "target_id", org, range, targets).await
     }
+}
+
+/// [`IncidentNarrationStore::downtime_spans`] with deleted monitors in it, each
+/// under the id it had.
+pub(super) async fn downtime_spans_with_deleted(
+    pool: &PgPool,
+    org: OrgId,
+    range: TimeRange,
+) -> Result<Vec<IncidentSpan>> {
+    spans_keyed_by(pool, "target_ref", org, range, None).await
+}
+
+async fn spans_keyed_by(
+    pool: &PgPool,
+    monitor: &'static str,
+    org: OrgId,
+    range: TimeRange,
+    targets: Option<&[Uuid]>,
+) -> Result<Vec<IncidentSpan>> {
+    let rows: Vec<IncidentSpanRow> = sqlx::query_as(&format!(
+        r#"SELECT {monitor} AS target_id, started_at,
+                  COALESCE(ended_at, recovering_since) AS ended_at,
+                  origin, severity, status_at_start, regions_up, recovered_from, recovered_until,
+                  paused_from, paused_until, paused_since
+           FROM incidents
+           WHERE org_id = $1 AND {monitor} IS NOT NULL AND started_at < $3
+             AND (ended_at IS NULL OR ended_at >= $2)
+             AND counts_as_downtime
+             AND ($4::uuid[] IS NULL OR {monitor} = ANY($4))
+           ORDER BY started_at"#,
+    ))
+    .bind(org.0)
+    .bind(range.from)
+    .bind(range.to)
+    .bind(targets)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| anyhow::anyhow!("downtime_spans: {e}"))?;
+    Ok(rows
+        .into_iter()
+        .flat_map(|r| {
+            let span = IncidentSpan {
+                target_id: r.target_id,
+                started_at: r.started_at,
+                ended_at: r.ended_at,
+                origin: r.origin,
+                severity: IncidentSeverity::from_db_str(&r.severity),
+                status_at_start: r.status_at_start,
+                regions_up: r.regions_up.unwrap_or_default(),
+            };
+            span.split(
+                &Recovered::paired(r.recovered_from, r.recovered_until),
+                &Paused::stored(r.paused_from, r.paused_until, r.paused_since),
+            )
+        })
+        .collect())
 }
 
 #[derive(sqlx::FromRow)]

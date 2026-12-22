@@ -38,7 +38,7 @@ use crate::mcp::schema::{
     MonitorList, MonitorListItem, NoisyMonitor, OrgHealth, OrgUsage, PagePasswordUse,
     PageViewerItem, PageViewerList, PausedStretch, Quota, RecoveredStretch, RegionList,
     StatusPageComponent as McpComponent, StatusPageDetail, StatusPageList, StatusPageSection,
-    StatusPageSummary, TagItem, TagList, VariableList, VariableSummary, WorstMonitor,
+    StatusPageSummary, TagItem, TagList, TrendCount, VariableList, VariableSummary, WorstMonitor,
 };
 
 use super::McpServer;
@@ -1198,10 +1198,11 @@ impl McpServer {
         )))
     }
 
-    /// Incident reporting over a trailing window: MTTA/MTTR, counts by
-    /// severity/state/cause, auto-vs-human resolution, and the noisiest monitors.
+    /// Incident reporting over a trailing window: MTTA/MTTR, downtime, trend,
+    /// counts by severity/state/cause, auto-vs-human resolution, and the worst
+    /// monitors.
     #[tool(
-        description = "Incident metrics over a trailing window (default 30 days): MTTA/MTTR in seconds, total incidents, counts by severity, state and failure cause, auto- vs human-resolved, and the noisiest monitors. Read-only.",
+        description = "Incident metrics over a trailing window (default 30 days): time to acknowledge and to resolve in seconds (median, mean and longest), total incidents and downtime with the previous window's to compare, incidents opened per day or week, counts by severity, state and failure cause, auto- vs human-resolved, and the monitors with the most incidents and with the most downtime. Quote the medians: one long outage pulls the means up. Read-only.",
         title = "Incident metrics",
         annotations(read_only_hint = true)
     )]
@@ -1228,27 +1229,49 @@ impl McpServer {
                 })
                 .collect()
         };
+        let monitors = |v: Vec<crate::domain::MonitorIncidentCount>| {
+            v.into_iter()
+                .map(|t| NoisyMonitor {
+                    monitor_id: t.target_id.map(|id| id.to_string()).unwrap_or_default(),
+                    monitor_name: sanitize_data(&t.name),
+                    monitor_deleted: t.monitor_deleted(),
+                    count: t.count,
+                    downtime_secs: t.downtime_secs,
+                })
+                .collect()
+        };
         Ok(Json(IncidentMetricsResult {
             window_days: m.window_days,
             total: m.total,
+            previous_total: m.previous.as_ref().map(|p| p.total),
             mtta_secs: m.mtta_secs,
+            mtta_median_secs: m.mtta_median_secs,
+            mtta_max_secs: m.mtta_max_secs,
+            mtta_max_incident_id: m.mtta_max_incident_id.map(|id| id.to_string()),
+            acknowledged: m.acknowledged,
             mttr_secs: m.mttr_secs,
+            mttr_median_secs: m.mttr_median_secs,
+            mttr_max_secs: m.mttr_max_secs,
+            mttr_max_incident_id: m.mttr_max_incident_id.map(|id| id.to_string()),
+            downtime_secs: m.downtime_secs,
+            previous_downtime_secs: m.previous.map(|p| p.downtime_secs),
+            trend_step: m.trend_step.as_str(),
+            trend: m
+                .trend
+                .into_iter()
+                .map(|b| TrendCount {
+                    start: b.start.to_string(),
+                    count: b.count,
+                })
+                .collect(),
             by_severity: buckets(m.by_severity),
             by_state: buckets(m.by_state),
             by_cause: buckets(m.by_cause),
             auto_resolved: m.auto_resolved,
             human_resolved: m.human_resolved,
             closed_with_monitor: m.closed_with_monitor,
-            top_monitors: m
-                .top_monitors
-                .into_iter()
-                .map(|t| NoisyMonitor {
-                    monitor_id: t.target_id.map(|id| id.to_string()).unwrap_or_default(),
-                    monitor_name: sanitize_data(&t.name),
-                    monitor_deleted: t.monitor_deleted(),
-                    count: t.count,
-                })
-                .collect(),
+            top_monitors: monitors(m.top_monitors),
+            top_monitors_by_downtime: monitors(m.top_monitors_by_downtime),
         }))
     }
 

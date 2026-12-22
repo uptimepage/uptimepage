@@ -1138,6 +1138,16 @@ pub struct NoisyMonitor {
     pub monitor_name: String,
     pub monitor_deleted: bool,
     pub count: u64,
+    /// Downtime inside the window, weighed as uptime weighs it.
+    pub downtime_secs: u64,
+}
+
+/// Incidents opened in one bucket of the trend.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct TrendCount {
+    /// First day of the bucket, `YYYY-MM-DD` in UTC.
+    pub start: String,
+    pub count: u64,
 }
 
 /// `get_incident_metrics` result: MTTA/MTTR and incident counts over a window.
@@ -1146,10 +1156,37 @@ pub struct IncidentMetricsResult {
     pub window_days: u32,
     /// Incidents opened in the window.
     pub total: u64,
+    /// Incidents opened in the window of the same length before this one.
+    /// `null` when the organization is younger than that.
+    pub previous_total: Option<u64>,
     /// Mean time to acknowledge, seconds. `null` if none were acknowledged.
     pub mtta_secs: Option<f64>,
+    /// Median time to acknowledge, seconds.
+    pub mtta_median_secs: Option<f64>,
+    /// Longest time to acknowledge, seconds.
+    pub mtta_max_secs: Option<f64>,
+    /// The incident that took it, for `get_incident`.
+    pub mtta_max_incident_id: Option<String>,
+    /// How many of `total` the `mtta` figures cover: those acknowledged, less
+    /// any split off when their group was deleted.
+    pub acknowledged: u64,
     /// Mean time to resolve, seconds. `null` if none were resolved.
     pub mttr_secs: Option<f64>,
+    /// Median time to resolve, seconds.
+    pub mttr_median_secs: Option<f64>,
+    /// Longest time to resolve, seconds.
+    pub mttr_max_secs: Option<f64>,
+    /// The incident that took it, for `get_incident`.
+    pub mttr_max_incident_id: Option<String>,
+    /// Downtime inside the window summed across monitors, seconds, weighed as
+    /// uptime weighs it. Counts incidents that opened before the window too.
+    pub downtime_secs: u64,
+    /// The same for the window before this one. `null` as `previous_total`.
+    pub previous_downtime_secs: Option<u64>,
+    /// Bucket length of `trend`: `day` or `week`.
+    pub trend_step: &'static str,
+    /// Incidents opened over time, oldest first.
+    pub trend: Vec<TrendCount>,
     pub by_severity: Vec<MetricCount>,
     pub by_state: Vec<MetricCount>,
     /// Monitor incidents by what their checks failed with: `dns`, `tls`,
@@ -1171,6 +1208,8 @@ pub struct IncidentMetricsResult {
     pub closed_with_monitor: u64,
     /// Noisiest monitors, most incidents first.
     pub top_monitors: Vec<NoisyMonitor>,
+    /// Monitors down the longest, most downtime first.
+    pub top_monitors_by_downtime: Vec<NoisyMonitor>,
 }
 
 /// One operator update on an incident, oldest first.

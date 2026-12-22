@@ -22,7 +22,7 @@
       {% for row in data.rows %}
       <tr class="border-t border-[color:var(--theme-line)] hover:bg-[color:var(--theme-surface-sunk)]{% if row.ongoing %} sm-incident-ongoing{% endif %}">
         <td class="px-3 py-2 align-top">
-          <span class="status-badge status-badge--{{ row.severity }}{% if row.ongoing %} motion-safe:animate-pulse{% endif %}">{{ row.severity }}</span>
+          <span class="dashboard-chip dashboard-chip--flat{% if row.ongoing %} motion-safe:animate-pulse{% endif %}">{{ row.severity }}</span>
         </td>
         <td class="px-3 py-2 align-top">
           <a href="/incidents/{{ row.id }}" title="{{ row.label }}"
@@ -41,6 +41,9 @@
             <span class="dashboard-chip dashboard-chip--flat" title="The monitor was deleted. The incident keeps its history.">monitor deleted</span>
             {% endif %}
 
+            {% if let Some(gi) = row.group_incident_id %}
+            <a href="/incidents/{{ gi }}" class="dashboard-chip dashboard-chip--flat" title="Part of a group incident. Acknowledge and resolve that one.">group incident</a>
+            {% endif %}
             {% if let Some(b) = row.below_rule %}
             <a href="/groups/{{ b.group_id }}?from=incident:{{ row.id }}" class="dashboard-chip dashboard-chip--flat text-state-warn" title="{{ b.group_name }} alerts at {{ b.need }} failing. Nobody was alerted for this one.">below rule</a>
             {% endif %}
@@ -111,11 +114,11 @@
         </td>
         <td class="px-3 py-2 align-top text-right whitespace-nowrap">
           <div class="flex items-center justify-end gap-1.5">
-            {% if row.ongoing && !row.acks.mine %}
+            {% if row.ongoing && !row.acks.mine && row.group_incident_id.is_none() %}
             <button type="button" data-incident-action="acknowledge" data-incident-id="{{ row.id }}"
                     class="sticker-btn px-2 py-1 text-xs">acknowledge</button>
             {% endif %}
-            {% if row.ongoing %}
+            {% if row.ongoing && row.group_incident_id.is_none() %}
             <button type="button" data-incident-action="resolve" data-incident-id="{{ row.id }}"
                     class="sticker-btn px-2 py-1 text-xs">resolve</button>
             {% else if row.reopenable %}

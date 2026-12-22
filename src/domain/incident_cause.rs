@@ -19,6 +19,21 @@ pub enum IncidentCause {
 }
 
 impl IncidentCause {
+    pub const ALL: &'static [Self] = &[
+        Self::Dns,
+        Self::Tls,
+        Self::Timeout,
+        Self::ConnectionRefused,
+        Self::Http5xx,
+        Self::Http4xx,
+        Self::ContentMismatch,
+        Self::Other,
+    ];
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|c| c.as_str() == key)
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Dns => "dns",

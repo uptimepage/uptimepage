@@ -64,9 +64,19 @@
     {% match severity_value %}{% when Some with (sv) %}
     <input type="hidden" name="severity" value="{{ sv }}">
     {% when None %}{% endmatch %}
+    {% if let Some(days) = report_value %}<input type="hidden" name="report" value="{{ days }}">{% endif %}
+    {% if let Some(cause) = cause_value %}<input type="hidden" name="cause" value="{{ cause }}">{% endif %}
+    {% if let Some(monitor) = monitor_value %}<input type="hidden" name="monitor" value="{{ monitor }}">{% endif %}
   </form>
 
   <div id="incidents-results" class="space-y-4">
+    {% if !active_filters.is_empty() %}
+    <ul class="flex flex-wrap items-center gap-1.5" aria-label="Active filters">
+      {% for f in active_filters %}
+      <li><a href="{{ f.clear_href }}" class="dashboard-chip dashboard-chip--active max-w-[20rem]" aria-label="Clear {{ f.label }}"><span class="truncate">{{ f.label }}</span><span aria-hidden="true">×</span></a></li>
+      {% endfor %}
+    </ul>
+    {% endif %}
     <div class="flex flex-wrap items-center justify-between gap-3">
       <nav aria-label="Filter by state" class="sm-rail">
         {% for tab in state_tabs %}

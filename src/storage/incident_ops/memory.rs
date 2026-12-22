@@ -4,26 +4,28 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use parking_lot::Mutex;
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::domain::{
-    CauseTally, ExternalId, IncidentAcknowledgement, IncidentEvent, IncidentEventKind,
-    IncidentGroupLink, IncidentGroupRef, IncidentMetrics, IncidentNotification, IncidentOrigin,
-    IncidentSeverity, IncidentState, IncidentTransition, IncidentVisibility, MetricBucket,
-    MonitorIncidentCount, NewIncidentNotification, NewManualIncident, NotificationOutcome,
-    NotificationStatus, OpsIncident, OrgId, StatusPageId, UserId, next_state,
+    CauseTally, ExternalId, IncidentAcknowledgement, IncidentCause, IncidentEvent,
+    IncidentEventKind, IncidentGroupLink, IncidentGroupRef, IncidentMetrics, IncidentNotification,
+    IncidentOrigin, IncidentSeverity, IncidentState, IncidentTransition, IncidentTrendBucket,
+    IncidentVisibility, MetricBucket, MonitorIncidentCount, NewIncidentNotification,
+    NewManualIncident, NotificationOutcome, NotificationStatus, OpsIncident, OrgId,
+    PreviousIncidentWindow, StatusPageId, TrendStep, UserId, next_state,
 };
 use crate::error::Result;
+use crate::storage::incidents::IncidentSpan;
 
 use super::{
     Acknowledged, Actor, Attach, BelowRule, ClaimedEscalation, ClosingNotice, DueClosingNotices,
     DueIncident, EmergencyAck, FanOut, FanOutKind, GroupChange, INCIDENT_DETAIL_ROW_CAP,
     IncidentOpsFilter, IncidentOpsStore, IncidentSort, IncidentStateCounts, LifecycleOutcome,
-    OwedPage, PendingNotification, QUEUED_TAKEOVER_SECS, notify_needs_monitor, pages_with_monitor,
-    status_page_required,
+    MonitorDowntime, OwedPage, PendingNotification, QUEUED_TAKEOVER_SECS, notify_needs_monitor,
+    pages_with_monitor, report_windows, status_page_required,
 };
 
 #[derive(Default)]
@@ -460,6 +462,34 @@ fn in_mem_listed(filter: &IncidentOpsFilter, inc: &OpsIncident) -> bool {
         && filter
             .alert_source
             .is_none_or(|source| inc.alert.source_id() == Some(source))
+        && (!filter.own_outages || own_outage(inc))
+        && filter.monitor.is_none_or(|m| inc.target_ref == Some(m))
+        && filter.since.is_none_or(|since| inc.started_at >= since)
+        && filter.ids.as_ref().is_none_or(|ids| ids.contains(&inc.id))
+}
+
+fn own_outage(inc: &OpsIncident) -> bool {
+    inc.group.group_incident_id.is_none() && inc.group.group_waiting_since.is_none()
+}
+
+/// The times on their own, and the longest with the incident that took it.
+fn times(timed: Vec<(f64, Uuid)>) -> (Vec<f64>, Option<(f64, Uuid)>) {
+    let longest = timed
+        .iter()
+        .copied()
+        .max_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
+    (timed.into_iter().map(|(secs, _)| secs).collect(), longest)
+}
+
+fn median(vals: &[f64]) -> Option<f64> {
+    let mut vals = vals.to_vec();
+    vals.sort_by(f64::total_cmp);
+    let mid = vals.len() / 2;
+    match vals.len() {
+        0 => None,
+        n if n % 2 == 1 => Some(vals[mid]),
+        _ => Some((vals[mid - 1] + vals[mid]) / 2.0),
+    }
 }
 
 /// A group incident stores no error of its own; the first-started of its
@@ -587,70 +617,116 @@ impl IncidentOpsStore for InMemoryIncidentOpsStore {
     }
 
     async fn metrics(&self, _org: OrgId, window_days: u32) -> Result<IncidentMetrics> {
-        let since = Utc::now() - chrono::Duration::days(window_days.clamp(1, 365) as i64);
+        let now = Utc::now();
+        let (previous, current) = report_windows(now, window_days);
+        let since = current.from;
         let g = self.inner.lock();
-        let in_window: Vec<&OpsIncident> = g
-            .incidents
-            .iter()
-            .filter(|i| i.started_at >= since)
-            .collect();
-
         let mean = |vals: &[f64]| -> Option<f64> {
             (!vals.is_empty()).then(|| vals.iter().sum::<f64>() / vals.len() as f64)
         };
-        let counted: Vec<&OpsIncident> = in_window
+        let counted: Vec<&OpsIncident> = g
+            .incidents
             .iter()
-            .copied()
-            .filter(|i| i.group.group_incident_id.is_none())
+            .filter(|i| i.started_at >= since && own_outage(i))
             .collect();
         let deleted_with = |i: &OpsIncident| {
             i.closed_by_monitor_delete
                 || i.group.closed_by_group_delete
                 || i.alert.closed_by_source_delete
         };
-        let mtta: Vec<f64> = counted
-            .iter()
-            .filter_map(|i| {
-                i.acknowledged_at
-                    .map(|a| (a - i.started_at).num_seconds() as f64)
-            })
-            .collect();
-        let mttr: Vec<f64> = counted
-            .iter()
-            .filter(|i| !deleted_with(i))
-            .filter_map(|i| i.ended_at.map(|e| (e - i.started_at).num_seconds() as f64))
-            .collect();
+        let timed = |i: &&OpsIncident, until: Option<DateTime<Utc>>| {
+            until.map(|at| ((at - i.started_at).num_seconds() as f64, i.id))
+        };
+        let (mtta, slowest_ack) = times(
+            counted
+                .iter()
+                .filter_map(|i| timed(i, i.acknowledged_at))
+                .collect(),
+        );
+        let (mttr, slowest_resolve) = times(
+            counted
+                .iter()
+                .filter(|i| !deleted_with(i))
+                .filter_map(|i| timed(i, i.ended_at))
+                .collect(),
+        );
 
         let tally = |key_of: &dyn Fn(&OpsIncident) -> String| {
             MetricBucket::ranked(counted.iter().map(|i| (key_of(i), 1)))
         };
 
-        let mut top: std::collections::HashMap<(Uuid, Option<Uuid>, String), u64> =
-            Default::default();
-        for i in &in_window {
-            if let (Some(kept), Some(name)) = (i.target_ref, &i.target_name) {
-                *top.entry((kept, i.target_id, name.clone())).or_default() += 1;
-            }
+        let step = TrendStep::for_window(window_days);
+        let mut opened: HashMap<NaiveDate, u64> = HashMap::new();
+        for i in &counted {
+            *opened.entry(step.bucket(i.started_at)).or_default() += 1;
         }
-        let mut top: Vec<_> = top.into_iter().collect();
-        top.sort_by(|((ka, _, na), ca), ((kb, _, nb), cb)| {
-            cb.cmp(ca).then(na.cmp(nb)).then(ka.cmp(kb))
-        });
-        let top_monitors: Vec<MonitorIncidentCount> = top
-            .into_iter()
-            .take(10)
-            .map(|((_, target_id, name), count)| MonitorIncidentCount {
-                target_id,
-                name,
-                count,
+
+        let spans: Vec<IncidentSpan> = g
+            .incidents
+            .iter()
+            .filter(|i| i.counts_as_downtime)
+            .filter_map(|i| {
+                Some(IncidentSpan {
+                    target_id: i.target_ref?,
+                    started_at: i.started_at,
+                    ended_at: i.ended_at.or(i.recovering_since),
+                    origin: i.origin.as_db_str().into(),
+                    severity: i.severity,
+                    status_at_start: if g.reached_down.contains(&i.id) {
+                        "down".into()
+                    } else {
+                        "degraded".into()
+                    },
+                    regions_up: i.regions_up.clone(),
+                })
             })
             .collect();
+        let downtime = MonitorDowntime::over(&spans, current);
+
+        let mut monitors: HashMap<Uuid, MonitorIncidentCount> = HashMap::new();
+        for i in &g.incidents {
+            let touches = i.ended_at.is_none_or(|ended| ended >= since);
+            let (Some(target_ref), Some(name), true) = (i.target_ref, &i.target_name, touches)
+            else {
+                continue;
+            };
+            let monitor = monitors
+                .entry(target_ref)
+                .or_insert_with(|| MonitorIncidentCount {
+                    target_id: i.target_id,
+                    target_ref,
+                    name: name.clone(),
+                    count: 0,
+                    downtime_secs: downtime.of(target_ref),
+                });
+            monitor.count += u64::from(i.started_at >= since);
+        }
+        let monitors: Vec<MonitorIncidentCount> = monitors.into_values().collect();
 
         Ok(IncidentMetrics {
             window_days,
             total: counted.len() as u64,
             mtta_secs: mean(&mtta),
+            mtta_median_secs: median(&mtta),
+            mtta_max_secs: slowest_ack.map(|(secs, _)| secs),
+            mtta_max_incident_id: slowest_ack.map(|(_, id)| id),
+            acknowledged: mtta.len() as u64,
             mttr_secs: mean(&mttr),
+            mttr_median_secs: median(&mttr),
+            mttr_max_secs: slowest_resolve.map(|(secs, _)| secs),
+            mttr_max_incident_id: slowest_resolve.map(|(_, id)| id),
+            downtime_secs: downtime.total(),
+            previous: Some(PreviousIncidentWindow {
+                total: g
+                    .incidents
+                    .iter()
+                    .filter(|i| i.started_at >= previous.from && i.started_at < previous.to)
+                    .filter(|i| own_outage(i))
+                    .count() as u64,
+                downtime_secs: MonitorDowntime::over(&spans, previous).total(),
+            }),
+            trend_step: step,
+            trend: IncidentTrendBucket::series(step, since, now, &opened),
             by_severity: tally(&|i| i.severity.as_db_str().to_string()),
             by_state: tally(&|i| i.state.as_db_str().to_string()),
             by_cause: {
@@ -677,8 +753,24 @@ impl IncidentOpsStore for InMemoryIncidentOpsStore {
                 })
                 .count() as u64,
             closed_with_monitor: counted.iter().filter(|i| deleted_with(i)).count() as u64,
-            top_monitors,
+            top_monitors: MonitorIncidentCount::noisiest(&monitors),
+            top_monitors_by_downtime: MonitorIncidentCount::longest_down(&monitors),
         })
+    }
+
+    async fn ids_by_cause(
+        &self,
+        _org: OrgId,
+        since: DateTime<Utc>,
+        cause: IncidentCause,
+    ) -> Result<Vec<Uuid>> {
+        let g = self.inner.lock();
+        Ok(g.incidents
+            .iter()
+            .filter(|i| i.started_at >= since && own_outage(i))
+            .filter(|i| probe_error(&g, i).is_some_and(|e| IncidentCause::of(e) == cause))
+            .map(|i| i.id)
+            .collect())
     }
 
     async fn declare(

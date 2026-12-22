@@ -1,4 +1,6 @@
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use std::collections::HashMap;
+
+use chrono::{DateTime, Datelike, Days, Duration as ChronoDuration, NaiveDate, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use utoipa::ToSchema;
@@ -1286,7 +1288,7 @@ pub struct MetricBucket {
 impl MetricBucket {
     /// One bucket per key, the counts of a repeated key summed, most first, ties by key.
     pub fn ranked(counts: impl IntoIterator<Item = (String, u64)>) -> Vec<Self> {
-        let mut totals: std::collections::HashMap<String, u64> = Default::default();
+        let mut totals: HashMap<String, u64> = Default::default();
         for (key, n) in counts {
             *totals.entry(key).or_default() += n;
         }
@@ -1299,23 +1301,128 @@ impl MetricBucket {
     }
 }
 
-/// Noisiest monitor in the window, by incident count.
+/// A monitor's share of the window: incidents opened and downtime.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct MonitorIncidentCount {
     /// `None` once the monitor has been deleted.
     #[schema(nullable = true)]
     pub target_id: Option<Uuid>,
+    /// The monitor's id, kept after the monitor is deleted.
+    pub target_ref: Uuid,
     /// The monitor's name; for a deleted monitor, the name it last had.
     pub name: String,
     pub count: u64,
+    /// Downtime inside the window, weighed as uptime weighs it.
+    pub downtime_secs: u64,
 }
 
 impl MonitorIncidentCount {
+    const RANKED: usize = 10;
+
+    pub fn noisiest(monitors: &[Self]) -> Vec<Self> {
+        Self::top(monitors, |m| m.count > 0, |m| (m.count, m.downtime_secs))
+    }
+
+    pub fn longest_down(monitors: &[Self]) -> Vec<Self> {
+        Self::top(
+            monitors,
+            |m| m.count > 0 || m.downtime_secs > 0,
+            |m| (m.downtime_secs, m.count),
+        )
+    }
+
+    fn top(
+        monitors: &[Self],
+        keep: impl Fn(&Self) -> bool,
+        rank: impl Fn(&Self) -> (u64, u64),
+    ) -> Vec<Self> {
+        let mut top: Vec<&Self> = monitors.iter().filter(|m| keep(m)).collect();
+        top.sort_by(|a, b| {
+            rank(b)
+                .cmp(&rank(a))
+                .then_with(|| a.name.cmp(&b.name))
+                .then(a.target_ref.cmp(&b.target_ref))
+        });
+        top.into_iter().take(Self::RANKED).cloned().collect()
+    }
+
     /// A counted incident always had a monitor, so a missing id means it was
     /// deleted.
     pub fn monitor_deleted(&self) -> bool {
         self.target_id.is_none()
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum TrendStep {
+    Day,
+    Week,
+}
+
+impl TrendStep {
+    pub const fn for_window(days: u32) -> Self {
+        if days <= 31 { Self::Day } else { Self::Week }
+    }
+
+    /// The wire name, and the unit `date_trunc` takes.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Day => "day",
+            Self::Week => "week",
+        }
+    }
+
+    /// First day of the bucket `at` falls in: a UTC day, or a week from Monday.
+    pub fn bucket(self, at: DateTime<Utc>) -> NaiveDate {
+        let day = at.date_naive();
+        match self {
+            Self::Day => day,
+            Self::Week => day - Days::new(day.weekday().num_days_from_monday().into()),
+        }
+    }
+
+    const fn days(self) -> u64 {
+        match self {
+            Self::Day => 1,
+            Self::Week => 7,
+        }
+    }
+}
+
+/// Incidents opened in one UTC day, or in one week starting on a Monday.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct IncidentTrendBucket {
+    pub start: NaiveDate,
+    pub count: u64,
+}
+
+impl IncidentTrendBucket {
+    /// Every bucket from `since` to `now`, oldest first, quiet ones at zero.
+    pub fn series(
+        step: TrendStep,
+        since: DateTime<Utc>,
+        now: DateTime<Utc>,
+        counts: &HashMap<NaiveDate, u64>,
+    ) -> Vec<Self> {
+        let last = step.bucket(now);
+        std::iter::successors(Some(step.bucket(since)), |start| {
+            start.checked_add_days(Days::new(step.days()))
+        })
+        .take_while(|start| *start <= last)
+        .map(|start| Self {
+            start,
+            count: counts.get(&start).copied().unwrap_or(0),
+        })
+        .collect()
+    }
+}
+
+/// The window of the same length just before the reported one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PreviousIncidentWindow {
+    pub total: u64,
+    pub downtime_secs: u64,
 }
 
 /// Aggregate incident reporting over a trailing window. `mtta`/`mttr` are means
@@ -1327,8 +1434,38 @@ pub struct IncidentMetrics {
     pub total: u64,
     #[schema(nullable = true)]
     pub mtta_secs: Option<f64>,
+    /// Median time to acknowledge, which one slow answer does not move.
+    #[schema(nullable = true)]
+    pub mtta_median_secs: Option<f64>,
+    #[schema(nullable = true)]
+    pub mtta_max_secs: Option<f64>,
+    /// The incident `mtta_max_secs` was measured on.
+    #[schema(nullable = true)]
+    pub mtta_max_incident_id: Option<Uuid>,
+    /// How many of `total` the `mtta` figures cover: those acknowledged, less
+    /// any split off when their group was deleted.
+    pub acknowledged: u64,
     #[schema(nullable = true)]
     pub mttr_secs: Option<f64>,
+    /// Median time to resolve, which one long outage does not move.
+    #[schema(nullable = true)]
+    pub mttr_median_secs: Option<f64>,
+    #[schema(nullable = true)]
+    pub mttr_max_secs: Option<f64>,
+    /// The incident `mttr_max_secs` was measured on.
+    #[schema(nullable = true)]
+    pub mttr_max_incident_id: Option<Uuid>,
+    /// Downtime inside the window summed across monitors, weighed as uptime
+    /// weighs it. Counts incidents that opened before the window too.
+    pub downtime_secs: u64,
+    /// `null` when the organization is younger than that window.
+    #[schema(nullable = true)]
+    pub previous: Option<PreviousIncidentWindow>,
+    /// Bucket length of `trend`: `day` up to a 31-day window, else `week`.
+    pub trend_step: TrendStep,
+    /// Incidents opened over time, oldest first. The first and last buckets can
+    /// reach past the window and count only what is inside it.
+    pub trend: Vec<IncidentTrendBucket>,
     pub by_severity: Vec<MetricBucket>,
     pub by_state: Vec<MetricBucket>,
     /// Monitor incidents by what their checks failed with: `dns`, `tls`,
@@ -1347,7 +1484,82 @@ pub struct IncidentMetrics {
     /// and the resolved state, outside MTTR and the two counts above.
     #[serde(default)]
     pub closed_with_monitor: u64,
+    /// Most incidents first.
     pub top_monitors: Vec<MonitorIncidentCount>,
+    /// Longest downtime first.
+    pub top_monitors_by_downtime: Vec<MonitorIncidentCount>,
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn day(m: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, m, d).unwrap()
+    }
+
+    fn at(m: u32, d: u32, h: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, m, d, h, 0, 0).unwrap()
+    }
+
+    #[test]
+    fn a_daily_trend_covers_every_day_the_window_touches() {
+        let counts = HashMap::from([(day(12, 20), 2)]);
+        let got =
+            IncidentTrendBucket::series(TrendStep::Day, at(12, 19, 8), at(12, 22, 8), &counts);
+        let got: Vec<_> = got.iter().map(|b| (b.start, b.count)).collect();
+        assert_eq!(
+            got,
+            [
+                (day(12, 19), 0),
+                (day(12, 20), 2),
+                (day(12, 21), 0),
+                (day(12, 22), 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_weekly_trend_starts_on_mondays() {
+        let counts = HashMap::from([(day(12, 14), 3)]);
+        let got =
+            IncidentTrendBucket::series(TrendStep::Week, at(12, 9, 8), at(12, 21, 0), &counts);
+        let got: Vec<_> = got.iter().map(|b| (b.start, b.count)).collect();
+        assert_eq!(got, [(day(12, 7), 0), (day(12, 14), 3), (day(12, 21), 0)]);
+    }
+
+    fn monitor(name: &str, count: u64, downtime_secs: u64) -> MonitorIncidentCount {
+        let id = Uuid::now_v7();
+        MonitorIncidentCount {
+            target_id: Some(id),
+            target_ref: id,
+            name: name.into(),
+            count,
+            downtime_secs,
+        }
+    }
+
+    #[test]
+    fn one_long_outage_outranks_many_blips_by_downtime_only() {
+        let monitors = [
+            monitor("flappy", 9, 60),
+            monitor("nightly", 1, 79_200),
+            monitor("carried-over", 0, 3_600),
+            monitor("untouched", 0, 0),
+        ];
+        let names = |v: Vec<MonitorIncidentCount>| -> Vec<String> {
+            v.into_iter().map(|m| m.name).collect()
+        };
+        assert_eq!(
+            names(MonitorIncidentCount::noisiest(&monitors)),
+            ["flappy", "nightly"]
+        );
+        assert_eq!(
+            names(MonitorIncidentCount::longest_down(&monitors)),
+            ["nightly", "carried-over", "flappy"]
+        );
+    }
 }
 
 #[cfg(test)]

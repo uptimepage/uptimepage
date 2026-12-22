@@ -11,7 +11,8 @@ use uuid::Uuid;
 
 use crate::app::AppState;
 use crate::domain::{
-    AlertSourceKind, IncidentOrigin, IncidentSeverity, IncidentState, OpsIncident, OrgId, UserId,
+    AlertSourceKind, IncidentCause, IncidentOrigin, IncidentSeverity, IncidentState, OpsIncident,
+    OrgId, UserId,
 };
 use crate::request::{AuthedBrowser, CurrentOrg, CurrentUser};
 use crate::storage::alert_sources::SourceName;
@@ -21,8 +22,9 @@ use crate::web::error::WebResult;
 use crate::web::views::{PageSizeLink, PagerLink};
 
 use super::actors::{AckList, ack_list};
+use super::reports::{DEFAULT_WINDOW, WINDOW_DAYS};
 use super::{
-    OwnerAvatar, OwnerOption, group_label, incident_label, member_avatar, members_map, state_label,
+    OwnerAvatar, OwnerOption, incident_label, member_avatar, members_map, state_label, subject,
 };
 
 pub(super) const STATE_FILTERS: &[&str] = &["all", "triggered", "acknowledged", "resolved"];
@@ -46,8 +48,20 @@ pub struct ListParams {
     pub sort: Option<String>,
     /// An alert source's id: only the incidents it opened.
     pub source: Option<String>,
+    /// Days: only what the report over that window counts.
+    pub report: Option<u32>,
+    /// One of the report's failure causes.
+    pub cause: Option<String>,
+    /// A monitor's id: only its incidents.
+    pub monitor: Option<String>,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
+}
+
+/// A filter with no control of its own, shown so it can be dropped.
+pub struct ActiveFilter {
+    pub label: String,
+    pub clear_href: String,
 }
 
 pub struct SortOption {
@@ -153,6 +167,10 @@ pub struct IncidentsConsolePage {
     /// owner controls preserve them on submit.
     pub state_value: &'static str,
     pub severity_value: Option<&'static str>,
+    pub report_value: Option<u32>,
+    pub cause_value: Option<&'static str>,
+    pub monitor_value: Option<Uuid>,
+    pub active_filters: Vec<ActiveFilter>,
     pub total: usize,
     pub data: ConsoleData,
 }
@@ -250,6 +268,7 @@ pub(super) fn kind_label(kind: &str) -> &'static str {
 }
 
 /// Active filter selection resolved from the raw query params.
+#[derive(Clone)]
 struct Resolved {
     active: &'static str,
     state: Option<IncidentState>,
@@ -262,6 +281,10 @@ struct Resolved {
     sort: &'static str,
     /// A malformed id maps to the nil sentinel, which matches nothing.
     source: Option<Uuid>,
+    report: Option<u32>,
+    /// Set only with `report`, whose window it is read over.
+    cause: Option<IncidentCause>,
+    monitor: Option<Uuid>,
     limit: usize,
 }
 
@@ -295,6 +318,12 @@ fn resolve(params: &ListParams) -> Resolved {
         .map(|(k, _)| *k)
         .find(|k| Some(*k) == params.sort.as_deref())
         .unwrap_or("recent");
+    let cause = params.cause.as_deref().and_then(IncidentCause::from_key);
+    let id = |raw: &Option<String>| {
+        raw.as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| Uuid::parse_str(s).unwrap_or(Uuid::nil()))
+    };
     Resolved {
         active,
         state: parse_state(active),
@@ -312,11 +341,13 @@ fn resolve(params: &ListParams) -> Resolved {
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
         sort,
-        source: params
-            .source
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(|s| Uuid::parse_str(s).unwrap_or(Uuid::nil())),
+        source: id(&params.source),
+        report: params
+            .report
+            .filter(|days| WINDOW_DAYS.contains(days))
+            .or(cause.map(|_| DEFAULT_WINDOW)),
+        cause,
+        monitor: id(&params.monitor),
         limit: params
             .limit
             .filter(|n| PAGE_SIZES.contains(n))
@@ -363,33 +394,70 @@ fn build_query(
     if let Some(source) = r.source {
         push_param(&mut q, "source", &source.to_string());
     }
+    if let Some(days) = r.report {
+        push_param(&mut q, "report", &days.to_string());
+    }
+    if let Some(cause) = r.cause {
+        push_param(&mut q, "cause", cause.as_str());
+    }
+    if let Some(monitor) = r.monitor {
+        push_param(&mut q, "monitor", &monitor.to_string());
+    }
     if offset > 0 {
         push_param(&mut q, "offset", &offset.to_string());
     }
     q
 }
 
+async fn store_filter(
+    state: &AppState,
+    org: OrgId,
+    uid: UserId,
+    r: &Resolved,
+) -> WebResult<IncidentOpsFilter> {
+    let since = r
+        .report
+        .map(|days| Utc::now() - chrono::Duration::days(days.into()));
+    let ids = match (r.cause, since) {
+        (Some(cause), Some(since)) => Some(
+            state
+                .incident_ops_store
+                .ids_by_cause(org, since, cause)
+                .await?,
+        ),
+        _ => None,
+    };
+    // The report counts a monitor's incidents inside a group incident too.
+    let one_monitor = r.monitor.is_some();
+    Ok(IncidentOpsFilter {
+        state: r.state,
+        severity: r.severity,
+        assignee: assignee_filter(r, uid),
+        query: r.query.clone(),
+        sort: IncidentSort::from_key(r.sort),
+        top_level: !one_monitor,
+        alert_source: r.source,
+        monitor: r.monitor,
+        since,
+        own_outages: since.is_some() && !one_monitor,
+        ids,
+        ..Default::default()
+    })
+}
+
 /// Load the rows + pager shared by the full page and the table fragment.
+#[allow(clippy::too_many_arguments)]
 async fn console_data(
     state: &AppState,
     org: OrgId,
     uid: UserId,
-    params: &ListParams,
+    r: &Resolved,
+    offset: Option<usize>,
+    base: &IncidentOpsFilter,
     members: &HashMap<UserId, String>,
     sources: &[SourceName],
 ) -> WebResult<ConsoleData> {
-    let r = resolve(params);
-    let base = IncidentOpsFilter {
-        state: r.state,
-        severity: r.severity,
-        assignee: assignee_filter(&r, uid),
-        query: r.query.clone(),
-        sort: IncidentSort::from_key(r.sort),
-        top_level: true,
-        alert_source: r.source,
-        ..Default::default()
-    };
-    let total = state.incident_ops_store.count(org, &base).await?;
+    let total = state.incident_ops_store.count(org, base).await?;
     let max_offset = if total == 0 {
         0
     } else {
@@ -397,7 +465,7 @@ async fn console_data(
     };
     // Snap a hand-typed offset to a page boundary, then clamp to the last
     // populated page, so the page number and prev/next links stay aligned.
-    let offset = ((params.offset.unwrap_or(0) / r.limit) * r.limit).min(max_offset);
+    let offset = ((offset.unwrap_or(0) / r.limit) * r.limit).min(max_offset);
 
     let incidents = state
         .incident_ops_store
@@ -441,11 +509,7 @@ async fn console_data(
             let avatar_of = |u: UserId| member_avatar(u, members);
             // The incident carries its monitor's or group's name and kind, so
             // a deleted one's incident still reads as it did.
-            let name = i
-                .target_name
-                .clone()
-                .or_else(|| group_label(&i))
-                .or_else(|| i.alert.source_name());
+            let name = subject(&i);
             let lines = nested.remove(&i.id).unwrap_or_default();
             let kind =
                 i.target_kind.as_deref().map(kind_label).or_else(|| {
@@ -474,7 +538,7 @@ async fn console_data(
     let nav = |off: usize| {
         format!(
             "/incidents?{}",
-            build_query(&r, r.active, r.severity_key, r.limit, off)
+            build_query(r, r.active, r.severity_key, r.limit, off)
         )
     };
     Ok(ConsoleData {
@@ -503,14 +567,65 @@ async fn console_data(
                 n,
                 href: format!(
                     "/incidents?{}",
-                    build_query(&r, r.active, r.severity_key, n, 0)
+                    build_query(r, r.active, r.severity_key, n, 0)
                 ),
                 hx_get: None,
                 active: n == r.limit,
             })
             .collect(),
-        partial_query: build_query(&r, r.active, r.severity_key, r.limit, offset),
+        partial_query: build_query(r, r.active, r.severity_key, r.limit, offset),
     })
+}
+
+/// The filters only the report links to, each with the list it leaves behind.
+async fn active_filters(
+    state: &AppState,
+    org: OrgId,
+    r: &Resolved,
+) -> WebResult<Vec<ActiveFilter>> {
+    let without = |r: Resolved| {
+        format!(
+            "/incidents?{}",
+            build_query(&r, r.active, r.severity_key, r.limit, 0)
+        )
+    };
+    let mut out = Vec::new();
+    if let Some(days) = r.report {
+        out.push(ActiveFilter {
+            label: format!("report:{days}d"),
+            clear_href: without(Resolved {
+                report: None,
+                cause: None,
+                ..r.clone()
+            }),
+        });
+    }
+    if let Some(cause) = r.cause {
+        out.push(ActiveFilter {
+            label: format!("cause:{}", cause.as_str()),
+            clear_href: without(Resolved {
+                cause: None,
+                ..r.clone()
+            }),
+        });
+    }
+    if let Some(monitor) = r.monitor {
+        let any = IncidentOpsFilter {
+            monitor: Some(monitor),
+            limit: Some(1),
+            ..Default::default()
+        };
+        let named = state.incident_ops_store.list(org, any).await?;
+        let name = named.first().and_then(subject);
+        out.push(ActiveFilter {
+            label: format!("monitor:{}", name.as_deref().unwrap_or("unknown")),
+            clear_href: without(Resolved {
+                monitor: None,
+                ..r.clone()
+            }),
+        });
+    }
+    Ok(out)
 }
 
 /// The tool an alert incident came from, or plain `alert` once its source is
@@ -535,20 +650,24 @@ pub async fn list(
     let r = resolve(&params);
     let members = members_map(&state, org).await?;
     let sources = state.alert_source_store.names(org).await?;
-    let data = console_data(&state, org, uid, &params, &members, &sources).await?;
+    let filter = store_filter(&state, org, uid, &r).await?;
+    let data = console_data(
+        &state,
+        org,
+        uid,
+        &r,
+        params.offset,
+        &filter,
+        &members,
+        &sources,
+    )
+    .await?;
+    let active_filters = active_filters(&state, org, &r).await?;
 
-    // Tab counts honour the active severity + assignee + search, across states.
-    let count_filter = IncidentOpsFilter {
-        severity: r.severity,
-        assignee: assignee_filter(&r, uid),
-        query: r.query.clone(),
-        top_level: true,
-        alert_source: r.source,
-        ..Default::default()
-    };
+    // Tab counts honour every active filter but the state.
     let counts = state
         .incident_ops_store
-        .counts_by_state(org, &count_filter)
+        .counts_by_state(org, &filter)
         .await?;
 
     let state_tabs = STATE_FILTERS
@@ -642,6 +761,10 @@ pub async fn list(
         search: r.query.clone().unwrap_or_default(),
         state_value: r.active,
         severity_value: r.severity_key,
+        report_value: r.report,
+        cause_value: r.cause.map(IncidentCause::as_str),
+        monitor_value: r.monitor,
+        active_filters,
         total: data.total,
         data,
     })
@@ -656,7 +779,72 @@ pub async fn list_partial(
 ) -> WebResult<IncidentsConsoleTable> {
     let members = members_map(&state, org).await?;
     let sources = state.alert_source_store.names(org).await?;
+    let r = resolve(&params);
+    let filter = store_filter(&state, org, uid, &r).await?;
     Ok(IncidentsConsoleTable {
-        data: console_data(&state, org, uid, &params, &members, &sources).await?,
+        data: console_data(
+            &state,
+            org,
+            uid,
+            &r,
+            params.offset,
+            &filter,
+            &members,
+            &sources,
+        )
+        .await?,
     })
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    fn query(params: ListParams) -> String {
+        let r = resolve(&params);
+        build_query(&r, r.active, r.severity_key, r.limit, 0)
+    }
+
+    #[test]
+    fn report_filters_survive_paging_and_tabs() {
+        let monitor = Uuid::now_v7();
+        let got = query(ListParams {
+            report: Some(90),
+            cause: Some("timeout".into()),
+            monitor: Some(monitor.to_string()),
+            ..Default::default()
+        });
+        assert_eq!(
+            got,
+            format!("state=all&limit=50&report=90&cause=timeout&monitor={monitor}")
+        );
+    }
+
+    #[test]
+    fn a_cause_is_read_over_a_window_even_when_none_is_named() {
+        let got = query(ListParams {
+            cause: Some("dns".into()),
+            ..Default::default()
+        });
+        assert_eq!(got, "state=all&limit=50&report=30&cause=dns");
+    }
+
+    #[test]
+    fn a_window_or_cause_the_report_has_not_got_filters_nothing() {
+        let got = query(ListParams {
+            report: Some(45),
+            cause: Some("gremlins".into()),
+            ..Default::default()
+        });
+        assert_eq!(got, "state=all&limit=50");
+    }
+
+    #[test]
+    fn a_malformed_monitor_matches_nothing() {
+        let r = resolve(&ListParams {
+            monitor: Some("nope".into()),
+            ..Default::default()
+        });
+        assert_eq!(r.monitor, Some(Uuid::nil()));
+    }
 }
