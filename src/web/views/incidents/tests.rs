@@ -1044,15 +1044,99 @@ fn a_report_links_each_count_and_names_a_deleted_monitor() {
 }
 
 #[test]
-fn a_trend_draws_a_bar_per_busy_day_and_counts_the_peak() {
+fn a_trend_counts_every_busy_day() {
     let html = IncidentsReportPage::new(30, metrics(), None)
         .render()
         .unwrap();
     assert!(html.contains("opened per day"), "{html}");
     assert_eq!(html.matches("report-trend__slot").count(), 3, "{html}");
     assert_eq!(html.matches("report-trend__bar").count(), 2, "{html}");
-    assert_eq!(html.matches("report-trend__cap").count(), 1, "{html}");
-    assert!(html.contains("Dec 2: 0"), "{html}");
+    assert_eq!(
+        html.matches("class=\"report-trend__cap").count(),
+        2,
+        "{html}"
+    );
+    assert_eq!(html.matches("report-trend__cap--peak").count(), 1, "{html}");
+    assert!(
+        html.contains(r#"<time datetime="2026-12-02" data-tz="utc-day">Dec 2</time>: 0"#),
+        "{html}"
+    );
+}
+
+#[test]
+fn a_trend_axis_keeps_its_dates_apart() {
+    let ticks = |days: u64| {
+        let first = chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
+        let m = IncidentMetrics {
+            trend: (0..days)
+                .map(|d| IncidentTrendBucket {
+                    start: first + chrono::Days::new(d),
+                    count: 1,
+                })
+                .collect(),
+            ..metrics()
+        };
+        let trend = IncidentsReportPage::new(30, m, None).trend.unwrap();
+        (0..trend.bars.len())
+            .filter(|i| trend.bars[*i].tick)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ticks(31), [0, 10, 20, 30]);
+    assert_eq!(ticks(14), [0, 4, 8, 13]);
+    assert_eq!(ticks(8), [0, 2, 4, 7]);
+    assert_eq!(ticks(1), [0]);
+}
+
+#[test]
+fn a_trend_is_dense_once_its_counts_would_touch_on_a_phone() {
+    let dense = |bars, count| {
+        let start = chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
+        let m = IncidentMetrics {
+            trend: vec![IncidentTrendBucket { start, count }; bars],
+            ..metrics()
+        };
+        IncidentsReportPage::new(30, m, None).trend.unwrap().dense
+    };
+    assert!(dense(31, 1));
+    assert!(!dense(14, 99));
+    assert!(dense(14, 100));
+    assert!(!dense(8, 100));
+}
+
+#[test]
+fn a_single_incident_reads_as_one() {
+    let m = IncidentMetrics {
+        total: 1,
+        acknowledged: 0,
+        mtta_median_secs: None,
+        mtta_max_secs: None,
+        mttr_median_secs: Some(59_160.0),
+        mttr_max_secs: Some(59_160.0),
+        auto_resolved: 1,
+        human_resolved: 0,
+        closed_with_monitor: 0,
+        ..metrics()
+    };
+    let html = IncidentsReportPage::new(30, m, None).render().unwrap();
+    assert!(!html.contains("longest"), "{html}");
+    assert!(html.contains(">median</p>"), "{html}");
+    assert!(html.contains(">1 closed itself on recovery</p>"), "{html}");
+}
+
+#[test]
+fn the_list_a_report_opened_leads_back_to_its_window() {
+    let mut list = page(vec![]);
+    assert!(
+        list.render()
+            .unwrap()
+            .contains(r#"href="/incidents/reports""#)
+    );
+    list.report_value = Some(90);
+    assert!(
+        list.render()
+            .unwrap()
+            .contains(r#"href="/incidents/reports?window_days=90""#)
+    );
 }
 
 #[test]

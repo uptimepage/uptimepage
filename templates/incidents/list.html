@@ -8,7 +8,7 @@
       <span class="monitors-subhead__mono">{{ total }}</span>
     </div>
     <div class="flex items-center gap-2">
-      <a href="/incidents/reports" class="btn-ghost px-3 py-1.5 text-sm font-medium">reports</a>
+      <a href="/incidents/reports{% if let Some(days) = report_value %}?window_days={{ days }}{% endif %}" class="btn-ghost px-3 py-1.5 text-sm font-medium">reports</a>
       <a href="/incidents/declare"
          class="sticker-btn sticker-btn--primary px-3 py-1.5 text-sm font-medium">+ declare incident</a>
     </div>

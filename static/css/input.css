@@ -4002,15 +4002,21 @@
     .dashboard-kpi-card__spark--warn .dashboard-spark__fill { fill: var(--theme-state-warn-strong); }
 
     .report-row {
-        @apply -mx-2 flex items-center justify-between gap-2 rounded-sm px-2 py-1;
+        @apply -mx-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 rounded-sm px-2 py-1.5;
     }
     .report-row:hover { background: var(--theme-surface-sunk); }
     .report-row__count {
         @apply tabular-nums underline decoration-dotted underline-offset-2;
     }
+    .report-row__share {
+        @apply h-[3px] basis-full rounded-full;
+        background:
+            linear-gradient(var(--theme-text-muted) 0 0) no-repeat 0 / calc(100% * var(--share))
+            color-mix(in oklab, var(--theme-text-muted) 25%, transparent);
+    }
 
     .report-trend {
-        @apply mt-3 grid h-28 items-end gap-0.5 border-b;
+        @apply mb-6 mt-3 grid h-28 items-end gap-0.5 border-b;
         grid-auto-columns: minmax(0, 1fr);
         grid-auto-flow: column;
         border-color: var(--theme-line);
@@ -4027,8 +4033,22 @@
         background: var(--theme-text-muted);
     }
     .report-trend__cap {
-        @apply absolute inset-x-0 bottom-full text-center font-mono text-xs tabular-nums;
+        @apply absolute bottom-full left-1/2 -translate-x-1/2 font-mono text-xs tabular-nums;
         color: var(--theme-text);
+    }
+    @media (width < 48rem) {
+        .report-trend--dense .report-trend__cap:not(.report-trend__cap--peak) { display: none; }
+    }
+    .report-trend__tick {
+        @apply absolute left-1/2 top-full -translate-x-1/2 whitespace-nowrap pt-1.5 font-mono text-xs;
+        color: var(--theme-text-quiet);
+    }
+    .report-trend__slot:first-child .report-trend__tick { left: 0; translate: none; }
+    .report-trend__slot:last-child .report-trend__tick { right: 0; left: auto; translate: none; }
+    /* Some languages date a day in ten characters, which leaves a phone room
+       for the two ends only. */
+    @media (width < 40rem) {
+        .report-trend__slot:not(:first-child, :last-child) .report-trend__tick { display: none; }
     }
     .report-trend__tip {
         @apply pointer-events-none absolute bottom-full left-1/2 z-10 -translate-x-1/2 whitespace-nowrap rounded-sm border px-2 py-1 font-mono text-xs opacity-0;

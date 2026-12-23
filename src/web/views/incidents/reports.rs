@@ -4,7 +4,7 @@
 use askama::Template;
 use askama_web::WebTemplate;
 use axum::extract::{Query, State};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -54,6 +54,8 @@ pub struct Longest {
 pub struct ReportBucket {
     pub label: String,
     pub count: u64,
+    /// Part of every incident in the window, 0 to 1.
+    pub share: f64,
     pub href: String,
 }
 
@@ -67,18 +69,21 @@ pub struct ReportMonitorRow {
 }
 
 pub struct TrendBar {
+    pub day: NaiveDate,
     pub label: String,
     pub count: u64,
     /// Height as a share of the tallest bar, 0 to 1.
     pub share: f64,
     pub peak: bool,
+    /// Dated on the axis.
+    pub tick: bool,
 }
 
 pub struct Trend {
-    pub step: &'static str,
+    pub step: TrendStep,
+    /// Too many digits for a small screen to fit a count over each bar.
+    pub dense: bool,
     pub bars: Vec<TrendBar>,
-    pub first: String,
-    pub last: String,
 }
 
 pub struct LastIncident {
@@ -103,22 +108,21 @@ pub struct IncidentsReportPage {
     pub by_severity: Vec<ReportBucket>,
     pub by_state: Vec<ReportBucket>,
     pub by_cause: Vec<ReportBucket>,
-    pub auto_resolved: u64,
-    pub human_resolved: u64,
-    pub closed_with_monitor: u64,
+    pub closed_by: Option<String>,
     pub worst_monitors: Vec<ReportMonitorRow>,
 }
 
 impl IncidentsReportPage {
     pub(super) fn new(window: u32, m: IncidentMetrics, last: Option<OpsIncident>) -> Self {
         let list = |filter: &str| format!("/incidents?report={window}{filter}");
-        let buckets = |key: &str, buckets: Vec<MetricBucket>| {
+        let buckets = |key: &str, buckets: &[MetricBucket]| {
             buckets
-                .into_iter()
+                .iter()
                 .map(|b| ReportBucket {
                     href: list(&format!("&{key}={}", b.key)),
-                    label: b.key,
+                    label: b.key.clone(),
                     count: b.count,
+                    share: b.count as f64 / m.total.max(1) as f64,
                 })
                 .collect()
         };
@@ -136,12 +140,10 @@ impl IncidentsReportPage {
             last_incident: last.map(last_incident),
             kpis: kpis(&m, list("")),
             trend: (m.total > 0).then(|| trend(m.trend_step, &m.trend)),
-            by_severity: buckets("severity", m.by_severity),
-            by_state: buckets("state", m.by_state),
-            by_cause: buckets("cause", m.by_cause),
-            auto_resolved: m.auto_resolved,
-            human_resolved: m.human_resolved,
-            closed_with_monitor: m.closed_with_monitor,
+            by_severity: buckets("severity", &m.by_severity),
+            by_state: buckets("state", &m.by_state),
+            by_cause: buckets("cause", &m.by_cause),
+            closed_by: closed_by(&m),
             worst_monitors: m
                 .top_monitors_by_downtime
                 .into_iter()
@@ -173,18 +175,50 @@ fn rounded_span(secs: f64) -> String {
     span(secs.round().max(0.0) as u64)
 }
 
+/// How the closed incidents closed, or `None` when none did.
+fn closed_by(m: &IncidentMetrics) -> Option<String> {
+    let itself = if m.auto_resolved == 1 {
+        "itself"
+    } else {
+        "themselves"
+    };
+    let parts: Vec<String> = [
+        (m.auto_resolved, format!("closed {itself} on recovery")),
+        (m.human_resolved, "resolved by hand".into()),
+        (
+            m.closed_with_monitor,
+            "closed by deleting a monitor or group".into(),
+        ),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, how)| format!("{n} {how}"))
+    .collect();
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
 fn kpis(m: &IncidentMetrics, incidents_href: String) -> Vec<ReportKpi> {
-    let time = |label, median: Option<f64>, longest: Option<(f64, Uuid)>, hint: String| ReportKpi {
-        label,
-        quiet: median.is_none(),
-        value: median.map_or_else(|| "no data".into(), rounded_span),
-        href: None,
-        delta: None,
-        longest: longest.map(|(secs, id)| Longest {
-            span: rounded_span(secs),
-            href: format!("/incidents/{id}"),
-        }),
-        hint,
+    let time = |label, median: Option<f64>, longest: Option<(f64, Uuid)>, hint: String| {
+        let value = median.map(rounded_span);
+        let longest = longest
+            .map(|(secs, id)| Longest {
+                span: rounded_span(secs),
+                href: format!("/incidents/{id}"),
+            })
+            .filter(|l| value.as_ref() != Some(&l.span));
+        ReportKpi {
+            label,
+            quiet: value.is_none(),
+            hint: if value.is_some() && longest.is_none() {
+                format!("median{hint}")
+            } else {
+                hint
+            },
+            value: value.unwrap_or_else(|| "no data".into()),
+            href: None,
+            delta: None,
+            longest,
+        }
     };
     vec![
         ReportKpi {
@@ -235,24 +269,24 @@ fn kpis(m: &IncidentMetrics, incidents_href: String) -> Vec<ReportKpi> {
 }
 
 fn trend(step: TrendStep, buckets: &[IncidentTrendBucket]) -> Trend {
-    let day = |b: &IncidentTrendBucket| b.start.format("%b %-d").to_string();
     let most = buckets.iter().map(|b| b.count).max().unwrap_or(0).max(1);
     let peak = buckets.iter().position(|b| b.count == most);
+    let last = buckets.len().saturating_sub(1);
+    let every = (buckets.len() / 3).max(1);
+    let digits = most.to_string().len();
     Trend {
-        step: step.as_str(),
-        first: buckets.first().map(day).unwrap_or_default(),
-        last: buckets.last().map(day).unwrap_or_default(),
+        step,
+        dense: buckets.len() * digits > 28,
         bars: buckets
             .iter()
             .enumerate()
             .map(|(i, b)| TrendBar {
-                label: match step {
-                    TrendStep::Day => day(b),
-                    TrendStep::Week => format!("week of {}", day(b)),
-                },
+                day: b.start,
+                label: b.start.format("%b %-d").to_string(),
                 count: b.count,
                 share: b.count as f64 / most as f64,
                 peak: peak == Some(i),
+                tick: i == last || (i % every == 0 && last - i >= every),
             })
             .collect(),
     }

@@ -14,6 +14,9 @@
 //   data-tz="date"    — the day alone ("Today", "Yesterday", then the date),
 //                        tooltip included. For an instant known only to the
 //                        hour, where a clock time would be made up.
+//   data-tz="utc-day" — a UTC calendar day ("Dec 1"), never shifted into the
+//                        visitor's zone. For a chart bucketed by UTC day,
+//                        where the local day could be the one before.
 //   data-tz="day-time" — the date and time, short ("Oct 6, 4:22 PM", the year
 //                        added once it is not this one). For compact lists of
 //                        past events, where seconds are noise.
@@ -47,7 +50,7 @@
         return undefined;
     }
 
-    var timeFmt, timeSecFmt, dateFmt, dateYearFmt, dayTimeFmt, dayTimeYearFmt, windowFmt, windowYearFmt, weekdayFmt, exactFmt, fullDateFmt, fullFmt;
+    var timeFmt, timeSecFmt, dateFmt, dateYearFmt, dayTimeFmt, dayTimeYearFmt, windowFmt, windowYearFmt, weekdayFmt, exactFmt, utcDayFmt, utcFullFmt, fullDateFmt, fullFmt;
     try {
         // hourCycle is one of the few component options allowed alongside
         // timeStyle; undefined leaves the locale default untouched.
@@ -62,6 +65,8 @@
         windowYearFmt = new Intl.DateTimeFormat(pinned, { weekday: "short", year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short", hourCycle: hc });
         weekdayFmt = new Intl.DateTimeFormat(pinned, { weekday: "short" });
         exactFmt = new Intl.DateTimeFormat(pinned, { dateStyle: "medium", timeStyle: "medium", hourCycle: hc });
+        utcDayFmt = new Intl.DateTimeFormat(pinned, { month: "short", day: "numeric", timeZone: "UTC" });
+        utcFullFmt = new Intl.DateTimeFormat(pinned, { dateStyle: "full", timeZone: "UTC" });
         fullDateFmt = new Intl.DateTimeFormat(pinned, { dateStyle: "full" });
         fullFmt = new Intl.DateTimeFormat(pinned, { dateStyle: "full", timeStyle: "long", hourCycle: hc });
     } catch (_) { /* Intl unavailable: leave server text untouched */ }
@@ -167,12 +172,15 @@
             var then = new Date(el.getAttribute("datetime"));
             if (isNaN(then.getTime())) continue;
             var mode = el.getAttribute("data-tz");
-            var full = mode === "date" ? fullDateFmt.format(then) : fullFmt.format(then);
+            var full = mode === "date" ? fullDateFmt.format(then)
+                : mode === "utc-day" ? utcFullFmt.format(then)
+                : fullFmt.format(then);
             el.textContent = mode === "exact" ? exactFmt.format(then)
                 : mode === "day-time" ? (then.getFullYear() === now.getFullYear()
                     ? dayTimeFmt.format(then) : dayTimeYearFmt.format(then))
                 : mode === "window" ? (then.getFullYear() === now.getFullYear()
                     ? windowFmt.format(then) : windowYearFmt.format(then))
+                : mode === "utc-day" ? utcDayFmt.format(then)
                 : mode === "at" ? atLabel(then, now)
                 : mode === "date" ? dayLabel(then, now)
                 : relativeLabel(then, now);
