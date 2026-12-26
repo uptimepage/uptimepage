@@ -26,7 +26,7 @@ use crate::web::error::WebResult;
 use crate::web::views::on_call_roster::{Roster, org_members};
 use crate::web::views::resolve_org;
 
-/// Shifts listed in one day before the rest fold into a count.
+/// Shifts listed in one day before the rest fold away.
 const LINES_PER_DAY: usize = 4;
 
 pub struct CalendarModel {
@@ -60,8 +60,16 @@ pub struct DayCell {
     pub starts_at: DateTime<Utc>,
     pub ends_at: DateTime<Utc>,
     pub lines: Vec<ShiftLine>,
-    /// Shifts in the day beyond `lines`.
-    pub more: usize,
+}
+
+impl DayCell {
+    pub fn shown(&self) -> &[ShiftLine] {
+        &self.lines[..self.lines.len().min(LINES_PER_DAY)]
+    }
+
+    pub fn folded(&self) -> &[ShiftLine] {
+        &self.lines[self.shown().len()..]
+    }
 }
 
 /// One shift as a day shows it.
@@ -205,12 +213,9 @@ pub fn calendar(
         .map(|(date, w)| {
             let (starts_at, ends_at) = (w[0], w[1]);
             let first_touching = shifts.partition_point(|s| s.ends_at <= starts_at);
-            let mut touching = shifts[first_touching..]
+            let lines = shifts[first_touching..]
                 .iter()
-                .take_while(|s| s.starts_at < ends_at);
-            let lines = touching
-                .by_ref()
-                .take(LINES_PER_DAY)
+                .take_while(|s| s.starts_at < ends_at)
                 .map(|s| line(s, starts_at, tz, roster))
                 .collect();
             DayCell {
@@ -224,7 +229,6 @@ pub fn calendar(
                 starts_at,
                 ends_at,
                 lines,
-                more: touching.count(),
             }
         })
         .collect();
@@ -468,7 +472,7 @@ mod tests {
     }
 
     #[test]
-    fn a_crowded_day_folds_into_a_count() {
+    fn a_crowded_day_folds_what_does_not_fit() {
         let overrides = (0..6)
             .map(|h| {
                 cover(
@@ -480,8 +484,11 @@ mod tests {
             .collect();
         let cal = september(overrides);
         let d = day(&cal, "Sep 16");
-        assert_eq!(d.lines.len(), LINES_PER_DAY);
-        assert_eq!(d.more, 13 - LINES_PER_DAY);
+        assert_eq!(d.shown().len(), LINES_PER_DAY);
+        assert_eq!(d.folded().len(), 13 - LINES_PER_DAY);
+        let html = CalendarPartial { cal }.render().unwrap();
+        assert!(html.contains(r#"data-day-more="+9 more" aria-expanded="false""#));
+        assert_eq!(html.matches("data-day-more").count(), 1);
     }
 
     #[test]

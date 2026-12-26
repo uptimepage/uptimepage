@@ -1,0 +1,5 @@
+<div class="flex flex-wrap gap-x-1{% if l.overridden %} rounded bg-[color:var(--theme-accent-soft)] px-0.5 text-[color:var(--theme-accent)]{% else if l.who.is_empty() %} flash-text--warn{% endif %}"
+     title="{% if l.overridden %}override: {% endif %}{% if l.title.is_empty() %}no one on call{% else %}{{ l.title }}{% endif %}">
+  {% if let Some(from) = l.from %}<span class="font-mono{% if !l.overridden %} text-quiet{% endif %}">{{ from }}</span>{% endif %}
+  <span class="min-w-0 wrap-anywhere">{% if l.unreachable %}<span class="flash-text--warn" aria-hidden="true">!</span>{% endif %}{% if l.who.is_empty() %}no one{% else %}{{ l.who }}{% endif %}</span>
+</div>

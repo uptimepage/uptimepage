@@ -86,18 +86,19 @@ import { knowsZone } from "./_zoned.js";
         box.addEventListener(name, () => flash("✗ could not load the calendar, reload the page", false));
     });
 
-    box.addEventListener("keydown", (evt) => {
-        if ((evt.key === "Enter" || evt.key === " ") && evt.target.matches("[data-day][tabindex]")) {
-            evt.preventDefault();
-            evt.target.click();
-        }
-    });
-
     box.addEventListener("click", (evt) => {
         const remove = evt.target.closest("[data-override-remove]");
         if (remove) {
             if (busy) flash("✗ another change is still saving, try again", false);
             else removeOverride(remove);
+            return;
+        }
+        const more = evt.target.closest("[data-day-more]");
+        if (more) {
+            const rest = more.previousElementSibling;
+            rest.hidden = !rest.hidden;
+            more.textContent = rest.hidden ? more.getAttribute("data-day-more") : "show fewer";
+            more.setAttribute("aria-expanded", String(!rest.hidden));
             return;
         }
         const cell = evt.target.closest("[data-day]");
