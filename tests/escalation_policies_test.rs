@@ -14,6 +14,7 @@ use common::{make_user, unique_slug};
 use sqlx::PgPool;
 use uptimepage::domain::{
     EscalationTargetType, NewEscalationPolicy, NewEscalationStep, NewEscalationTarget, OrgId,
+    PolicyUse,
 };
 use uptimepage::storage::{EscalationPolicyStore, PgEscalationPolicyStore, create_org_with_owner};
 use uuid::Uuid;
@@ -261,4 +262,94 @@ async fn policies_are_isolated_per_org_pg() {
             .is_none()
     );
     assert!(store.get(a, pa.id).await.unwrap().is_some());
+}
+
+#[tokio::test]
+#[ignore]
+async fn the_list_carries_every_ladder_and_what_pages_through_it_pg() {
+    let Some(pool) = common::pg_pool_from_env().await else {
+        return;
+    };
+    let org = seed_org(&pool, "escusage").await;
+    let store = PgEscalationPolicyStore::new(pool.clone());
+    let channel = seed_channel(&pool, org, "ops").await;
+    let steps = vec![channel_step(1, 300, channel), channel_step(2, 600, channel)];
+    let own = store.create(org, policy("own", steps), 10).await.unwrap();
+    let def = store
+        .create(
+            org,
+            policy("fallback", vec![channel_step(1, 0, channel)]),
+            10,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.list_full(org).await.unwrap(),
+        vec![
+            store.get(org, def.id).await.unwrap().unwrap(),
+            store.get(org, own.id).await.unwrap().unwrap(),
+        ]
+    );
+    assert_eq!(own.steps.len(), 2);
+
+    let bound = seed_target(&pool, org).await;
+    seed_target(&pool, org).await;
+    store
+        .set_target_policy(org, bound, Some(own.id), None)
+        .await
+        .unwrap();
+    for (name, as_one, binding) in [("edge", true, Some(own.id)), ("label", false, Some(def.id))] {
+        let group: Uuid = sqlx::query_scalar(
+            "INSERT INTO monitor_groups (org_id, name, alert_as_one, escalation_policy_id) \
+             VALUES ($1, $2, $3, $4) RETURNING id",
+        )
+        .bind(org.0)
+        .bind(name)
+        .bind(as_one)
+        .bind(binding)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let member = seed_target(&pool, org).await;
+        if as_one {
+            store
+                .set_target_policy(org, member, Some(def.id), None)
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE targets SET group_id = $1 WHERE id = $2")
+            .bind(group)
+            .bind(member)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let used = |monitors, groups, idle| PolicyUse {
+        monitors,
+        groups,
+        alert_sources: 0,
+        idle,
+    };
+
+    let usage = store.usage(org).await.unwrap();
+    assert_eq!(usage.get(&own.id), Some(&used(1, 1, 0)));
+    assert_eq!(
+        usage.get(&def.id),
+        Some(&used(0, 0, 2)),
+        "edge pages for its member, and label leaves paging to its own"
+    );
+
+    store.set_org_default(org, Some(def.id)).await.unwrap();
+    let usage = store.usage(org).await.unwrap();
+    assert_eq!(usage.get(&own.id), Some(&used(1, 1, 0)));
+    assert_eq!(
+        usage.get(&def.id),
+        Some(&used(2, 0, 2)),
+        "the unbound monitor and label's member fall back on it"
+    );
+
+    let other = seed_org(&pool, "escusageo").await;
+    assert!(store.usage(other).await.unwrap().is_empty());
+    assert!(store.list_full(other).await.unwrap().is_empty());
 }

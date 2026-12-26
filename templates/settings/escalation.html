@@ -38,34 +38,44 @@
       <thead class="table-head bg-[color:var(--theme-surface-sunk)]">
         <tr>
           <th class="px-4 py-2">Name</th>
-          <th class="px-4 py-2">Levels</th>
+          <th class="px-4 py-2">Pages</th>
           <th class="px-4 py-2">Walks</th>
+          <th class="px-4 py-2">Used by</th>
         </tr>
       </thead>
       <tbody class="divide-y divide-[color:var(--theme-line)]">
         <tr>
+          <td class="px-4 py-2 align-top"><span class="font-medium">Production</span> <span class="cli-brackets text-xs">default</span></td>
           <td class="px-4 py-2 align-top">
-            <div class="font-medium">Production</div>
-            <p class="text-xs text-muted">Primary on-call, then Database on-call, then the #incidents Slack channel.</p>
+            <ol class="space-y-1">
+              <li class="flex gap-2"><span class="w-4 shrink-0 text-right font-mono text-xs leading-5 text-quiet">1</span><span>Primary <span class="text-xs text-muted">· sarah</span></span></li>
+              <li class="flex gap-2"><span class="w-4 shrink-0 text-right font-mono text-xs leading-5 text-quiet">2</span><span><span class="text-xs text-quiet">after 5m</span> Database <span class="text-xs text-muted">· marie</span></span></li>
+              <li class="flex gap-2"><span class="w-4 shrink-0 text-right font-mono text-xs leading-5 text-quiet">3</span><span><span class="text-xs text-quiet">after 10m</span> #incidents</span></li>
+            </ol>
           </td>
-          <td class="px-4 py-2 align-top font-mono tabular-nums">3</td>
           <td class="px-4 py-2 align-top font-mono tabular-nums">3×</td>
+          <td class="px-4 py-2 align-top">24 monitors</td>
         </tr>
         <tr>
+          <td class="px-4 py-2 align-top"><span class="font-medium">Payments</span></td>
           <td class="px-4 py-2 align-top">
-            <div class="font-medium">Payments</div>
-            <p class="text-xs text-muted">Payments on-call, then Primary on-call after 10 minutes.</p>
+            <ol class="space-y-1">
+              <li class="flex gap-2"><span class="w-4 shrink-0 text-right font-mono text-xs leading-5 text-quiet">1</span><span>Payments <span class="text-xs text-muted">· emma</span></span></li>
+              <li class="flex gap-2"><span class="w-4 shrink-0 text-right font-mono text-xs leading-5 text-quiet">2</span><span><span class="text-xs text-quiet">after 10m</span> Primary <span class="text-xs text-muted">· sarah</span></span></li>
+            </ol>
           </td>
-          <td class="px-4 py-2 align-top font-mono tabular-nums">2</td>
           <td class="px-4 py-2 align-top font-mono tabular-nums">2×</td>
+          <td class="px-4 py-2 align-top">6 monitors</td>
         </tr>
         <tr>
+          <td class="px-4 py-2 align-top"><span class="font-medium">Internal tools</span></td>
           <td class="px-4 py-2 align-top">
-            <div class="font-medium">Internal tools</div>
-            <p class="text-xs text-muted">Posts to the #ops Slack channel only.</p>
+            <ol class="space-y-1">
+              <li class="flex gap-2"><span class="w-4 shrink-0 text-right font-mono text-xs leading-5 text-quiet">1</span><span>#ops</span></li>
+            </ol>
           </td>
-          <td class="px-4 py-2 align-top font-mono tabular-nums">1</td>
           <td class="px-4 py-2 align-top font-mono tabular-nums">once</td>
+          <td class="px-4 py-2 align-top">3 monitors</td>
         </tr>
       </tbody>
     </table>

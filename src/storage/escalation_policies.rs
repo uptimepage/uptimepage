@@ -8,6 +8,8 @@
 //! [`EscalationPolicyStore::resolve_for_target`] hide deleted rows so a removed
 //! policy stops paging.
 
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
@@ -16,7 +18,7 @@ use uuid::Uuid;
 
 use crate::domain::{
     EscalationPolicy, EscalationPolicySummary, EscalationStep, EscalationTarget,
-    EscalationTargetType, NewEscalationPolicy, OrgId, UserId,
+    EscalationTargetType, NewEscalationPolicy, OrgId, PolicyUse, UserId,
 };
 use crate::error::codes;
 use crate::error::{AppError, Result};
@@ -27,6 +29,11 @@ use crate::storage::{accounts, orgs};
 pub trait EscalationPolicyStore: Send + Sync {
     /// Lightweight index (no steps loaded), newest first.
     async fn list(&self, org: OrgId) -> Result<Vec<EscalationPolicySummary>>;
+    /// [`Self::list`] with every policy's steps and targets.
+    async fn list_full(&self, org: OrgId) -> Result<Vec<EscalationPolicy>>;
+    /// What pages through each live policy, by the rules of
+    /// [`Self::resolve_for_target`]; one nothing is bound to may be left out.
+    async fn usage(&self, org: OrgId) -> Result<HashMap<Uuid, PolicyUse>>;
     /// Full policy with ordered steps + targets. `None` for missing/deleted.
     async fn get(&self, org: OrgId, id: Uuid) -> Result<Option<EscalationPolicy>>;
     /// Create one policy with its steps. Atomically capped at `max_policies`
@@ -59,11 +66,7 @@ pub trait EscalationPolicyStore: Send + Sync {
     async fn target_policy(&self, org: OrgId, target_id: Uuid) -> Result<Option<Uuid>>;
     /// [`Self::target_policy`] for each of `targets`; one without a live
     /// binding is left out.
-    async fn target_policies(
-        &self,
-        org: OrgId,
-        targets: &[Uuid],
-    ) -> Result<std::collections::HashMap<Uuid, Uuid>>;
+    async fn target_policies(&self, org: OrgId, targets: &[Uuid]) -> Result<HashMap<Uuid, Uuid>>;
     /// Bind (or clear) a monitor's policy. Caller validates the policy exists
     /// in the org. Returns `false` when the target does not exist in the org.
     /// Audited as `target.escalation_policy_set` when it changes the binding.
@@ -134,6 +137,7 @@ struct PolicyRow {
 #[derive(sqlx::FromRow)]
 struct StepRow {
     id: Uuid,
+    policy_id: Uuid,
     level: i32,
     delay_secs: i32,
 }
@@ -269,62 +273,79 @@ async fn insert_steps_tx(
     Ok(())
 }
 
-fn assemble(policy: PolicyRow, steps: Vec<StepRow>, targets: Vec<TargetRow>) -> EscalationPolicy {
-    let mut out: Vec<EscalationStep> = steps
-        .into_iter()
-        .map(|s| EscalationStep {
-            id: s.id,
-            level: s.level,
-            delay_secs: s.delay_secs,
-            targets: vec![],
-        })
-        .collect();
-    for t in targets {
-        if let Some(step) = out.iter_mut().find(|s| s.id == t.step_id) {
-            step.targets.push(EscalationTarget {
+fn step(s: &StepRow, targets: Vec<TargetRow>) -> EscalationStep {
+    EscalationStep {
+        id: s.id,
+        level: s.level,
+        delay_secs: s.delay_secs,
+        targets: targets
+            .into_iter()
+            .map(|t| EscalationTarget {
                 id: t.id,
                 target_type: EscalationTargetType::from_db_str(&t.target_type),
                 user_id: t.user_id,
                 schedule_id: t.schedule_id,
                 channel_id: t.channel_id,
-            });
-        }
+            })
+            .collect(),
     }
+}
+
+fn policy(p: PolicyRow, steps: Vec<EscalationStep>) -> EscalationPolicy {
     EscalationPolicy {
-        id: policy.id,
-        name: policy.name,
-        description: policy.description,
-        repeat_count: policy.repeat_count,
-        steps: out,
-        created_at: policy.created_at,
-        updated_at: policy.updated_at,
+        id: p.id,
+        name: p.name,
+        description: p.description,
+        repeat_count: p.repeat_count,
+        steps,
+        created_at: p.created_at,
+        updated_at: p.updated_at,
     }
 }
 
 impl PgEscalationPolicyStore {
-    /// Load steps + targets for a policy and assemble the full aggregate.
-    /// Assumes the policy row was already fetched (and proven live in `org`).
-    async fn hydrate(&self, org: OrgId, policy: PolicyRow) -> Result<EscalationPolicy> {
+    /// Load the steps + targets of `policies` and assemble the full aggregates,
+    /// in the same order. Assumes the rows were already fetched (and proven
+    /// live in `org`).
+    async fn hydrate(&self, org: OrgId, policies: Vec<PolicyRow>) -> Result<Vec<EscalationPolicy>> {
+        let ids: Vec<Uuid> = policies.iter().map(|p| p.id).collect();
         let steps: Vec<StepRow> = sqlx::query_as(
-            "SELECT id, level, delay_secs FROM escalation_steps \
-             WHERE org_id = $1 AND policy_id = $2 ORDER BY level",
+            "SELECT id, policy_id, level, delay_secs FROM escalation_steps \
+             WHERE org_id = $1 AND policy_id = ANY($2) ORDER BY level",
         )
         .bind(org.0)
-        .bind(policy.id)
+        .bind(&ids)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| AppError::Other(anyhow::anyhow!("load escalation_steps: {e}")))?;
         let targets: Vec<TargetRow> = sqlx::query_as(
             "SELECT t.id, t.step_id, t.target_type, t.user_id, t.schedule_id, t.channel_id \
              FROM escalation_targets t JOIN escalation_steps s ON s.id = t.step_id \
-             WHERE t.org_id = $1 AND s.policy_id = $2 ORDER BY t.created_at",
+             WHERE t.org_id = $1 AND s.policy_id = ANY($2) ORDER BY t.created_at",
         )
         .bind(org.0)
-        .bind(policy.id)
+        .bind(&ids)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| AppError::Other(anyhow::anyhow!("load escalation_targets: {e}")))?;
-        Ok(assemble(policy, steps, targets))
+        let mut by_step: HashMap<Uuid, Vec<TargetRow>> = HashMap::new();
+        for t in targets {
+            by_step.entry(t.step_id).or_default().push(t);
+        }
+        let mut by_policy: HashMap<Uuid, Vec<EscalationStep>> = HashMap::new();
+        for s in steps {
+            by_policy
+                .entry(s.policy_id)
+                .or_default()
+                .push(step(&s, by_step.remove(&s.id).unwrap_or_default()));
+        }
+        Ok(policies
+            .into_iter()
+            .map(|p| {
+                let steps = by_policy.remove(&p.id).unwrap_or_default();
+                policy(p, steps)
+            })
+            .collect())
     }
 }
 
@@ -369,6 +390,60 @@ impl EscalationPolicyStore for PgEscalationPolicyStore {
             .collect())
     }
 
+    async fn list_full(&self, org: OrgId) -> Result<Vec<EscalationPolicy>> {
+        let rows: Vec<PolicyRow> = sqlx::query_as(
+            "SELECT id, name, description, repeat_count, created_at, updated_at \
+             FROM escalation_policies WHERE org_id = $1 AND deleted_at IS NULL \
+             ORDER BY created_at DESC",
+        )
+        .bind(org.0)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| AppError::Other(anyhow::anyhow!("list full escalation_policies: {e}")))?;
+        self.hydrate(org, rows).await
+    }
+
+    async fn usage(&self, org: OrgId) -> Result<HashMap<Uuid, PolicyUse>> {
+        let rows: Vec<(Uuid, i64, i64, i64, i64)> = sqlx::query_as(
+            "SELECT COALESCE(b.id, d.id), \
+                    count(*) FILTER (WHERE u.kind = 'monitor'), \
+                    count(*) FILTER (WHERE u.kind = 'group'), \
+                    count(*) FILTER (WHERE u.kind = 'source'), \
+                    count(b.id) FILTER (WHERE u.kind = 'idle') \
+             FROM (SELECT t.org_id, t.escalation_policy_id AS own, \
+                          CASE WHEN g.alert_as_one THEN 'idle' ELSE 'monitor' END AS kind \
+                       FROM targets t LEFT JOIN monitor_groups g ON g.id = t.group_id \
+                       WHERE t.org_id = $1 \
+                   UNION ALL SELECT g.org_id, g.escalation_policy_id, \
+                          CASE WHEN g.alert_as_one THEN 'group' ELSE 'idle' END \
+                       FROM monitor_groups g WHERE g.org_id = $1 \
+                   UNION ALL SELECT s.org_id, s.escalation_policy_id, 'source' \
+                       FROM alert_sources s WHERE s.org_id = $1) u \
+             JOIN organizations o ON o.id = u.org_id \
+             LEFT JOIN escalation_policies b ON b.id = u.own \
+                 AND b.org_id = u.org_id AND b.deleted_at IS NULL \
+             LEFT JOIN escalation_policies d ON d.id = o.default_escalation_policy_id \
+                 AND d.org_id = o.id AND d.deleted_at IS NULL \
+             WHERE COALESCE(b.id, d.id) IS NOT NULL GROUP BY 1",
+        )
+        .bind(org.0)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| AppError::Other(anyhow::anyhow!("escalation policy usage: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, monitors, groups, alert_sources, idle)| {
+                let used = PolicyUse {
+                    monitors,
+                    groups,
+                    alert_sources,
+                    idle,
+                };
+                (id, used)
+            })
+            .collect())
+    }
+
     async fn get(&self, org: OrgId, id: Uuid) -> Result<Option<EscalationPolicy>> {
         let row: Option<PolicyRow> = sqlx::query_as(
             "SELECT id, name, description, repeat_count, created_at, updated_at \
@@ -379,10 +454,7 @@ impl EscalationPolicyStore for PgEscalationPolicyStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| AppError::Other(anyhow::anyhow!("get escalation_policy: {e}")))?;
-        match row {
-            Some(p) => Ok(Some(self.hydrate(org, p).await?)),
-            None => Ok(None),
-        }
+        Ok(self.hydrate(org, row.into_iter().collect()).await?.pop())
     }
 
     async fn create(
@@ -600,11 +672,7 @@ impl EscalationPolicyStore for PgEscalationPolicyStore {
         Ok(id)
     }
 
-    async fn target_policies(
-        &self,
-        org: OrgId,
-        targets: &[Uuid],
-    ) -> Result<std::collections::HashMap<Uuid, Uuid>> {
+    async fn target_policies(&self, org: OrgId, targets: &[Uuid]) -> Result<HashMap<Uuid, Uuid>> {
         let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
             "SELECT t.id, p.id FROM targets t \
              JOIN escalation_policies p \
@@ -913,6 +981,31 @@ impl EscalationPolicyStore for InMemoryEscalationPolicyStore {
             .collect())
     }
 
+    async fn list_full(&self, org: OrgId) -> Result<Vec<EscalationPolicy>> {
+        Ok(self
+            .inner
+            .lock()
+            .policies
+            .iter()
+            .filter(|(o, _, deleted)| *o == org && !*deleted)
+            .map(|(_, p, _)| p.clone())
+            .collect())
+    }
+
+    /// Only what was bound here: this store does not know the org's monitors.
+    async fn usage(&self, org: OrgId) -> Result<HashMap<Uuid, PolicyUse>> {
+        let g = self.inner.lock();
+        let mut out: HashMap<Uuid, PolicyUse> = HashMap::new();
+        let live = |o: &OrgId, p: &Uuid| *o == org && g.live(org, *p);
+        for (_, _, p) in g.target_policy.iter().filter(|(o, _, p)| live(o, p)) {
+            out.entry(*p).or_default().monitors += 1;
+        }
+        for (_, _, p) in g.group_policy.iter().filter(|(o, _, p)| live(o, p)) {
+            out.entry(*p).or_default().groups += 1;
+        }
+        Ok(out)
+    }
+
     async fn get(&self, org: OrgId, id: Uuid) -> Result<Option<EscalationPolicy>> {
         Ok(self
             .inner
@@ -1030,12 +1123,8 @@ impl EscalationPolicyStore for InMemoryEscalationPolicyStore {
         Ok(true)
     }
 
-    async fn target_policies(
-        &self,
-        org: OrgId,
-        targets: &[Uuid],
-    ) -> Result<std::collections::HashMap<Uuid, Uuid>> {
-        let mut out = std::collections::HashMap::new();
+    async fn target_policies(&self, org: OrgId, targets: &[Uuid]) -> Result<HashMap<Uuid, Uuid>> {
+        let mut out = HashMap::new();
         for t in targets {
             if let Some(p) = self.target_policy(org, *t).await? {
                 out.insert(*t, p);

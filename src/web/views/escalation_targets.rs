@@ -6,8 +6,8 @@ use uuid::Uuid;
 
 use crate::app::AppState;
 use crate::domain::{
-    EscalationTarget, EscalationTargetType, NotificationChannel, OnCallScheduleDetail, OrgId,
-    resolve_on_call,
+    EscalationStep, EscalationTarget, EscalationTargetType, NotificationChannel,
+    OnCallScheduleDetail, OrgId, resolve_on_call,
 };
 use crate::web::error::WebResult;
 use crate::web::views::on_call_roster::{MemberChoice, Roster, org_members};
@@ -71,6 +71,15 @@ impl Pageables {
                 })
                 .collect(),
         }
+    }
+
+    /// What `step` pages, without targets deleted since it was saved.
+    pub fn of(&self, step: &EscalationStep) -> Vec<Pageable> {
+        step.targets
+            .iter()
+            .filter_map(|t| self.find(t))
+            .cloned()
+            .collect()
     }
 
     /// `None` for a target deleted since the level was saved.

@@ -702,7 +702,7 @@ mod tests {
         assert!(html.contains("Production, Nights page Primary and will reach no one"));
         let html = list(vec![row(&[], &[])]);
         assert!(html.contains("No escalation policy pages Primary."));
-        assert!(html.contains("no escalation policy pages it"));
+        assert!(html.contains("pages it</div>"));
     }
 
     #[test]

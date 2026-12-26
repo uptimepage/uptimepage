@@ -49,7 +49,7 @@ blurb = "A tour of the app: dashboard, monitors, incidents, settings, and sharin
 section = "guide"
 scope = "everyone"
 created = 2026-07-22
-lastmod = 2026-10-29
+lastmod = 2026-12-26
 
 [[page]]
 slug = "incidents"

@@ -17,7 +17,7 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use crate::app::AppState;
-use crate::domain::{EscalationTarget, OrgId};
+use crate::domain::{EscalationStep, EscalationTarget, OrgId, PolicyUse};
 use crate::duration::exact_duration;
 use crate::error::AppError;
 use crate::request::{AuthedBrowser, CurrentOrg, CurrentUser};
@@ -33,9 +33,82 @@ pub struct PolicyRow {
     pub id: String,
     pub name: String,
     pub description: Option<String>,
-    pub step_count: i64,
+    pub levels: Vec<LevelLine>,
     pub repeat_count: i32,
-    pub created: chrono::DateTime<chrono::Utc>,
+    pub is_default: bool,
+    /// What pages through it, as `3 monitors`.
+    pub used_by: Vec<String>,
+    /// What deleting it does, for the confirmation.
+    pub on_delete: String,
+}
+
+/// One level as the list shows it.
+pub struct LevelLine {
+    pub level: i32,
+    /// The wait since the level before; `None` for the first.
+    pub after: Option<String>,
+    pub targets: Vec<Pageable>,
+}
+
+impl LevelLine {
+    pub fn reaches_someone(&self) -> bool {
+        self.targets.iter().any(|t| t.reaches)
+    }
+}
+
+fn level_lines(steps: &[EscalationStep], among: &Pageables) -> Vec<LevelLine> {
+    let waits = steps
+        .iter()
+        .map(|s| Some(exact_duration(s.delay_secs.unsigned_abs().into())));
+    std::iter::once(None)
+        .chain(waits)
+        .zip(steps)
+        .map(|(after, s)| LevelLine {
+            level: s.level,
+            after,
+            targets: among.of(s),
+        })
+        .collect()
+}
+
+fn used_by(used: PolicyUse) -> Vec<String> {
+    [
+        (used.monitors, "monitor"),
+        (used.groups, "group"),
+        (used.alert_sources, "alert source"),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, what)| format!("{n} {what}{}", if n == 1 { "" } else { "s" }))
+    .collect()
+}
+
+/// `other_default` is the org default this policy is not.
+fn on_delete(name: &str, used: PolicyUse, is_default: bool, other_default: Option<&str>) -> String {
+    let users = used_by(used);
+    let mut out = if users.is_empty() {
+        format!("No monitor, group or alert source pages through {name} now.")
+    } else {
+        let then = match other_default {
+            Some(default) => format!("page through the org default, {default}, instead"),
+            None => "page only the channels bound to them, if any, without a ladder".to_owned(),
+        };
+        format!("{name} is used by {}. They will {then}.", users.join(", "))
+    };
+    if is_default {
+        out.push_str(" It is the org default, and nothing takes its place.");
+    }
+    match used.idle {
+        0 => {}
+        1 => out.push_str(
+            " It is also cleared from 1 monitor or group that does not page through it now.",
+        ),
+        n => out.push_str(&format!(
+            " It is also cleared from {n} monitors or groups that do not page through it now."
+        )),
+    }
+    out.push_str(" An open incident still escalating through it stops there.");
+    out
 }
 
 /// One option in a `<select>` / checkbox set.
@@ -180,8 +253,17 @@ pub async fn list_partial(
         Ok(o) => o,
         Err(resp) => return Ok(*resp),
     };
-    let policies = state.escalation_policy_store.list(org).await?;
-    let default_id = state.escalation_policy_store.org_default(org).await?;
+    let store = &state.escalation_policy_store;
+    let (policies, default_id, mut usage, among) = tokio::try_join!(
+        async { Ok(store.list_full(org).await?) },
+        async { Ok(store.org_default(org).await?) },
+        async { Ok(store.usage(org).await?) },
+        Pageables::load(&state, org, Utc::now()),
+    )?;
+    let default_name = policies
+        .iter()
+        .find(|p| Some(p.id) == default_id)
+        .map(|p| p.name.clone());
     let default_choices = policies
         .iter()
         .map(|p| Choice {
@@ -192,13 +274,20 @@ pub async fn list_partial(
         .collect();
     let rows: Vec<PolicyRow> = policies
         .into_iter()
-        .map(|p| PolicyRow {
-            id: p.id.to_string(),
-            name: p.name,
-            description: p.description,
-            step_count: p.step_count,
-            repeat_count: p.repeat_count,
-            created: p.created_at,
+        .map(|p| {
+            let is_default = Some(p.id) == default_id;
+            let used = usage.remove(&p.id).unwrap_or_default();
+            let other_default = default_name.as_deref().filter(|_| !is_default);
+            PolicyRow {
+                id: p.id.to_string(),
+                on_delete: on_delete(&p.name, used, is_default, other_default),
+                levels: level_lines(&p.steps, &among),
+                name: p.name,
+                description: p.description,
+                repeat_count: p.repeat_count,
+                is_default,
+                used_by: used_by(used),
+            }
         })
         .collect();
     let locked = rows.is_empty() && plan_locked(&state, org).await?;
@@ -421,31 +510,153 @@ mod tests {
         &html[at..at + html[at..].find("</label>").unwrap()]
     }
 
-    #[test]
-    fn list_renders_default_selector_and_rows() {
+    fn step(level: i32, delay_secs: i32, targets: Vec<EscalationTarget>) -> EscalationStep {
+        EscalationStep {
+            id: Uuid::nil(),
+            level,
+            delay_secs,
+            targets,
+        }
+    }
+
+    fn row(steps: &[EscalationStep], used: PolicyUse, default: Option<&str>) -> PolicyRow {
+        PolicyRow {
+            id: "abc".into(),
+            name: "Production".into(),
+            description: Some("on-call ladder".into()),
+            levels: level_lines(steps, &among()),
+            repeat_count: 1,
+            is_default: default.is_none(),
+            on_delete: on_delete("Production", used, default.is_none(), default),
+            used_by: used_by(used),
+        }
+    }
+
+    fn list(row: PolicyRow) -> String {
         let html = EscalationPartial {
-            policies: vec![PolicyRow {
-                id: "abc".into(),
-                name: "Primary".into(),
-                description: Some("on-call ladder".into()),
-                step_count: 2,
-                repeat_count: 1,
-                created: "2026-06-04T12:00:00Z".parse().unwrap(),
-            }],
             default_choices: vec![Choice {
                 id: "abc".into(),
-                name: "Primary".into(),
-                selected: true,
+                name: "Production".into(),
+                selected: row.is_default,
             }],
-            has_default: true,
+            has_default: row.is_default,
+            policies: vec![row],
             locked: false,
         }
         .render()
         .unwrap();
-        assert!(html.contains("Primary"));
-        assert!(html.contains(r#"href="/settings/escalation/abc/edit""#));
-        assert!(html.contains(r#"hx-delete="/api/v1/escalation-policies/abc""#));
+        html.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn the_list_says_who_each_level_pages_and_how_long_it_waits_first() {
+        let html = list(row(
+            &[
+                step(1, 300, vec![target(EscalationTargetType::Schedule, 3)]),
+                step(
+                    2,
+                    600,
+                    vec![
+                        target(EscalationTargetType::Channel, 1),
+                        target(EscalationTargetType::User, 4),
+                    ],
+                ),
+            ],
+            PolicyUse::default(),
+            None,
+        ));
+        let (first, second) = html.split_once("after 5m").unwrap();
+        assert!(first.contains("Primary"), "{first}");
+        assert!(first.contains("· olena"), "{first}");
+        assert!(second.contains("Ops"), "{second}");
+        assert!(second.contains("taras@example.com"), "{second}");
+        assert!(!html.contains("after 10m"), "{html}");
+        assert!(!html.contains("reaches no one"), "{html}");
+        assert!(html.contains("2×"), "{html}");
+    }
+
+    #[test]
+    fn the_list_warns_of_a_level_that_reaches_no_one() {
+        let off = target(EscalationTargetType::Channel, 2);
+        let deleted = target(EscalationTargetType::Channel, 99);
+        for targets in [vec![off], vec![deleted], vec![]] {
+            let html = list(row(&[step(1, 0, targets)], PolicyUse::default(), None));
+            assert!(html.contains("reaches no one"), "{html}");
+        }
+    }
+
+    #[test]
+    fn the_list_warns_of_a_policy_with_no_levels() {
+        let html = list(row(&[], PolicyUse::default(), None));
+        assert!(html.contains("no levels, reaches no one"), "{html}");
+    }
+
+    #[test]
+    fn the_list_counts_what_pages_through_a_policy() {
+        let used = PolicyUse {
+            monitors: 1,
+            groups: 0,
+            alert_sources: 2,
+            idle: 0,
+        };
+        let html = list(row(&[], used, Some("Fallback")));
+        assert!(html.contains(">1 monitor<"), "{html}");
+        assert!(html.contains(">2 alert sources<"), "{html}");
+        assert!(!html.contains("group"), "{html}");
+        assert!(!html.contains(">default<"), "{html}");
+        assert!(
+            html.contains(
+                "Production is used by 1 monitor, 2 alert sources. \
+                 They will page through the org default, Fallback, instead."
+            ),
+            "{html}"
+        );
+
+        let html = list(row(&[], used, None));
+        assert!(html.contains(">default<"), "{html}");
+        assert!(
+            html.contains(
+                "They will page only the channels bound to them, if any, without a ladder. \
+                 It is the org default, and nothing takes its place."
+            ),
+            "{html}"
+        );
+        assert!(list(row(&[], PolicyUse::default(), None)).contains("nothing yet"));
+    }
+
+    #[test]
+    fn deleting_an_unused_policy_says_what_it_still_clears() {
+        let idle = |idle| PolicyUse {
+            idle,
+            ..PolicyUse::default()
+        };
+        assert_eq!(
+            on_delete("Nights", idle(0), false, Some("Production")),
+            "No monitor, group or alert source pages through Nights now. \
+             An open incident still escalating through it stops there."
+        );
+        assert_eq!(
+            on_delete("Nights", idle(0), true, None),
+            "No monitor, group or alert source pages through Nights now. \
+             It is the org default, and nothing takes its place. \
+             An open incident still escalating through it stops there."
+        );
+        assert_eq!(
+            on_delete("Nights", idle(2), false, None),
+            "No monitor, group or alert source pages through Nights now. \
+             It is also cleared from 2 monitors or groups that do not page through it now. \
+             An open incident still escalating through it stops there."
+        );
+    }
+
+    #[test]
+    fn list_renders_default_selector_and_rows() {
+        let html = list(row(&[], PolicyUse::default(), None));
         assert!(html.contains("data-default-select"));
+        assert!(html.contains("selected"));
+        assert!(html.contains("on-call ladder"));
+        assert!(html.contains(r#"hx-delete="/api/v1/escalation-policies/abc""#));
+        assert!(html.contains("escalation:refresh"));
     }
 
     #[test]

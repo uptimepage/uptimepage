@@ -1256,6 +1256,14 @@ async fn an_open_incident_names_who_the_next_level_reaches_pg() {
         form.contains(&format!("Primary · {name} (no paging channels)")),
         "{form}"
     );
+    let (status, _, list) = fetch(&app, "/web/partials/settings/escalation").await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert!(
+        list.contains(&format!("· {name} (no paging channels)")),
+        "{list}"
+    );
+    assert!(list.contains("after 5m"), "{list}");
+    assert!(list.contains("reaches no one"), "{list}");
     contacts
         .replace_for_user(org, responder, vec![own])
         .await

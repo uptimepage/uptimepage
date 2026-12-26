@@ -145,11 +145,9 @@ fn targets_of(policy: &EscalationPolicy, level: i32, pageables: &Pageables) -> V
     policy
         .steps
         .iter()
-        .filter(|s| s.level == level)
-        .flat_map(|s| &s.targets)
-        .filter_map(|t| pageables.find(t))
-        .cloned()
-        .collect()
+        .find(|s| s.level == level)
+        .map(|s| pageables.of(s))
+        .unwrap_or_default()
 }
 
 /// The engine judges a step only when it falls due, and one it puts off comes

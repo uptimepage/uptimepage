@@ -1,7 +1,8 @@
 // Org-default escalation-policy selector on /settings/escalation. The list is
 // swapped in by HTMX, so the change handler is delegated from <body> and
 // survives every refresh. Saves to PUT /api/v1/escalation-policies/default.
-// A refused save puts the saved choice back.
+// A refused save puts the saved choice back; a kept one redraws the table,
+// where the default is marked and counted.
 (function () {
     // The combobox redraws its label on `change`; `reverting` keeps that
     // event from saving again.
@@ -39,6 +40,9 @@
             if (res.ok) {
                 for (const o of sel.options) o.defaultSelected = o.selected;
                 show("✓ saved", true);
+                window.htmx.ajax("GET", "/web/partials/settings/escalation", {
+                    target: "#policy-table", select: "#policy-table", swap: "outerHTML",
+                });
             } else {
                 let msg = "save failed";
                 try {

@@ -79,6 +79,20 @@ pub struct EscalationPolicy {
     pub updated_at: DateTime<Utc>,
 }
 
+/// What pages through a policy, bound to it or falling back on it as the org
+/// default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PolicyUse {
+    /// Without those whose group pages for them.
+    pub monitors: i64,
+    /// Groups that alert as one.
+    pub groups: i64,
+    pub alert_sources: i64,
+    /// Bound to it but not paging through it: members of a group that alerts
+    /// as one, and groups that do not.
+    pub idle: i64,
+}
+
 /// Lightweight list row (no steps loaded) for the policy index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct EscalationPolicySummary {

@@ -79,7 +79,7 @@ pub use credential::{CredentialAction, CredentialOrigin, LinkedIdentity, OauthPr
 pub use escalation_policy::{
     EscalationDecision, EscalationPolicy, EscalationPolicySummary, EscalationStep,
     EscalationTarget, EscalationTargetType, NewEscalationPolicy, NewEscalationStep,
-    NewEscalationTarget, next_step, wait_after,
+    NewEscalationTarget, PolicyUse, next_step, wait_after,
 };
 pub use group_choice::{GroupChoice, normalize_group_name};
 pub use heartbeat::{CadenceAdvice, HeartbeatPingRecord, ObservedCadence, Ping, PingSignal};

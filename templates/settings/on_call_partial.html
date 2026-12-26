@@ -1,7 +1,7 @@
 {% if schedules.is_empty() %}
 <p class="px-4 py-6 font-mono text-xs text-quiet">{% if locked %}# no on-call schedules — new ones need the Team plan{% else %}# no on-call schedules yet — add one above, then page it from an escalation policy{% endif %}</p>
 {% else %}
-<div>
+<div class="overflow-x-auto">
   <table class="w-full text-left text-sm">
     <thead class="table-head bg-[color:var(--theme-surface-sunk)]">
       <tr>
@@ -21,7 +21,7 @@
           <div class="flash-text flash-text--warn text-xs">no paging channels: {{ s.unreachable|join(", ") }}</div>
           {% endif %}
           {% if s.paged_by.is_empty() %}
-          <div class="text-xs text-quiet">no escalation policy pages it</div>
+          <div class="text-xs text-quiet">no <a href="/settings/escalation" class="underline decoration-dotted hover:text-body">escalation policy</a> pages it</div>
           {% endif %}
         </td>
         <td class="px-4 py-2 align-top text-body">
