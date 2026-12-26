@@ -1,9 +1,12 @@
 // Schedule calendar on the on-call edit page. The server renders each month:
 // who is on call each day, overrides highlighted, and the overrides still to
-// come. Click a start day, then an end day, then pick who covers; the override
-// is POSTed to /api/v1/on-call/schedules/{id}/overrides and the month reloads.
-// Every day carries its own window as instants, so nothing here reads zones,
-// and the API refuses an override the same person already covers.
+// come. Click a start day, then an end day, then pick who covers, for whole
+// days or from one time to another; the override is POSTed to
+// /api/v1/on-call/schedules/{id}/overrides and the month reloads. Every day
+// carries its own window as instants, so only hours are read in the schedule's
+// zone, and the API refuses an override the same person already covers.
+import { coverHours } from "./_cover_hours.js";
+import { knowsZone } from "./_zoned.js";
 
 (function () {
     const root = document.querySelector("[data-overrides]");
@@ -13,7 +16,7 @@
     const hint = root.querySelector("[data-cal-hint]");
     const picker = root.querySelector("[data-cal-picker]");
     const result = root.querySelector("[data-cal-result]");
-    const memberSelect = root.querySelector("[data-override-members]");
+    const pickerTmpl = root.querySelector("[data-cal-picker-template]");
     const HINT = hint.textContent;
     const SELECTED = ["ring-2", "ring-inset", "ring-[color:var(--theme-accent)]"];
 
@@ -112,40 +115,65 @@
         showPicker();
     });
 
+    // What the picker covers: the days whole, or the hours typed for them.
+    function covered(first, last) {
+        const zone = box.querySelector("[data-cal]").getAttribute("data-zone");
+        if (picker.querySelector("[data-cover-kind]:checked").value === "all day") {
+            return {
+                startsAt: first.getAttribute("data-start"),
+                endsAt: last.getAttribute("data-end"),
+                text: `midnight to midnight in ${zone}`,
+            };
+        }
+        if (!knowsZone(zone)) return { error: `this browser cannot read times in ${zone}` };
+        const cover = coverHours(
+            first.getAttribute("data-date"),
+            last.getAttribute("data-date"),
+            picker.querySelector("[data-cover-from]").value,
+            picker.querySelector("[data-cover-to]").value,
+            zone,
+        );
+        return cover.error ? cover : { ...cover, text: `${cover.text} in ${zone}` };
+    }
+
     function showPicker() {
-        picker.textContent = "";
-        if (!memberSelect || memberSelect.options.length === 0) {
+        picker.replaceChildren(pickerTmpl.content.cloneNode(true));
+        const select = picker.querySelector("[data-cover-who]");
+        if (select.options.length === 0) {
             flash("✗ no members to assign", false);
             return;
         }
         const cells = days();
         const [lo, hi] = range();
-        const label = document.createElement("span");
-        label.className = "text-sm text-muted";
         const first = cells[lo].getAttribute("data-label");
         const last = cells[hi].getAttribute("data-label");
-        label.textContent = `cover ${lo === hi ? first : `${first}–${last}`}:`;
-        const select = memberSelect.cloneNode(true);
-        select.className = "field";
-        select.setAttribute("data-sm-combobox", "");
-        select.setAttribute("aria-label", "Who covers");
-        const assign = document.createElement("button");
-        assign.type = "button";
-        assign.className = "sticker-btn sticker-btn--primary px-3 py-1 text-sm";
-        assign.textContent = "assign";
-        const cancel = document.createElement("button");
-        cancel.type = "button";
-        cancel.className = "btn-ghost px-3 py-1 text-sm";
-        cancel.textContent = "cancel";
+        picker.querySelector("[data-cover-days]").textContent = `cover ${lo === hi ? first : `${first}–${last}`}:`;
+        const assign = picker.querySelector("[data-cover-assign]");
+        const cancel = picker.querySelector("[data-cover-cancel]");
+        const sync = () => {
+            const kind = picker.querySelector("[data-cover-kind]:checked").value;
+            picker.querySelector("[data-cover-hours]").hidden = kind !== "hours";
+            const cover = covered(cells[lo], cells[hi]);
+            hint.textContent = `# ${cover.error ?? cover.text}`;
+        };
+        picker.querySelectorAll("[data-cover-kind], [data-cover-from], [data-cover-to]").forEach((input) => {
+            input.addEventListener("input", sync);
+            // Enter would submit the schedule form around the calendar.
+            input.addEventListener("keydown", (evt) => {
+                if (evt.key !== "Enter") return;
+                evt.preventDefault();
+                assign.click();
+            });
+        });
         assign.addEventListener("click", async () => {
             if (busy) return;
-            const opt = select.options[select.selectedIndex];
+            const cover = covered(cells[lo], cells[hi]);
+            if (cover.error) {
+                flash("✗ " + cover.error, false);
+                return;
+            }
             busy = assign.disabled = cancel.disabled = true;
-            const added = await assignOverride(
-                cells[lo].getAttribute("data-start"),
-                cells[hi].getAttribute("data-end"),
-                opt.value,
-            );
+            const added = await assignOverride(cover.startsAt, cover.endsAt, select.value);
             busy = false;
             if (added) {
                 clearSelection();
@@ -156,7 +184,7 @@
             }
         });
         cancel.addEventListener("click", clearSelection);
-        picker.append(label, select, assign, cancel);
+        sync();
         window.smInitComboboxes?.();
         picker.hidden = false;
     }

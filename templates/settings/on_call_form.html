@@ -49,19 +49,36 @@
         Who is on call each day of the saved schedule, with days and handoff
         times in the zone named above the grid. Overrides are highlighted and
         beat the rotation for their window. To add one, click a start day and an
-        end day, then pick who covers.
+        end day, then pick who covers, all day or for the hours you set.
       </p>
       <div class="sticker-card space-y-3 p-4">
         <div id="on-call-calendar" hx-sync="this:replace">{% include "settings/_on_call_calendar.html" %}</div>
         <p data-cal-hint aria-live="polite" class="font-mono text-xs text-quiet"># click a start day, then an end day, then choose who covers</p>
-        <div data-cal-picker hidden class="flex flex-wrap items-center gap-2"></div>
+        <div data-cal-picker hidden class="flex flex-wrap items-center gap-x-3 gap-y-2"></div>
         <p data-cal-result role="status" aria-live="polite" class="flash-text text-xs"></p>
       </div>
-      <select data-override-members class="hidden">
-        {% for m in form.members %}
-        <option value="{{ m.id }}">{{ m.email }}{% if !m.reachable %} (no paging channels){% endif %}</option>
-        {% endfor %}
-      </select>
+      <template data-cal-picker-template>
+        <span data-cover-days class="text-sm text-muted"></span>
+        <div class="sm-rail" role="radiogroup" aria-label="How much of the days">
+          {% for kind in ["all day", "hours"] %}
+          <label class="sm-rail__seg">
+            <input type="radio" name="cover_kind" data-cover-kind value="{{ kind }}" class="sr-only"{% if loop.first %} checked{% endif %}>{{ kind }}
+          </label>
+          {% endfor %}
+        </div>
+        <span data-cover-hours hidden class="flex items-center gap-2">
+          <input type="time" data-cover-from value="{{ form.blank_window.from }}" aria-label="From" class="field font-mono">
+          <span class="font-mono text-xs text-quiet">to</span>
+          <input type="time" data-cover-to value="{{ form.blank_window.to }}" aria-label="To" class="field font-mono">
+        </span>
+        <select data-cover-who data-sm-combobox class="field" aria-label="Who covers">
+          {% for m in form.members %}
+          <option value="{{ m.id }}">{{ m.email }}{% if !m.reachable %} (no paging channels){% endif %}</option>
+          {% endfor %}
+        </select>
+        <button type="button" data-cover-assign class="sticker-btn sticker-btn--primary px-3 py-1 text-sm">assign</button>
+        <button type="button" data-cover-cancel class="btn-ghost px-3 py-1 text-sm">cancel</button>
+      </template>
     </section>
     {% endif %}
 

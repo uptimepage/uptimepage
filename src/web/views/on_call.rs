@@ -923,5 +923,6 @@ mod tests {
         assert!(html.contains(r#"data-month="2026-09""#));
         assert!(html.contains("data-cal-grid"));
         assert!(html.contains("on_call_calendar"));
+        assert!(html.contains(r#"data-cover-from value="09:00""#));
     }
 }

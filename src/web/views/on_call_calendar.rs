@@ -4,7 +4,7 @@
 //!
 //! Month navigation swaps the partial; adding or removing an override runs
 //! against the JSON API and reloads it. Each day carries its own window as
-//! instants, so the browser never does timezone math.
+//! instants, and its date for an override of part of it.
 
 use askama::Template;
 use askama_web::WebTemplate;
@@ -46,6 +46,7 @@ pub struct CalendarModel {
 }
 
 pub struct DayCell {
+    pub date: NaiveDate,
     pub day: u32,
     /// `Mon`, naming the day where the list stands in for the grid.
     pub weekday: String,
@@ -213,6 +214,7 @@ pub fn calendar(
                 .map(|s| line(s, starts_at, tz, roster))
                 .collect();
             DayCell {
+                date: *date,
                 day: date.day(),
                 weekday: date.format("%a").to_string(),
                 label: date.format("%b %-d").to_string(),
@@ -625,7 +627,8 @@ mod tests {
         }
         .render()
         .unwrap();
-        assert!(html.contains(r#"data-month="2026-09""#));
+        assert!(html.contains(r#"data-month="2026-09" data-zone="Europe/Kyiv""#));
+        assert!(html.contains(r#"data-date="2026-09-14" data-label="Sep 14""#));
         assert!(
             html.contains(r#"data-start="2026-09-13T21:00:00Z" data-end="2026-09-14T21:00:00Z""#)
         );

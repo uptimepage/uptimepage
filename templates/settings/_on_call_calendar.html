@@ -1,6 +1,6 @@
 {# One month of the schedule calendar, rendered inline on the edit page and
    swapped in by month navigation. #}
-<div data-cal data-month="{{ cal.month }}" class="space-y-3">
+<div data-cal data-month="{{ cal.month }}" data-zone="{{ cal.zone }}" class="space-y-3">
   <div class="flex items-center justify-between gap-3">
     {% if let Some(prev) = cal.prev %}
     <button type="button" class="row-link text-sm"
@@ -23,7 +23,7 @@
     <div class="hidden bg-[color:var(--theme-surface-sunk)] px-1 py-1 text-center text-quiet sm:block">{{ h }}</div>
     {% endfor %}
     {% for d in cal.days %}
-    <div data-day{% if d.past %} data-past{% else %} tabindex="0" role="button"{% endif %} data-start="{{ d.starts_at|iso_ts }}" data-end="{{ d.ends_at|iso_ts }}" data-label="{{ d.label }}"
+    <div data-day{% if d.past %} data-past{% else %} tabindex="0" role="button"{% endif %} data-start="{{ d.starts_at|iso_ts }}" data-end="{{ d.ends_at|iso_ts }}" data-date="{{ d.date }}" data-label="{{ d.label }}"
          class="flex min-w-0 select-none gap-3 bg-[color:var(--theme-surface)] p-2 sm:block sm:min-h-20 sm:space-y-0.5 sm:p-1{% if !d.in_month %} opacity-50{% endif %}{% if !d.past %} cursor-pointer{% endif %}">
       <div class="w-14 shrink-0 sm:w-auto sm:text-right">
         <span class="text-quiet sm:hidden">{{ d.weekday }}</span>
