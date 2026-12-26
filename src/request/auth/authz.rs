@@ -130,7 +130,10 @@ where
         let pool = app_state.require_db()?;
         match membership_status(pool, user, org).await? {
             MembershipStatus::Owner => Ok(OwnerAuthorized(org, PhantomData)),
-            MembershipStatus::Member => Err(AppError::Forbidden),
+            MembershipStatus::Member => Err(AppError::ForbiddenCoded {
+                code: codes::FORBIDDEN,
+                message: "only an organization owner can do this".into(),
+            }),
             MembershipStatus::None => Err(AppError::not_found(
                 codes::ORG_NOT_FOUND,
                 "organisation not found",

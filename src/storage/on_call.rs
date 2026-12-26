@@ -63,7 +63,7 @@ pub trait OnCallStore: Send + Sync {
     async fn delete(&self, org: OrgId, id: Uuid) -> Result<bool>;
     /// Add a coverage override. `None` when the schedule is missing/deleted;
     /// `ON_CALL_OVERRIDE_OVERLAPS` when the same person already covers part of
-    /// the window on this schedule.
+    /// the window on this schedule. Audited as `on_call_override.added`.
     async fn add_override(
         &self,
         org: OrgId,
@@ -73,12 +73,14 @@ pub trait OnCallStore: Send + Sync {
     ) -> Result<Option<OnCallOverride>>;
     /// Take an override off a live schedule from `now` on: one not begun is
     /// deleted, one begun ends by `now`, so who was on call before stays as
-    /// it was. `false` when nothing matched.
+    /// it was. `false` when nothing matched. Audited as
+    /// `on_call_override.removed`, with the window it had, unless it was over.
     async fn remove_override(
         &self,
         org: OrgId,
         schedule_id: Uuid,
         override_id: Uuid,
+        actor: Option<UserId>,
         now: DateTime<Utc>,
     ) -> Result<bool>;
     /// Who is on call for a schedule at `at`: the pure resolver over the
@@ -583,8 +585,8 @@ impl OnCallStore for PgOnCallStore {
             .map_err(|e| AppError::Other(anyhow::anyhow!("begin: {e}")))?;
         // Two adds to one schedule take turns, so the overlap check below
         // sees the other's row.
-        let live: Option<(Uuid,)> = sqlx::query_as(
-            "SELECT id FROM on_call_schedules \
+        let live: Option<String> = sqlx::query_scalar(
+            "SELECT name FROM on_call_schedules \
              WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL FOR NO KEY UPDATE",
         )
         .bind(schedule_id)
@@ -592,9 +594,9 @@ impl OnCallStore for PgOnCallStore {
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| AppError::Other(anyhow::anyhow!("check schedule: {e}")))?;
-        if live.is_none() {
+        let Some(schedule) = live else {
             return Ok(None);
-        }
+        };
         if !orgs::lock_memberships(&mut tx, org, &[new.user_id]).await? {
             return Err(not_member());
         }
@@ -629,6 +631,16 @@ impl OnCallStore for PgOnCallStore {
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| AppError::Other(anyhow::anyhow!("insert on_call_override: {e}")))?;
+        audit_override(
+            &mut tx,
+            org,
+            created_by,
+            "on_call_override.added",
+            schedule_id,
+            &schedule,
+            &new,
+        )
+        .await?;
         tx.commit()
             .await
             .map_err(|e| AppError::Other(anyhow::anyhow!("commit: {e}")))?;
@@ -647,32 +659,83 @@ impl OnCallStore for PgOnCallStore {
         org: OrgId,
         schedule_id: Uuid,
         override_id: Uuid,
+        actor: Option<UserId>,
         now: DateTime<Utc>,
     ) -> Result<bool> {
-        sqlx::query_scalar(
+        let db = |e| AppError::Other(anyhow::anyhow!("remove on_call_override: {e}"));
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let removed: Option<(String, Uuid, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
             "WITH live AS ( \
-                 SELECT 1 FROM on_call_schedules \
+                 SELECT name FROM on_call_schedules \
                   WHERE id = $2 AND org_id = $3 AND deleted_at IS NULL), \
              ended AS ( \
                  UPDATE on_call_overrides SET ends_at = LEAST(ends_at, $4) \
                   WHERE id = $1 AND schedule_id = $2 AND org_id = $3 \
                     AND starts_at < $4 AND EXISTS (SELECT 1 FROM live) \
-                 RETURNING id), \
+                 RETURNING user_id, starts_at, old.ends_at AS ends_at), \
              dropped AS ( \
                  DELETE FROM on_call_overrides \
                   WHERE id = $1 AND schedule_id = $2 AND org_id = $3 \
                     AND starts_at >= $4 AND EXISTS (SELECT 1 FROM live) \
-                 RETURNING id) \
-             SELECT EXISTS (SELECT 1 FROM ended UNION ALL SELECT 1 FROM dropped)",
+                 RETURNING user_id, starts_at, ends_at) \
+             SELECT live.name, r.user_id, r.starts_at, r.ends_at \
+               FROM (SELECT * FROM ended UNION ALL SELECT * FROM dropped) r, live",
         )
         .bind(override_id)
         .bind(schedule_id)
         .bind(org.0)
         .bind(now)
-        .fetch_one(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
-        .map_err(|e| AppError::Other(anyhow::anyhow!("remove on_call_override: {e}")))
+        .map_err(db)?;
+        let Some((schedule, user_id, starts_at, ends_at)) = removed else {
+            return Ok(false);
+        };
+        if ends_at > now {
+            let had = NewOnCallOverride {
+                user_id: UserId(user_id),
+                starts_at,
+                ends_at,
+            };
+            audit_override(
+                &mut tx,
+                org,
+                actor,
+                "on_call_override.removed",
+                schedule_id,
+                &schedule,
+                &had,
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(true)
     }
+}
+
+async fn audit_override(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org: OrgId,
+    actor: Option<UserId>,
+    action: &str,
+    schedule_id: Uuid,
+    schedule: &str,
+    window: &NewOnCallOverride,
+) -> Result<()> {
+    orgs::record_audit_tx(
+        tx,
+        org,
+        actor,
+        action,
+        serde_json::json!({
+            "schedule_id": schedule_id,
+            "schedule": schedule,
+            "user_id": window.user_id,
+            "starts_at": window.starts_at,
+            "ends_at": window.ends_at,
+        }),
+    )
+    .await
 }
 
 // ── In-memory impl (tests) ──────────────────────────────────────────────
@@ -894,6 +957,7 @@ impl OnCallStore for InMemoryOnCallStore {
         org: OrgId,
         schedule_id: Uuid,
         override_id: Uuid,
+        _actor: Option<UserId>,
         now: DateTime<Utc>,
     ) -> Result<bool> {
         let mut g = self.inner.lock();
@@ -1135,7 +1199,7 @@ mod tests {
         let before = "2026-05-31T00:00:00Z".parse().unwrap();
         assert!(
             store
-                .remove_override(org(), d.schedule.id, ov.id, before)
+                .remove_override(org(), d.schedule.id, ov.id, None, before)
                 .await
                 .unwrap()
         );
@@ -1174,7 +1238,7 @@ mod tests {
         let now: DateTime<Utc> = "2026-06-01T12:00:00Z".parse().unwrap();
         assert!(
             store
-                .remove_override(org(), d.schedule.id, ov.id, now)
+                .remove_override(org(), d.schedule.id, ov.id, None, now)
                 .await
                 .unwrap()
         );
@@ -1193,7 +1257,7 @@ mod tests {
         let later = "2026-06-01T15:00:00Z".parse().unwrap();
         assert!(
             store
-                .remove_override(org(), d.schedule.id, ov.id, later)
+                .remove_override(org(), d.schedule.id, ov.id, None, later)
                 .await
                 .unwrap()
         );

@@ -169,7 +169,7 @@ blurb = "OAuth sign-in, passkeys, magic links, API tokens, and the scopes that b
 section = "reference"
 scope = "everyone"
 created = 2026-07-22
-lastmod = 2026-12-14
+lastmod = 2026-12-26
 
 [[page]]
 slug = "api"

@@ -96,6 +96,8 @@ pub struct OverrideRow {
     pub email: String,
     /// The window in the schedule's timezone.
     pub span: String,
+    /// Who put them on, by email; `None` when they did it themselves.
+    pub added_by: Option<String>,
 }
 
 #[derive(Template, WebTemplate)]
@@ -312,6 +314,10 @@ pub fn calendar(
                 id: o.id.to_string(),
                 email: roster.email(&o.user_id).to_owned(),
                 span: span(o.starts_at, o.ends_at, tz, today.year()),
+                added_by: o
+                    .created_by
+                    .filter(|by| *by != o.user_id)
+                    .map(|by| roster.email(&by).to_owned()),
             })
             .collect(),
     }

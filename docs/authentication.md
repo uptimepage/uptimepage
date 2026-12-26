@@ -306,7 +306,7 @@ Every token carries a set of `resource:action` scopes. A request is rejected wit
 | `maintenance` | list / get | create / update | delete | — |
 | `status_page` | read settings | update settings, upload logo | remove logo | — |
 | `variables` | list / get (secret values redacted) | create / rotate | delete (blocked while referenced) | — |
-| `oncall` | view escalation policies and on-call schedules | manage them (owner-only) | — | — |
+| `oncall` | view escalation policies and on-call schedules | manage them (owner-only); add / remove on-call overrides (any member) | — | — |
 
 `write` implies `read` for the same resource. `delete` and `execute` are **independent** — they are *not* granted by `write`, so a config-management token (`*:write`) can change resources but cannot destroy them or trigger side effects. Grant `delete`/`execute` explicitly when you need them.
 

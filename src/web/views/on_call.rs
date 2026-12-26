@@ -5,8 +5,9 @@
 //!
 //! Mutations run from the page against the JSON API (`/api/v1/on-call/...`), so
 //! this module renders chrome, the member/channel choices, and prefills the
-//! builder. Editing is owner-only — the API enforces it; a non-owner sees the
-//! page but a mutation returns 403, mirroring the escalation surface.
+//! builder. Any member adds and removes overrides; editing a schedule is
+//! owner-only. The API enforces it: a non-owner sees the page but a save
+//! returns 403, mirroring the escalation surface.
 //!
 //! On a plan without on-call, an org that has built nothing sees what the
 //! feature does and how to get it; one that has built schedules keeps the

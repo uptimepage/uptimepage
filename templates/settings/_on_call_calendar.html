@@ -51,6 +51,7 @@
       <li class="flex flex-wrap items-center gap-x-3 gap-y-1 py-1.5 text-sm">
         <span class="min-w-0 truncate">{{ o.email }}</span>
         <span class="font-mono text-xs text-muted">{{ o.span }}</span>
+        {% if let Some(by) = o.added_by %}<span class="min-w-0 truncate text-xs text-quiet">added by {{ by }}</span>{% endif %}
         <button type="button" data-override-remove="{{ o.id }}" data-email="{{ o.email }}"
                 class="ml-auto row-link row-link--danger text-xs">remove</button>
       </li>

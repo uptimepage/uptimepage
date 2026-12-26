@@ -94,7 +94,7 @@ While an incident stays **unacknowledged**, the engine re-sends a reminder on th
 
 ## On-call schedules
 
-On-call schedules (owner-managed at `/settings/on-call`) decide *which human* a `user` or `schedule` target pages.
+On-call schedules, at `/settings/on-call`, decide *which human* a `user` or `schedule` target pages.
 
 A schedule has a timezone and one or more **layers**, in order (`layer_order` in the API, lowest first, no two the same). A layer is on call at all hours, or only in its **hours**: weekly windows in the schedule's timezone, each some days of the week from one time to another (`windows` in the API, such as `{"days": ["mon","tue","wed","thu","fri"], "from": "09:00", "to": "17:00"}`). A window whose end is at or before its start runs into the next day, so `22:00` to `06:00` covers the night after each day it names. At any moment the first layer on call pages, and later layers fill the hours earlier ones leave: weekday working hours on the first layer and a second layer at all hours covers nights and weekends. A layer on call at all hours must therefore be the last; the API refuses any layer whose hours the layers before it already cover, since it would never page. Hours no layer covers page no one; the calendar and the schedule list show them as "no one". Within a layer, participants rotate in listed order on a cadence:
 
@@ -105,7 +105,7 @@ A schedule has a timezone and one or more **layers**, in order (`layer_order` in
 
 The editor lists each layer's participants in rotation order; move one up or down to change who follows whom. A layer's first handoff is typed as local time in the schedule's timezone, and a new schedule starts in your browser's timezone with the first handoff next Monday at 09:00. A rotation keeps counting outside its layer's hours: a weekly rotation on weekday working hours gives each person the working days of their week.
 
-**Overrides** cover a specific window with a chosen person (vacations, swaps) and beat the rotation while active.
+**Overrides** cover a specific window with a chosen person (vacations, swaps) and beat the rotation while active. Any member can add or remove one, for themselves or for anyone else in the organization, so a swap never waits for an owner. Creating, editing and deleting a schedule stays with owners. The list of overrides still to come says who added each one, when it was not the person covering, and every one added or removed is written to the org audit log.
 
 The edit page opens on a calendar of the schedule, with the rotation below it. Edits to the rotation or the timezone are drawn on the calendar as you make them, marked as a preview, before anything is saved; overrides can be added again once the edits are saved or undone. A new schedule has the same preview under its layers. Each day names who is on call, with the local time of any handoff that day, and overrides are highlighted over the rotation; its days run midnight to midnight in the schedule's timezone. Build an override there by clicking a start day, then an end day, then choosing who covers: all day, or from one time on the first day to another on the last. On a single day, an end at or before the start runs into the next day, so 22:00 to 06:00 covers the night. The times are read in the schedule's timezone, and the window is spelled out before you assign it. Days already over cannot start one, and the API refuses a window that has ended; one that has already begun starts when it is added, so the calendar keeps who was on call before it. The same person cannot cover two overlapping windows on one schedule; the API refuses the second with `ON_CALL_OVERRIDE_OVERLAPS`. The overrides still to come are listed under the calendar, where you can remove one; removing one that has begun ends it now instead, so who was on call before stays as it was. The schedule list names who is on call now, until when, and who takes over, and `GET /api/v1/on-call/who` answers who is on call at any instant.
 
@@ -166,8 +166,9 @@ An LLM connected through the [MCP server](mcp.md) can triage and operate inciden
 | Operator lifecycle actions in the org audit log | written for every member action (declare, acknowledge, resolve, reopen, publish, unpublish); automatic monitor transitions are not audited |
 | Reading incidents and metrics | `incidents:read` |
 | Escalation policies + on-call schedules (config) | `oncall:write` (owner-only); `oncall:read` to view |
+| On-call overrides (add / remove) | `oncall:write` — any member |
 
-There is no incident-delete: incidents are resolved, never deleted, to keep the audit trail intact. Owner and member are the only roles — any member can be assigned, put on a schedule, paged, and can operate an incident; owners manage the escalation/on-call configuration.
+There is no incident-delete: incidents are resolved, never deleted, to keep the audit trail intact. Owner and member are the only roles — any member can be assigned, put on a schedule, paged, and can operate an incident or add an on-call override; owners manage the escalation/on-call configuration.
 
 ## Configuration
 

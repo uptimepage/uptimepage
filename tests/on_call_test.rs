@@ -179,7 +179,7 @@ async fn override_crud_and_resolution_pg() {
     let before = "2026-05-31T00:00:00Z".parse().unwrap();
     assert!(
         store
-            .remove_override(org, sched.schedule.id, ov.id, before)
+            .remove_override(org, sched.schedule.id, ov.id, None, before)
             .await
             .unwrap()
     );
@@ -201,7 +201,7 @@ async fn override_crud_and_resolution_pg() {
         .unwrap();
     assert!(
         store
-            .remove_override(org, sched.schedule.id, ov.id, at)
+            .remove_override(org, sched.schedule.id, ov.id, None, at)
             .await
             .unwrap()
     );
@@ -218,7 +218,7 @@ async fn override_crud_and_resolution_pg() {
     );
     assert!(
         !store
-            .remove_override(org, sched.schedule.id, Uuid::now_v7(), at)
+            .remove_override(org, sched.schedule.id, Uuid::now_v7(), None, at)
             .await
             .unwrap()
     );
@@ -226,7 +226,7 @@ async fn override_crud_and_resolution_pg() {
     let later = "2026-06-01T15:00:00Z".parse().unwrap();
     assert!(
         store
-            .remove_override(org, sched.schedule.id, ov.id, later)
+            .remove_override(org, sched.schedule.id, ov.id, None, later)
             .await
             .unwrap()
     );
@@ -235,7 +235,7 @@ async fn override_crud_and_resolution_pg() {
     assert!(store.delete(org, sched.schedule.id).await.unwrap());
     assert!(
         !store
-            .remove_override(org, sched.schedule.id, ov.id, later)
+            .remove_override(org, sched.schedule.id, ov.id, None, later)
             .await
             .unwrap()
     );
@@ -1150,6 +1150,193 @@ async fn a_draft_is_drawn_without_being_saved_pg() {
     let now = store.get(org, id).await.unwrap().unwrap();
     assert_eq!(now.schedule, saved.schedule);
     assert_eq!(now.layers, saved.layers);
+}
+
+/// Send `body` as JSON: status and the JSON answered, null when empty.
+async fn send(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("send");
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .expect("body");
+    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+/// Cover is the members' own to arrange, the schedule an owner's, and each
+/// change to cover names who made it.
+#[tokio::test]
+#[ignore]
+async fn any_member_adds_and_removes_an_override_pg() {
+    let Some(pool) = common::pg_pool_from_env().await else {
+        return;
+    };
+    let (org, owner) = seed_org(&pool, "ocmemb").await;
+    let olena = add_member(&pool, org, "ocmemba").await;
+    let taras = add_member(&pool, org, "ocmembb").await;
+    sqlx::query(
+        "UPDATE accounts SET plan_id = 'team' \
+         WHERE id = (SELECT account_id FROM organizations WHERE id = $1)",
+    )
+    .bind(org.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let store = PgOnCallStore::new(pool.clone());
+    let id = store
+        .create(org, schedule("Primary", "UTC", vec![owner]), 10)
+        .await
+        .unwrap()
+        .schedule
+        .id;
+    let (stranger_org, stranger) = seed_org(&pool, "ocmembo").await;
+    let router = common::build_saas_router_with_pg_cfg(pool.clone(), |_| {}).await;
+    let as_user = |user, org| common::with_session(router.clone(), user, Some(org), None);
+    let (as_olena, as_taras) = (as_user(olena, org), as_user(taras, org));
+    let as_stranger = as_user(stranger, stranger_org);
+    let schedule_uri = format!("/api/v1/on-call/schedules/{id}");
+    let overrides = format!("{schedule_uri}/overrides");
+    let cover = |user: UserId, day: u32| {
+        serde_json::json!({
+            "user_id": user.0,
+            "starts_at": format!("2030-05-{day}T00:00:00Z"),
+            "ends_at": format!("2030-05-{}T00:00:00Z", day + 1),
+        })
+    };
+
+    let (status, added) = send(&as_olena, "POST", &overrides, cover(taras, 10)).await;
+    assert_eq!(status, StatusCode::CREATED, "{added}");
+    assert_eq!(added["created_by"], serde_json::json!(olena.0));
+    let (status, own) = send(&as_olena, "POST", &overrides, cover(olena, 12)).await;
+    assert_eq!(status, StatusCode::CREATED, "{own}");
+
+    let email: String = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
+        .bind(olena.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let calendar = format!("/web/partials/settings/on-call/{id}/calendar?month=2030-05");
+    let (_, _, html) = fetch(&as_taras, &calendar).await;
+    assert_eq!(
+        html.matches(&format!("added by {email}")).count(),
+        1,
+        "cover taken for oneself needs no name: {html}"
+    );
+
+    let one = format!("{overrides}/{}", added["id"].as_str().unwrap());
+    let nothing = serde_json::Value::Null;
+    let (status, _) = send(&as_stranger, "POST", &overrides, cover(stranger, 14)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = send(&as_stranger, "DELETE", &one, nothing.clone()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = send(&as_taras, "DELETE", &one, nothing.clone()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let edit = serde_json::json!({ "name": "Mine", "timezone": "UTC", "layers": [] });
+    for (method, body) in [("PATCH", edit), ("DELETE", nothing)] {
+        let (status, refused) = send(&as_olena, method, &schedule_uri, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method}: {refused}");
+        assert_eq!(
+            refused["error"]["message"],
+            "only an organization owner can do this"
+        );
+    }
+
+    let audited: Vec<(Option<uuid::Uuid>, String, serde_json::Value)> = sqlx::query_as(
+        "SELECT actor_id, action, metadata FROM org_audit_log \
+         WHERE org_id = $1 AND action LIKE 'on_call_override.%' ORDER BY occurred_at",
+    )
+    .bind(org.0)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let seen: Vec<_> = audited
+        .iter()
+        .map(|(actor, action, m)| (actor.unwrap(), action.as_str(), m["user_id"].clone()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (
+                olena.0,
+                "on_call_override.added",
+                taras.0.to_string().into()
+            ),
+            (
+                olena.0,
+                "on_call_override.added",
+                olena.0.to_string().into()
+            ),
+            (
+                taras.0,
+                "on_call_override.removed",
+                taras.0.to_string().into()
+            ),
+        ]
+    );
+    assert_eq!(audited[2].2["schedule"], "Primary");
+    assert_eq!(audited[2].2["ends_at"], "2030-05-11T00:00:00Z");
+}
+
+/// Ending cover early records the window it had; one already over changes
+/// nothing, so it records nothing.
+#[tokio::test]
+#[ignore]
+async fn ending_an_override_is_audited_once_pg() {
+    let Some(pool) = common::pg_pool_from_env().await else {
+        return;
+    };
+    let (org, owner) = seed_org(&pool, "ocaudit").await;
+    let store = PgOnCallStore::new(pool.clone());
+    let id = store
+        .create(org, schedule("Primary", "UTC", vec![owner]), 10)
+        .await
+        .unwrap()
+        .schedule
+        .id;
+    let cover = store
+        .add_override(
+            org,
+            id,
+            Some(owner),
+            window(owner, "2030-05-10T00:00:00Z", "2030-05-11T00:00:00Z"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    for now in ["2030-05-10T12:00:00Z", "2030-05-10T13:00:00Z"] {
+        let now = now.parse().unwrap();
+        assert!(
+            store
+                .remove_override(org, id, cover.id, Some(owner), now)
+                .await
+                .unwrap()
+        );
+    }
+    let ends: Vec<String> = sqlx::query_scalar(
+        "SELECT metadata->>'ends_at' FROM org_audit_log \
+         WHERE org_id = $1 AND action = 'on_call_override.removed'",
+    )
+    .bind(org.0)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(ends, ["2030-05-11T00:00:00Z"]);
 }
 
 /// Make the session member a new feed link; its path.

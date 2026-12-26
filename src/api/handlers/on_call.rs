@@ -2,9 +2,11 @@
 //! `schedule` escalation target pages through.
 //!
 //! Schedule reads require `oncall:read`; schedule mutations are owner-only
-//! (`OwnerAuthorized<OnCallWrite>`) because a schedule is org configuration. A
-//! member manages their own contact channels (`oncall:read`/`oncall:write` on
-//! the acting session). Who-is-on-call is computed by the store's resolver.
+//! (`OwnerAuthorized<OnCallWrite>`) because a schedule is org configuration.
+//! Overrides are day-to-day cover, so any member adds and removes them, for
+//! anyone, and each change is audited. A member manages their own contact
+//! channels (`oncall:read`/`oncall:write` on the acting session).
+//! Who-is-on-call is computed by the store's resolver.
 
 use crate::request::json::Json;
 use axum::extract::{Path, Query, State};
@@ -171,12 +173,13 @@ pub async fn delete(
 #[utoipa::path(
     post, path = "/api/v1/on-call/schedules/{id}/overrides", tag = "on-call",
     summary = "Add a coverage override",
+    description = "Any member may add one, for themselves or another member.",
     params(("id" = Uuid, Path)), request_body = NewOnCallOverride,
     responses((status = 201, body = OnCallOverride), (status = 404, body = ApiError), (status = 422, body = ApiError)),
 )]
 pub async fn add_override(
     State(state): State<AppState>,
-    OwnerAuthorized(org, _): OwnerAuthorized<OnCallWrite>,
+    Authorized(org, _): Authorized<OnCallWrite>,
     CurrentUser(actor): CurrentUser,
     Path(id): Path<Uuid>,
     Json(new): Json<NewOnCallOverride>,
@@ -195,18 +198,19 @@ pub async fn add_override(
 #[utoipa::path(
     delete, path = "/api/v1/on-call/schedules/{id}/overrides/{override_id}", tag = "on-call",
     summary = "Remove a coverage override",
-    description = "One not yet begun is deleted; one that has begun ends now instead, so who was on call before stays as it was.",
+    description = "One not yet begun is deleted; one that has begun ends now instead, so who was on call before stays as it was. Any member may remove one.",
     params(("id" = Uuid, Path), ("override_id" = Uuid, Path)),
     responses((status = 204), (status = 404, body = ApiError)),
 )]
 pub async fn delete_override(
     State(state): State<AppState>,
-    OwnerAuthorized(org, _): OwnerAuthorized<OnCallWrite>,
+    Authorized(org, _): Authorized<OnCallWrite>,
+    CurrentUser(actor): CurrentUser,
     Path((id, override_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode> {
     if state
         .on_call_store
-        .remove_override(org, id, override_id, chrono::Utc::now())
+        .remove_override(org, id, override_id, Some(actor), chrono::Utc::now())
         .await?
     {
         Ok(StatusCode::NO_CONTENT)
