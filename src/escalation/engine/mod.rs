@@ -37,6 +37,7 @@ use crate::storage::{
 };
 
 use rules::{retry_after_hint, retry_delay_secs};
+pub(crate) use sweep::SUPPRESSED_ESCALATION_RETRY_SECS;
 
 #[cfg(test)]
 mod alert_controls_tests;

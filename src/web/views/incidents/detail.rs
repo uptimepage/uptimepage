@@ -22,6 +22,7 @@ use crate::templates::filters;
 use crate::web::error::WebResult;
 
 use super::actors::{AckList, ack_list, actor_label, author_label};
+use super::ladder::{Ladder, Standing, ladder};
 use super::{
     OwnerAvatar, OwnerOption, PageChoice, fmt_secs, incident_label, member_avatar, members_map,
     page_choices, state_label,
@@ -152,11 +153,18 @@ pub struct IncidentDetailPage {
     pub dedup_key: Option<String>,
     /// What the tool last said, on an alert incident.
     pub alert_state: Option<crate::domain::IncidentAlertState>,
+    /// The escalation walk still under way, or run out unanswered.
+    pub ladder: Option<Ladder>,
 }
 
 /// One paging-delivery row for the incident's notifications section.
 pub struct NotificationRow {
     pub channel: String,
+    /// Who the page was for, when a level paged a person or a schedule.
+    pub responder: Option<String>,
+    /// The escalation level that sent it; `None` outside a policy, and on a
+    /// later notice, whose row carries the level the incident had reached.
+    pub level: Option<i32>,
     pub transport: String,
     pub reason: &'static str,
     pub status: &'static str,
@@ -182,6 +190,7 @@ fn notification_status_label(s: crate::domain::NotificationStatus) -> &'static s
 fn notification_row(
     n: &crate::domain::IncidentNotification,
     channel_names: &std::collections::HashMap<Uuid, String>,
+    members: &HashMap<UserId, String>,
 ) -> NotificationRow {
     use crate::domain::NotificationStatus;
     let channel = n
@@ -195,6 +204,15 @@ fn notification_row(
         .unwrap_or_else(|| n.transport.clone());
     NotificationRow {
         channel,
+        responder: n.target_user_id.map(|u| {
+            members
+                .get(&u)
+                .cloned()
+                .unwrap_or_else(|| "former member".to_string())
+        }),
+        level: n
+            .escalation_level
+            .filter(|l| *l > 0 && sent_by_a_level(n.reason)),
         transport: n.transport.clone(),
         reason: n.reason.as_db_str(),
         status: n.status.as_db_str(),
@@ -205,6 +223,11 @@ fn notification_row(
         next_attempt_at: n.next_attempt_at,
         dead_lettered: n.status == NotificationStatus::Failed && n.next_attempt_at.is_none(),
     }
+}
+
+fn sent_by_a_level(reason: crate::domain::NotificationReason) -> bool {
+    use crate::domain::NotificationReason::*;
+    matches!(reason, Opened | Reopened | Escalated)
 }
 
 fn event_kind_label(e: &IncidentEvent) -> &'static str {
@@ -331,17 +354,15 @@ pub async fn detail(
         .into_iter()
         .map(|c| (c.id, c.name))
         .collect();
-    let notifications = state
-        .incident_ops_store
-        .notifications_for(org, id)
-        .await?
+    let pages_sent = state.incident_ops_store.notifications_for(org, id).await?;
+    let notifications = pages_sent
         .iter()
         // The damper's bookkeeping rows reached no channel; listing them as
         // deliveries invents channels named "damped" or "held". Keyed on the
         // marker, not `channel_id`, which a deleted channel NULLs on rows that
         // really were delivered.
         .filter(|n| !crate::escalation::is_damper_marker(&n.transport))
-        .map(|n| notification_row(n, &channel_names))
+        .map(|n| notification_row(n, &channel_names, &members))
         .collect();
 
     let assigned_to = inc.assigned_to;
@@ -360,9 +381,10 @@ pub async fn detail(
         label: email,
     }));
 
-    let (recovered_at, servers) = tokio::join!(
+    let (recovered_at, servers, ladder) = tokio::join!(
         monitor_recovered_at(&state, org, &inc),
         failing_servers(&state, org, &inc),
+        ladder(&state, org, &inc, &pages_sent),
     );
     let pages = if inc.target_id.is_none() {
         let linked = state.incident_ops_store.status_pages(org, id).await?;
@@ -398,6 +420,7 @@ pub async fn detail(
     page.alert_source = alert_source;
     page.dedup_key = dedup_key;
     page.alert_state = alert_state;
+    page.ladder = ladder;
     page.part_of = part_of;
     page.below_rule = below_rule;
     page.publish_note = publish_note;
@@ -456,6 +479,7 @@ pub(super) fn make_detail_page(
         alert_source: None,
         dedup_key: None,
         alert_state: None,
+        ladder: None,
         part_of: None,
         below_rule: None,
         publish_note: None,

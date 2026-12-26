@@ -71,7 +71,7 @@
     <fieldset>
       <legend class="float-left mb-3 w-full"><span class="form-legend">levels</span></legend>
       <div class="clear-both space-y-4">
-        <p class="text-xs text-muted">Each level pages its channels and schedules, then waits before the next level.</p>
+        <p class="text-xs text-muted">Each level pages its channels, schedules and people, then waits before the next level.</p>
         <div id="levels" class="space-y-4">
           {% for level in form.levels %}
           {% call esc::level(level, loop.index) %}{% endcall %}

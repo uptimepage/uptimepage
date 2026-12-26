@@ -133,7 +133,7 @@ impl FailingChannelMail {
 
 /// How long a quiet monitor's escalation timer parks before the sweep looks
 /// at it again.
-const SUPPRESSED_ESCALATION_RETRY_SECS: i64 = 60;
+pub(crate) const SUPPRESSED_ESCALATION_RETRY_SECS: i64 = 60;
 
 /// A page's rows before they are recorded, for one incident's episode, each
 /// with the channel it goes to, or none for a bookkeeping row.

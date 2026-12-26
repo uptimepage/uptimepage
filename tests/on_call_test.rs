@@ -16,11 +16,13 @@ use common::{insert_membership, make_user, unique_slug};
 use sqlx::PgPool;
 use tower::ServiceExt;
 use uptimepage::domain::{
+    EscalationTargetType, NewEscalationPolicy, NewEscalationStep, NewEscalationTarget,
     NewOnCallLayer, NewOnCallOverride, NewOnCallParticipant, NewOnCallSchedule, OrgId, Role,
     RotationType, UserId,
 };
 use uptimepage::storage::{
-    ContactStore, OnCallStore, PgContactStore, PgOnCallStore, create_org_with_owner,
+    ContactStore, EscalationPolicyStore, OnCallStore, PgContactStore, PgEscalationPolicyStore,
+    PgOnCallStore, create_org_with_owner,
 };
 use uuid::Uuid;
 
@@ -44,7 +46,7 @@ async fn add_member(pool: &PgPool, org: OrgId, prefix: &str) -> UserId {
 async fn seed_channel(pool: &PgPool, org: OrgId, name: &str) -> Uuid {
     sqlx::query_scalar(
         "INSERT INTO notification_channels (org_id, name, kind, config, enabled) \
-         VALUES ($1, $2, 'webhook', '{\"webhook\":{\"url\":\"http://x/\",\"headers\":{}}}'::jsonb, true) \
+         VALUES ($1, $2, 'webhook', '{\"type\":\"webhook\",\"url\":\"http://x/\",\"headers\":{}}'::jsonb, true) \
          RETURNING id",
     )
     .bind(org.0)
@@ -1137,4 +1139,185 @@ async fn calendar_feed_follows_the_member_and_their_newest_link_pg() {
         StatusCode::NOT_FOUND,
         "leaving the org ends the feed"
     );
+}
+
+/// The incident page and the policy form name the same person: whoever the
+/// schedule puts on call when the level pages.
+#[tokio::test]
+#[ignore]
+async fn an_open_incident_names_who_the_next_level_reaches_pg() {
+    let Some(pool) = common::pg_pool_from_env().await else {
+        return;
+    };
+    let (org, owner) = seed_org(&pool, "ocnext").await;
+    let responder = add_member(&pool, org, "ocnextm").await;
+    let first = seed_channel(&pool, org, "ops-room").await;
+    let own = seed_channel(&pool, org, "own-phone").await;
+    let contacts = PgContactStore::new(pool.clone());
+    contacts
+        .replace_for_user(org, responder, vec![own])
+        .await
+        .unwrap();
+    let rota = PgOnCallStore::new(pool.clone())
+        .create(org, schedule("Primary", "UTC", vec![responder]), 10)
+        .await
+        .unwrap()
+        .schedule
+        .id;
+    let step = |level, target_type, channel_id, schedule_id| NewEscalationStep {
+        level,
+        delay_secs: 300,
+        targets: vec![NewEscalationTarget {
+            target_type,
+            user_id: None,
+            schedule_id,
+            channel_id,
+        }],
+    };
+    let policy = PgEscalationPolicyStore::new(pool.clone())
+        .create(
+            org,
+            NewEscalationPolicy {
+                name: "Production".into(),
+                description: None,
+                repeat_count: 0,
+                steps: vec![
+                    step(1, EscalationTargetType::Channel, Some(first), None),
+                    step(2, EscalationTargetType::Schedule, None, Some(rota)),
+                ],
+            },
+            10,
+        )
+        .await
+        .unwrap()
+        .id;
+    let target: Uuid = sqlx::query_scalar(
+        "INSERT INTO targets (org_id, name, check_spec, interval_secs) \
+         VALUES ($1, 'checkout', '{\"type\":\"manual\"}'::jsonb, 60) RETURNING id",
+    )
+    .bind(org.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let incident: Uuid = sqlx::query_scalar(
+        "INSERT INTO incidents (org_id, target_id, started_at, status_at_start, state, \
+             escalation_policy_id, escalation_level, next_escalation_at) \
+         VALUES ($1, $2, now(), 'down', 'triggered', $3, 1, now() + interval '5 minutes') \
+         RETURNING id",
+    )
+    .bind(org.0)
+    .bind(target)
+    .bind(policy)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO incident_notifications (org_id, incident_id, escalation_level, \
+             target_user_id, channel_id, transport, reason, status) \
+         VALUES ($1, $2, 1, $3, $4, 'webhook', 'opened', 'sent')",
+    )
+    .bind(org.0)
+    .bind(incident)
+    .bind(responder.0)
+    .bind(own)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let router = common::build_saas_router_with_pg_cfg(pool.clone(), |_| {}).await;
+    let app = common::with_session(router, owner, Some(org), None);
+    let email: String = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
+        .bind(responder.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let name = email.split_once('@').unwrap().0;
+    let page = format!("/incidents/{incident}");
+
+    let (status, _, html) = fetch(&app, &page).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    let next = ladder_line(&html);
+    assert!(next.contains("Level 2 of"), "{next}");
+    assert!(next.contains(&format!("· {name}")), "{next}");
+    assert!(!next.contains("reaches no one"), "{next}");
+    assert!(html.contains("via own-phone"), "{html}");
+    assert!(html.contains("level:1"), "{html}");
+
+    contacts
+        .replace_for_user(org, responder, vec![])
+        .await
+        .unwrap();
+    let (_, _, html) = fetch(&app, &page).await;
+    let next = ladder_line(&html);
+    assert!(next.contains("reaches no one"), "{next}");
+    let (status, _, form) = fetch(&app, &format!("/settings/escalation/{policy}/edit")).await;
+    assert_eq!(status, StatusCode::OK, "{form}");
+    assert!(
+        form.contains(&format!("Primary · {name} (no paging channels)")),
+        "{form}"
+    );
+    contacts
+        .replace_for_user(org, responder, vec![own])
+        .await
+        .unwrap();
+
+    sqlx::query("UPDATE targets SET enabled = false WHERE id = $1")
+        .bind(target)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (_, _, html) = fetch(&app, &page).await;
+    let next = ladder_line(&html);
+    assert!(next.contains(&format!("· {name}")), "{next}");
+    assert!(next.contains("Right now its monitor is off"), "{next}");
+
+    sqlx::query("UPDATE incidents SET next_escalation_at = now() WHERE id = $1")
+        .bind(incident)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (_, _, html) = fetch(&app, &page).await;
+    let next = ladder_line(&html);
+    assert!(
+        next.contains("is on hold while its monitor is off"),
+        "{next}"
+    );
+
+    sqlx::query(
+        "UPDATE incidents SET escalation_level = 2, next_escalation_at = NULL WHERE id = $1",
+    )
+    .bind(incident)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (_, _, html) = fetch(&app, &page).await;
+    let next = ladder_line(&html);
+    assert!(next.contains("no one has acknowledged"), "{next}");
+    sqlx::query(
+        "UPDATE incident_notifications SET status = 'failed', reason = 'reminder' \
+         WHERE incident_id = $1",
+    )
+    .bind(incident)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (_, _, html) = fetch(&app, &page).await;
+    let next = ladder_line(&html);
+    assert!(next.contains("no page got through"), "{next}");
+    assert!(!html.contains("level:1"), "{html}");
+
+    sqlx::query("UPDATE incidents SET state = 'acknowledged' WHERE id = $1")
+        .bind(incident)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (_, _, html) = fetch(&app, &page).await;
+    assert!(!html.contains("data-ladder"), "{html}");
+}
+
+/// The incident page's line on its escalation, whitespace collapsed.
+fn ladder_line(html: &str) -> String {
+    let at = html.find("data-ladder").expect("an escalation line");
+    let line = &html[at..at + html[at..].find("</div>").unwrap()];
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
 }

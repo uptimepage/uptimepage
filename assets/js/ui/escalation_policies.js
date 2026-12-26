@@ -10,6 +10,7 @@ import { parseSpan } from "./_duration.js";
     const tmpl = document.getElementById("level-template");
     const addBtn = document.getElementById("add-level");
     const rail = form.querySelector("[data-level-rail]");
+    const TARGETS = "[data-channel]:checked, [data-schedule]:checked, [data-person]:checked";
 
     function rows() {
         return Array.from(levels.querySelectorAll("[data-level-row]"));
@@ -23,13 +24,19 @@ import { parseSpan } from "./_duration.js";
         return parseInt(form.querySelector("[name=repeat_count]:checked")?.value, 10) || 0;
     }
 
+    // A level that names someone but has nobody a page can get through to.
+    function reachesNoOne(row) {
+        const picked = Array.from(row.querySelectorAll(TARGETS));
+        return picked.length > 0 && !picked.some((c) => c.hasAttribute("data-reaches"));
+    }
+
     function levelText(row, last) {
         const paged = [
             count(row.querySelectorAll("[data-channel]:checked").length, "channel", "channels"),
             count(row.querySelectorAll("[data-schedule]:checked").length, "schedule", "schedules"),
-            count(row.querySelectorAll("[data-person]").length, "person", "people"),
+            count(row.querySelectorAll("[data-person]:checked").length, "person", "people"),
         ].filter(Boolean);
-        const what = paged.length ? paged.join(", ") : "pages no one";
+        const what = !paged.length ? "pages no one" : reachesNoOne(row) ? "reaches no one" : paged.join(", ");
         const wait = row.querySelector("[data-delay]").value.trim() || "0";
         if (!last) return `${what} · then ${wait}`;
         return repeats() > 0 ? `${what} · again after ${wait}` : what;
@@ -73,6 +80,7 @@ import { parseSpan } from "./_duration.js";
 
     function syncRail() {
         const all = rows();
+        all.forEach((row) => { row.querySelector("[data-level-unreachable]").hidden = !reachesNoOne(row); });
         rail.replaceChildren(...all.map((row, i) => {
             const card = document.createElement("a");
             card.className = "check-type-card";
@@ -120,12 +128,6 @@ import { parseSpan } from "./_duration.js";
     });
 
     levels.addEventListener("click", (evt) => {
-        const person = evt.target.closest("[data-remove-person]");
-        if (person) {
-            person.closest("[data-person]").remove();
-            syncRail();
-            return;
-        }
         const rm = evt.target.closest("[data-remove-level]");
         if (!rm) return;
         if (rows().length <= 1) {
@@ -194,9 +196,9 @@ import { parseSpan } from "./_duration.js";
             }
             const channels = Array.from(all[i].querySelectorAll("[data-channel]:checked")).map(c => c.value);
             const schedules = Array.from(all[i].querySelectorAll("[data-schedule]:checked")).map(c => c.value);
-            const people = Array.from(all[i].querySelectorAll("[data-person]")).map(p => p.dataset.person);
+            const people = Array.from(all[i].querySelectorAll("[data-person]:checked")).map(c => c.value);
             if (channels.length === 0 && schedules.length === 0 && people.length === 0) {
-                return { error: `Level ${i + 1} needs at least one channel or schedule.` };
+                return { error: `Level ${i + 1} needs at least one channel, schedule or person.` };
             }
             const targets = channels.map(id => ({ target_type: "channel", channel_id: id }))
                 .concat(schedules.map(id => ({ target_type: "schedule", schedule_id: id })))

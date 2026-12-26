@@ -748,6 +748,8 @@ fn detail_renders_delivery_log_with_dead_letter_and_retry() {
     page.notifications = vec![
         NotificationRow {
             channel: "Ops Slack".into(),
+            responder: None,
+            level: None,
             transport: "slack".into(),
             reason: "opened",
             status: "sent",
@@ -760,6 +762,8 @@ fn detail_renders_delivery_log_with_dead_letter_and_retry() {
         },
         NotificationRow {
             channel: "Pager webhook".into(),
+            responder: Some("olena@example.com".into()),
+            level: Some(2),
             transport: "webhook".into(),
             reason: "opened",
             status: "failed",
@@ -777,6 +781,85 @@ fn detail_renders_delivery_log_with_dead_letter_and_retry() {
     assert!(html.contains("Pager webhook"));
     assert!(html.contains("dead-letter"));
     assert!(html.contains("connection refused"));
+    // The page names who it was for, and the level that sent it.
+    let who = html.find("olena@example.com").unwrap();
+    assert!(html[who..].contains("via Pager webhook"), "{html}");
+    assert!(html.contains("level:2"), "{html}");
+    assert!(!html.contains("via Ops Slack"), "{html}");
+}
+
+fn with_ladder(standing: ladder::Standing) -> String {
+    let mut page = make_detail_page(
+        ops(IncidentState::Triggered),
+        Some("api".into()),
+        AckList::default(),
+        "api".to_string(),
+        vec![],
+        vec![],
+        None,
+    );
+    page.ladder = Some(ladder::Ladder {
+        policy_id: Uuid::nil(),
+        policy: "Production".into(),
+        standing,
+    });
+    let html = page.render().unwrap();
+    let at = html.find("data-ladder").unwrap();
+    let line = &html[at..at + html[at..].find("</div>").unwrap()];
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn detail_says_which_level_pages_next_and_whom() {
+    let next = |reaches, unless| ladder::Standing::Next {
+        level: 2,
+        again: false,
+        at: "2026-12-01T10:05:00Z".parse().unwrap(),
+        targets: vec![crate::web::views::escalation_targets::Pageable {
+            id: Uuid::nil(),
+            name: "Primary".into(),
+            note: Some("olena".into()),
+            reaches,
+        }],
+        unless,
+    };
+    let line = with_ladder(next(true, None));
+    assert!(line.contains("Level 2 of"), "{line}");
+    assert!(
+        line.contains(r#"datetime="2026-12-01T10:05:00Z""#),
+        "{line}"
+    );
+    assert!(line.contains("Primary"), "{line}");
+    assert!(line.contains("· olena"), "{line}");
+    assert!(!line.contains("reaches no one"), "{line}");
+    assert!(!line.contains("Right now"), "{line}");
+    assert!(with_ladder(next(false, None)).contains("reaches no one"));
+    let line = with_ladder(next(true, Some("its monitor is in maintenance")));
+    assert!(
+        line.contains(r#"datetime="2026-12-01T10:05:00Z""#),
+        "{line}"
+    );
+    assert!(
+        line.contains("Right now its monitor is in maintenance;"),
+        "{line}"
+    );
+}
+
+#[test]
+fn detail_says_why_the_walk_waits_and_when_it_ran_out() {
+    let line = with_ladder(ladder::Standing::Waiting {
+        level: 2,
+        why: "its monitor is in maintenance",
+    });
+    assert!(
+        line.contains("is on hold while its monitor is in maintenance."),
+        "{line}"
+    );
+    let line = with_ladder(ladder::Standing::Finished { reached: true });
+    assert!(line.contains("no one has acknowledged"), "{line}");
+    assert!(!line.contains("alert-card--warn"), "{line}");
+    let line = with_ladder(ladder::Standing::Finished { reached: false });
+    assert!(line.contains("no page got through to anyone"), "{line}");
 }
 
 #[test]

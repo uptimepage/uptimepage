@@ -1,4 +1,3 @@
-{% import "_register.html" as reg %}
 {# One level in the escalation-policy builder, shared by the rendered rows and
    the clone <template> for a new one. #}
 {% macro level(level, num) %}
@@ -10,6 +9,7 @@
     </span>
   </legend>
   <div class="clear-both space-y-5 p-5">
+    <p data-level-unreachable role="status" hidden class="flash-text flash-text--warn font-mono text-xs"># as things stand, a page at this level reaches no one</p>
     <div data-delay-field>
       <span data-delay-label class="mb-1.5 block text-xs text-muted">Wait before next level</span>
       <div class="flex flex-wrap items-center gap-2">
@@ -28,49 +28,35 @@
       </div>
       <p data-delay-unused hidden class="mt-1 font-mono text-xs text-quiet"># only used when the ladder is walked again</p>
     </div>
-    <div data-level-channels>
+    {% if level.channels.is_empty() %}
+    <div>
       <span class="mb-1.5 block text-xs text-muted">Channels paged at this level</span>
-      {% if level.channels.is_empty() %}
       <p class="font-mono text-xs text-quiet"># no notification channels yet</p>
-      {% else %}
-      <div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Channels paged at this level">
-        {% for ch in level.channels %}
-        <label class="scope-token">
-          <input type="checkbox" data-channel value="{{ ch.id }}" class="sr-only"{% if ch.selected %} checked{% endif %}>
-          {{ ch.name }}
-        </label>
-        {% endfor %}
-      </div>
-      {% endif %}
     </div>
+    {% else %}
+    {% call targets("Channels paged at this level", "data-channel", level.channels.as_slice()) %}{% endcall %}
+    {% endif %}
     {% if !level.schedules.is_empty() %}
-    <div data-level-schedules>
-      <span class="mb-1.5 block text-xs text-muted">On-call schedules paged at this level</span>
-      <div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="On-call schedules paged at this level">
-        {% for sc in level.schedules %}
-        <label class="scope-token">
-          <input type="checkbox" data-schedule value="{{ sc.id }}" class="sr-only"{% if sc.selected %} checked{% endif %}>
-          {{ sc.name }}
-        </label>
-        {% endfor %}
-      </div>
-    </div>
+    {% call targets("On-call schedules paged at this level, with who is on call now", "data-schedule", level.schedules.as_slice()) %}{% endcall %}
     {% endif %}
     {% if !level.people.is_empty() %}
-    <div class="space-y-1.5">
-      <span class="block text-xs text-muted">People paged at this level</span>
-      <ul class="space-y-1.5">
-        {% for p in level.people %}
-        <li data-person="{{ p.id }}" class="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-sm border border-[color:var(--theme-line)] py-1 pl-2 pr-1 text-sm">
-          <span class="min-w-0 truncate">{{ p.email }}</span>
-          {% if !p.reachable %}<span class="flash-text flash-text--warn text-xs">no paging channels</span>{% endif %}
-          <span class="ml-auto">{% call reg::row_remove("data-remove-person", "Stop paging {} at this level"|format(p.email)) %}{% endcall %}</span>
-        </li>
-        {% endfor %}
-      </ul>
-      <p class="font-mono text-xs text-quiet"># set through the API; saving here keeps the ones still listed</p>
-    </div>
+    {% call targets("People paged at this level, through the channels they picked on the on-call page", "data-person", level.people.as_slice()) %}{% endcall %}
     {% endif %}
   </div>
 </fieldset>
+{% endmacro %}
+
+{# One kind of target a level can page, as toggles. #}
+{% macro targets(label, data_attr, choices) %}
+<div>
+  <span class="mb-1.5 block text-xs text-muted">{{ label }}</span>
+  <div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="{{ label }}">
+    {% for c in choices %}
+    <label class="scope-token">
+      <input type="checkbox" {{ data_attr }} value="{{ c.target.id }}" class="sr-only"{% if c.target.reaches %} data-reaches{% endif %}{% if c.selected %} checked{% endif %}>
+      {{ c.target.name }}{% if let Some(note) = c.target.note %} · {{ note }}{% endif %}
+    </label>
+    {% endfor %}
+  </div>
+</div>
 {% endmacro %}

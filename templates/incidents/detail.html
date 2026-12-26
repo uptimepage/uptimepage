@@ -106,6 +106,22 @@
   </div>
   {% when None %}{% endmatch %}
 
+  {% if let Some(l) = ladder %}
+  <div class="alert-card {% if l.standing.reaches_someone() %}alert-card--muted{% else %}alert-card--warn{% endif %} text-sm" role="status" data-ladder>
+    {% match l.standing %}
+    {% when Standing::Next with { level, again, at, targets, unless } %}
+    Level {{ level }} of <a href="/settings/escalation/{{ l.policy_id }}/edit" class="underline decoration-dotted hover:text-body">{{ l.policy }}</a>
+    pages{% if *again %} again{% endif %} <time datetime="{{ at|iso_ts }}" data-tz="at">{{ at|human_ts }}</time> unless someone acknowledges first{% if l.standing.reaches_someone() %}:{% else %}, but it reaches no one as things stand{% if !targets.is_empty() %}:{% endif %}{% endif %}
+    {% for t in targets %}<span class="font-mono text-xs">{{ t.name }}{% if let Some(note) = t.note %} <span class="opacity-75">· {{ note }}</span>{% endif %}</span>{% if !loop.last %}, {% endif %}{% endfor %}
+    {% if let Some(why) = unless %}<span class="mt-1 block text-xs">Right now {{ why }}; the page waits if that is still so then.</span>{% endif %}
+    {% when Standing::Waiting with { level, why } %}
+    Level {{ level }} of <a href="/settings/escalation/{{ l.policy_id }}/edit" class="underline decoration-dotted hover:text-body">{{ l.policy }}</a> is on hold while {{ why }}.
+    {% when Standing::Finished with { reached } %}
+    Every level of <a href="/settings/escalation/{{ l.policy_id }}/edit" class="underline decoration-dotted hover:text-body">{{ l.policy }}</a> has had its turn, {% if *reached %}and no one has acknowledged{% else %}and no page got through to anyone{% endif %}.
+    {% endmatch %}
+  </div>
+  {% endif %}
+
   <section class="sticker-card dashboard-rail" aria-label="Incident at a glance" data-incident-id="{{ id }}">
     <div class="dashboard-rail__cell">
       <p class="dashboard-rail__label">
@@ -262,7 +278,8 @@
     <ol class="divide-y divide-[color:var(--theme-line)] border-t border-[color:var(--theme-line)]">
       {% for n in notifications %}
       <li class="flex flex-wrap items-baseline gap-2 px-5 py-2.5 text-sm">
-        <span class="font-mono text-xs text-body">{{ n.channel }}</span>
+        <span class="font-mono text-xs text-body">{% if let Some(r) = n.responder %}{{ r }} <span class="text-muted">via {{ n.channel }}</span>{% else %}{{ n.channel }}{% endif %}</span>
+        {% if let Some(l) = n.level %}<span class="cli-brackets">level:{{ l }}</span>{% endif %}
         <span class="cli-brackets">{{ n.reason }}</span>
         {% if n.dead_lettered %}
         <span class="status-badge status-badge--down" title="Delivery gave up after all retries">dead-letter</span>

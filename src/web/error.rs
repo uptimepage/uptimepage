@@ -79,6 +79,7 @@ pub(crate) fn render_public_error(err: PublicAppError) -> Response {
 /// the JSON envelope produced by `AppError`'s own `IntoResponse`.
 /// Web handlers return `Result<TPage, WebError>` so users never see raw
 /// `ApiError` JSON in the browser.
+#[derive(Debug)]
 pub struct WebError(AppError);
 
 impl<E: Into<AppError>> From<E> for WebError {

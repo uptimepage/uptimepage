@@ -3,27 +3,27 @@
 //!
 //! Mutations are driven from the page against the JSON API
 //! (`/api/v1/escalation-policies`), so this module only renders chrome, the
-//! channel choices, and prefills the builder. The org is resolved by
-//! [`CurrentOrg`] exactly as the API resolves it. Editing/creating a policy is
-//! owner-only — the API enforces it; a non-owner sees the page but a mutation
-//! returns 403, mirroring the other owner-config surfaces. The plan lock
-//! behaves as on the on-call page.
+//! choices of what a level pages, and prefills the builder. The org is resolved
+//! by [`CurrentOrg`] exactly as the API resolves it. Editing/creating a policy
+//! is owner-only — the API enforces it; a non-owner sees the page but a
+//! mutation returns 403, mirroring the other owner-config surfaces. The plan
+//! lock behaves as on the on-call page.
 
 use askama::Template;
 use askama_web::WebTemplate;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
-use std::collections::HashMap;
+use chrono::Utc;
 use uuid::Uuid;
 
 use crate::app::AppState;
-use crate::domain::{EscalationTargetType, OrgId, UserId};
+use crate::domain::{EscalationTarget, OrgId};
 use crate::duration::exact_duration;
 use crate::error::AppError;
 use crate::request::{AuthedBrowser, CurrentOrg, CurrentUser};
 use crate::templates::filters;
 use crate::web::error::WebResult;
-use crate::web::views::on_call_roster::{MemberChoice, org_members};
+use crate::web::views::escalation_targets::{Pageable, Pageables};
 use crate::web::views::resolve_org;
 use crate::web::views::team_lock::{TeamLock, plan_locked, shows_teaser, team_lock};
 
@@ -72,21 +72,51 @@ pub struct EscalationPartial {
 /// The waits offered as one click; any other is typed under custom.
 const DELAY_PRESETS: [&str; 6] = ["1m", "5m", "10m", "15m", "30m", "1h"];
 
-/// One level row in the builder, with every channel offered as a checkbox.
+/// One channel, schedule or person offered on a level.
+pub struct TargetChoice {
+    pub target: Pageable,
+    pub selected: bool,
+}
+
+/// One level row in the builder, with everything it can page offered as a
+/// checkbox.
 /// The rung number is rendered from the row's position (`loop.index`) — the JS
 /// renumbers on add/remove — so the level value itself is not carried here.
 pub struct LevelModel {
     /// Wait before the next level, as a duration such as `5m`.
     pub delay: String,
-    pub channels: Vec<Choice>,
-    /// On-call schedules paged at this level (resolved to whoever is on call).
-    pub schedules: Vec<Choice>,
-    /// People this level pages directly, set through the API. The form shows
-    /// them, flags any no page can reach, and sends back the ones kept.
-    pub people: Vec<MemberChoice>,
+    pub channels: Vec<TargetChoice>,
+    /// On-call schedules, each paging whoever it has on call at the time.
+    pub schedules: Vec<TargetChoice>,
+    /// Members, paged through the channels they picked for themselves.
+    pub people: Vec<TargetChoice>,
 }
 
 impl LevelModel {
+    /// Every choice in `among`, those in `targets` checked.
+    fn new(delay: String, among: &Pageables, targets: &[EscalationTarget]) -> Self {
+        let paged: Vec<&Pageable> = targets.iter().filter_map(|t| among.find(t)).collect();
+        let choices = |of: &[Pageable]| -> Vec<TargetChoice> {
+            of.iter()
+                .map(|p| TargetChoice {
+                    selected: paged.contains(&p),
+                    target: p.clone(),
+                })
+                .collect()
+        };
+        Self {
+            delay,
+            channels: choices(&among.channels),
+            schedules: choices(&among.schedules),
+            people: choices(&among.people),
+        }
+    }
+
+    /// Nothing checked and the default five-minute wait.
+    fn blank(among: &Pageables) -> Self {
+        Self::new("5m".into(), among, &[])
+    }
+
     pub fn delay_presets(&self) -> &'static [&'static str] {
         &DELAY_PRESETS
     }
@@ -181,62 +211,6 @@ pub async fn list_partial(
     .into_response())
 }
 
-/// Channel id + name, listed once per request. Choices are built from this so
-/// a policy with N levels does not re-list channels N times.
-struct ChannelOption {
-    id: Uuid,
-    name: String,
-}
-
-async fn org_channels(state: &AppState, org: OrgId) -> WebResult<Vec<ChannelOption>> {
-    Ok(state
-        .notification_channel_store
-        .list(org)
-        .await?
-        .into_iter()
-        .map(|c| ChannelOption {
-            id: c.id,
-            name: c.name,
-        })
-        .collect())
-}
-
-/// Render the channel set as checkbox choices, marking `selected` ones checked.
-fn choices_from(channels: &[ChannelOption], selected: &[Uuid]) -> Vec<Choice> {
-    channels
-        .iter()
-        .map(|c| Choice {
-            id: c.id.to_string(),
-            name: c.name.clone(),
-            selected: selected.contains(&c.id),
-        })
-        .collect()
-}
-
-/// A level with nothing chosen and the default five-minute wait.
-fn blank_level(channels: &[ChannelOption], schedules: &[ChannelOption]) -> LevelModel {
-    LevelModel {
-        delay: "5m".into(),
-        channels: choices_from(channels, &[]),
-        schedules: choices_from(schedules, &[]),
-        people: Vec::new(),
-    }
-}
-
-/// Org on-call schedules, listed once per request, as the parallel target set.
-async fn org_schedules(state: &AppState, org: OrgId) -> WebResult<Vec<ChannelOption>> {
-    Ok(state
-        .on_call_store
-        .list(org)
-        .await?
-        .into_iter()
-        .map(|s| ChannelOption {
-            id: s.id,
-            name: s.name,
-        })
-        .collect())
-}
-
 pub async fn new_form(
     State(state): State<AppState>,
     org: Result<CurrentOrg, AppError>,
@@ -248,8 +222,7 @@ pub async fn new_form(
     if plan_locked(&state, org).await? {
         return Ok(Redirect::to("/settings/escalation").into_response());
     }
-    let channels = org_channels(&state, org).await?;
-    let schedules = org_schedules(&state, org).await?;
+    let among = Pageables::load(&state, org, Utc::now()).await?;
     let form = PolicyFormModel {
         mode: "create",
         action: "/api/v1/escalation-policies".into(),
@@ -257,9 +230,9 @@ pub async fn new_form(
         name: String::new(),
         description: String::new(),
         repeat_count: 0,
-        levels: vec![blank_level(&channels, &schedules)],
-        blank_level: blank_level(&channels, &schedules),
-        no_channels: channels.is_empty(),
+        levels: vec![LevelModel::blank(&among)],
+        blank_level: LevelModel::blank(&among),
+        no_channels: among.channels.is_empty(),
     };
     Ok(PolicyFormPage {
         active_tab: TAB_ESCALATION,
@@ -284,44 +257,17 @@ pub async fn edit_form(
         .ok_or_else(|| {
             AppError::not_found("ESCALATION_POLICY_NOT_FOUND", "escalation policy not found")
         })?;
-    let channels = org_channels(&state, org).await?;
-    let schedules = org_schedules(&state, org).await?;
-    let members: HashMap<UserId, MemberChoice> = org_members(&state, org)
-        .await?
-        .into_iter()
-        .map(|m| (m.id, m))
-        .collect();
+    let among = Pageables::load(&state, org, Utc::now()).await?;
     let mut levels: Vec<LevelModel> = policy
         .steps
         .iter()
         .map(|step| {
-            let sel_channels: Vec<Uuid> = step
-                .targets
-                .iter()
-                .filter(|t| t.target_type == EscalationTargetType::Channel)
-                .filter_map(|t| t.channel_id)
-                .collect();
-            let sel_schedules: Vec<Uuid> = step
-                .targets
-                .iter()
-                .filter(|t| t.target_type == EscalationTargetType::Schedule)
-                .filter_map(|t| t.schedule_id)
-                .collect();
-            LevelModel {
-                delay: exact_duration(step.delay_secs.unsigned_abs().into()),
-                channels: choices_from(&channels, &sel_channels),
-                schedules: choices_from(&schedules, &sel_schedules),
-                people: step
-                    .targets
-                    .iter()
-                    .filter(|t| t.target_type == EscalationTargetType::User)
-                    .filter_map(|t| members.get(&UserId(t.user_id?)).cloned())
-                    .collect(),
-            }
+            let delay = exact_duration(step.delay_secs.unsigned_abs().into());
+            LevelModel::new(delay, &among, &step.targets)
         })
         .collect();
     if levels.is_empty() {
-        levels.push(blank_level(&channels, &schedules));
+        levels.push(LevelModel::blank(&among));
     }
     let form = PolicyFormModel {
         mode: "edit",
@@ -331,8 +277,8 @@ pub async fn edit_form(
         description: policy.description.unwrap_or_default(),
         repeat_count: policy.repeat_count,
         levels,
-        blank_level: blank_level(&channels, &schedules),
-        no_channels: channels.is_empty(),
+        blank_level: LevelModel::blank(&among),
+        no_channels: among.channels.is_empty(),
     };
     Ok(PolicyFormPage {
         active_tab: TAB_ESCALATION,
@@ -415,13 +361,64 @@ pub async fn policy_binding(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::EscalationTargetType;
 
-    fn choice(name: &str) -> Choice {
-        Choice {
-            id: Uuid::nil().to_string(),
+    fn pageable(n: u128, name: &str, note: Option<&str>, reaches: bool) -> Pageable {
+        Pageable {
+            id: Uuid::from_u128(n),
             name: name.into(),
-            selected: false,
+            note: note.map(str::to_owned),
+            reaches,
         }
+    }
+
+    fn among() -> Pageables {
+        Pageables {
+            channels: vec![
+                pageable(1, "Ops", None, true),
+                pageable(2, "Old pager", Some("off"), false),
+            ],
+            schedules: vec![pageable(3, "Primary", Some("olena"), true)],
+            people: vec![pageable(4, "taras@example.com", None, true)],
+        }
+    }
+
+    fn target(target_type: EscalationTargetType, n: u128) -> EscalationTarget {
+        let id = |of| (target_type == of).then(|| Uuid::from_u128(n));
+        EscalationTarget {
+            id: Uuid::nil(),
+            target_type,
+            user_id: id(EscalationTargetType::User),
+            schedule_id: id(EscalationTargetType::Schedule),
+            channel_id: id(EscalationTargetType::Channel),
+        }
+    }
+
+    fn form(mode: &'static str, levels: Vec<LevelModel>) -> String {
+        PolicyFormPage {
+            active_tab: TAB_ESCALATION,
+            form: PolicyFormModel {
+                mode,
+                action: "/api/v1/escalation-policies".into(),
+                submit_method: "POST",
+                name: String::new(),
+                description: String::new(),
+                repeat_count: 0,
+                levels,
+                blank_level: LevelModel::blank(&among()),
+                no_channels: false,
+            },
+        }
+        .render()
+        .unwrap()
+    }
+
+    /// The label around the checkbox for `n`, on the first level.
+    fn token(html: &str, n: u128) -> &str {
+        let at = html
+            .find(&format!(r#"value="{}""#, Uuid::from_u128(n)))
+            .unwrap();
+        &html[at..at + html[at..].find("</label>").unwrap()]
     }
 
     #[test]
@@ -520,48 +517,30 @@ mod tests {
     }
 
     #[test]
-    fn new_form_renders_one_empty_level() {
-        let html = PolicyFormPage {
-            active_tab: TAB_ESCALATION,
-            form: PolicyFormModel {
-                mode: "create",
-                action: "/api/v1/escalation-policies".into(),
-                submit_method: "POST",
-                name: String::new(),
-                description: String::new(),
-                repeat_count: 0,
-                levels: vec![LevelModel {
-                    delay: "5m".into(),
-                    channels: vec![choice("Ops")],
-                    schedules: vec![],
-                    people: vec![],
-                }],
-                blank_level: LevelModel {
-                    delay: "5m".into(),
-                    channels: vec![choice("Ops")],
-                    schedules: vec![],
-                    people: vec![],
-                },
-                no_channels: false,
-            },
-        }
-        .render()
-        .unwrap();
+    fn new_form_offers_everything_a_level_can_page_unchecked() {
+        let html = form("create", vec![LevelModel::blank(&among())]);
         assert!(html.starts_with("<!doctype html>"));
         assert!(html.contains(r#"data-action="/api/v1/escalation-policies""#));
         assert!(html.contains(r#"data-method="POST""#));
-        assert!(html.contains("data-level-row"));
-        assert!(!html.contains("People paged at this level"));
+        for (n, name) in [(1, "Ops"), (3, "Primary · olena"), (4, "taras@example.com")] {
+            let token = token(&html, n);
+            assert!(token.contains(name), "{token}");
+            assert!(!token.contains("checked"), "{token}");
+        }
+    }
+
+    #[test]
+    fn a_target_that_cannot_carry_a_page_says_why_and_is_not_marked_reachable() {
+        let html = form("create", vec![LevelModel::blank(&among())]);
+        let off = token(&html, 2);
+        assert!(off.contains("Old pager · off"), "{off}");
+        assert!(!off.contains("data-reaches"), "{off}");
+        assert!(token(&html, 1).contains("data-reaches"));
     }
 
     #[test]
     fn a_wait_off_the_presets_is_typed_under_custom() {
-        let at = |delay: &str| LevelModel {
-            delay: delay.into(),
-            channels: vec![],
-            schedules: vec![],
-            people: vec![],
-        };
+        let at = |delay: &str| LevelModel::new(delay.into(), &among(), &[]);
         assert!(at("5m").delays_after("5m"));
         assert!(!at("5m").custom_delay());
         assert!(at("45m").custom_delay());
@@ -569,45 +548,21 @@ mod tests {
     }
 
     #[test]
-    fn a_level_keeps_the_people_it_pages() {
-        let level = |people: Vec<MemberChoice>| LevelModel {
-            delay: "0s".into(),
-            channels: vec![choice("Ops")],
-            schedules: vec![],
-            people,
-        };
-        let html = PolicyFormPage {
-            active_tab: TAB_ESCALATION,
-            form: PolicyFormModel {
-                mode: "edit",
-                action: "/api/v1/escalation-policies/p".into(),
-                submit_method: "PATCH",
-                name: "Primary".into(),
-                description: String::new(),
-                repeat_count: 0,
-                levels: vec![level(vec![
-                    MemberChoice {
-                        id: UserId(Uuid::from_u128(1)),
-                        email: "olena@example.com".into(),
-                        reachable: true,
-                    },
-                    MemberChoice {
-                        id: UserId(Uuid::from_u128(2)),
-                        email: "taras@example.com".into(),
-                        reachable: false,
-                    },
-                ])],
-                blank_level: level(vec![]),
-                no_channels: false,
-            },
-        }
-        .render()
-        .unwrap();
-        assert!(html.contains(&format!(r#"data-person="{}""#, Uuid::from_u128(1))));
-        assert!(html.contains("olena@example.com"));
-        let taras = html.find("taras@example.com").unwrap();
-        assert!(html[taras..].contains("no paging channels"));
-        assert!(html.contains("data-remove-person"));
+    fn a_saved_level_checks_exactly_what_it_pages() {
+        let level = LevelModel::new(
+            "0s".into(),
+            &among(),
+            &[
+                target(EscalationTargetType::User, 4),
+                target(EscalationTargetType::Schedule, 3),
+                // Deleted since the level was saved.
+                target(EscalationTargetType::Channel, 9),
+            ],
+        );
+        let html = form("edit", vec![level]);
+        assert!(token(&html, 4).contains("checked"));
+        assert!(token(&html, 3).contains("checked"));
+        assert!(!token(&html, 1).contains("checked"));
         assert!(html.contains(r#"value="0s""#));
     }
 }

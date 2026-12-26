@@ -7,6 +7,7 @@ mod alert_action;
 mod console;
 mod detail;
 mod forms;
+mod ladder;
 mod reports;
 #[cfg(test)]
 mod tests;
