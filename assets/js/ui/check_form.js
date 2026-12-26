@@ -7,6 +7,7 @@
 // Headers are gathered via window.smCollectHeaders (header_rows.js).
 // Tags are gathered via window.smCollectTags (tag_chip_input.js).
 import { parseDuration } from "./_duration.js";
+import { guardUnsaved } from "./_unsaved.js";
 
 (function () {
     const form = document.getElementById("check-form");
@@ -439,14 +440,7 @@ import { parseDuration } from "./_duration.js";
         if (errorsShown()) clearErrors();
     });
     form.addEventListener("change", () => { formDirty = true; });
-    // In-form links (cancel, back) are intentional exits — don't guard them.
-    // One that opens another tab leaves nothing, so the guard stays armed.
-    form.querySelectorAll("a[href]:not([target='_blank'])").forEach((a) => {
-        a.addEventListener("click", () => { formDirty = false; });
-    });
-    window.addEventListener("beforeunload", (evt) => {
-        if (formDirty && !submitting) { evt.preventDefault(); evt.returnValue = ""; }
-    });
+    guardUnsaved(form, () => formDirty && !submitting);
 
     form.addEventListener("submit", async (evt) => {
         evt.preventDefault();

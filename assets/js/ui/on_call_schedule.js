@@ -6,6 +6,7 @@
 // this).
 import { MAX_SECS, formatDuration, parseSpan } from "./_duration.js";
 import { attachDatetime } from "./_datetime.js";
+import { fieldValues, guardUnsaved } from "./_unsaved.js";
 import { knowsZone, parseZoned, todayIn } from "./_zoned.js";
 
 (function () {
@@ -345,6 +346,13 @@ import { knowsZone, parseZoned, todayIn } from "./_zoned.js";
     rows().forEach(initRow);
     renumber();
     syncZoneLabels();
+    // The calendar saves its overrides on its own.
+    const state = () => JSON.stringify([
+        fieldValues(form, "[data-overrides]"),
+        rows().map((row) => participantsOf(row).map((li) => li.dataset.participant)),
+    ]);
+    let saved = state();
+    guardUnsaved(form, () => state() !== saved);
     layers.addEventListener("input", syncRail);
     layers.addEventListener("change", syncRail);
     // Not from an open picker, whose own Enter commits the choice first, nor
@@ -453,7 +461,7 @@ import { knowsZone, parseZoned, todayIn } from "./_zoned.js";
                 renderClientError(`Network error: ${err.message || err}`);
                 return;
             }
-            if (res.ok) { navigating = true; window.location = "/settings/on-call"; return; }
+            if (res.ok) { navigating = true; saved = state(); window.location = "/settings/on-call"; return; }
             let body;
             try { body = await res.json(); }
             catch { renderClientError(`Request failed (${res.status})`); return; }

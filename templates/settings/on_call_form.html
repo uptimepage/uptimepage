@@ -3,7 +3,9 @@
 {% block title %}{% if form.mode == "create" %}New on-call schedule{% else %}Edit on-call schedule{% endif %} · Uptimepage{% endblock %}
 {% block content %}
 <section class="space-y-6">
+  {# A reload must not restore edits: the script takes what it finds as saved. #}
   <form id="schedule-form"
+        autocomplete="off"
         data-action="{{ form.action }}"
         data-method="{{ form.submit_method }}"
         data-mode="{{ form.mode }}"

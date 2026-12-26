@@ -2,6 +2,7 @@
 // into a NewEscalationPolicy body for POST/PATCH /api/v1/escalation-policies.
 // Shares the error-banner layer from api_form.js (loaded before this).
 import { parseSpan } from "./_duration.js";
+import { fieldValues, guardUnsaved } from "./_unsaved.js";
 
 (function () {
     const form = document.getElementById("escalation-form");
@@ -107,6 +108,9 @@ import { parseSpan } from "./_duration.js";
 
     rows().forEach(initRow);
     renumber();
+    const state = () => JSON.stringify(fieldValues(form));
+    let saved = state();
+    guardUnsaved(form, () => state() !== saved);
     levels.addEventListener("input", syncRail);
     levels.addEventListener("change", syncRail);
     form.addEventListener("change", (evt) => {
@@ -168,7 +172,7 @@ import { parseSpan } from "./_duration.js";
                 renderClientError(`Network error: ${err.message || err}`);
                 return;
             }
-            if (res.ok) { navigating = true; window.location = "/settings/escalation"; return; }
+            if (res.ok) { navigating = true; saved = state(); window.location = "/settings/escalation"; return; }
             let body;
             try { body = await res.json(); }
             catch { renderClientError(`Request failed (${res.status})`); return; }
