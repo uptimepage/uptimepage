@@ -69,6 +69,7 @@
                   hx-delete="/api/v1/escalation-policies/{{ p.id }}"
                   hx-headers='{"X-Requested-With":"uptimepage"}'
                   data-on-ok-trigger="escalation:refresh"
+                  data-on-fail-toast="Could not delete the policy."
                   data-confirm-modal
                   data-confirm-title="Delete escalation policy?"
                   data-confirm-body="{{ p.on_delete }}"

@@ -214,7 +214,7 @@
               hx-delete="/api/v1/alert-sources/{{ id }}"
               hx-headers='{"X-Requested-With":"uptimepage"}'
               data-on-ok-href="/settings/alert-sources"
-              data-on-fail-toast
+              data-on-fail-toast="Could not delete the source."
               data-confirm-modal
               data-confirm-title="Delete {{ name }}?"
               data-confirm-body="Its URL stops working at once, and the incidents it holds open are resolved. The incidents and their history stay."

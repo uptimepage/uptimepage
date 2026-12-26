@@ -9,7 +9,8 @@
 //   data-on-ok-href      navigate when it succeeded
 //   data-on-ok-remove    drop the closest matching ancestor when it succeeded
 //   data-on-fail-into    render data-on-fail-message into this selector
-//   data-on-fail-toast   toast this text on a response error
+//   data-on-fail-toast   toast the API's reason on a response error, or this
+//                        text when it gives none
 //   data-opens-dialog    click opens the <dialog> with this id
 (function () {
     document.body.addEventListener("htmx:afterRequest", (ev) => {
@@ -40,8 +41,10 @@
     });
 
     document.body.addEventListener("htmx:responseError", (ev) => {
-        const msg = ev.detail?.elt?.getAttribute?.("data-on-fail-toast");
-        if (msg) window.smToast({ message: msg });
+        const { elt, xhr } = ev.detail;
+        if (!elt?.hasAttribute?.("data-on-fail-toast") || window.smLeaving(xhr)) return;
+        const text = elt.getAttribute("data-on-fail-toast");
+        window.smToast({ message: window.smErrMsg(xhr, text) });
     });
 
     document.addEventListener("click", (ev) => {

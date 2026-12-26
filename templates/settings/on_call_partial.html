@@ -44,6 +44,7 @@
                     hx-delete="/api/v1/on-call/schedules/{{ s.id }}"
                     hx-headers='{"X-Requested-With":"uptimepage"}'
                     data-on-ok-trigger="oncall:refresh"
+                    data-on-fail-toast="Could not delete the schedule."
                     data-confirm-modal
                     data-confirm-title="Delete on-call schedule?"
                     data-confirm-body="{% if s.paged_by.is_empty() %}No escalation policy pages {{ s.name }}.{% else %}{{ s.paged_by|join(", ") }} page{% if s.paged_by.len() == 1 %}s{% endif %} {{ s.name }} and will reach no one through it until repointed.{% endif %}"
