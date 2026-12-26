@@ -276,6 +276,10 @@ pub fn routes(state: AppState) -> Router {
             get(views::on_call_calendar::partial),
         )
         .route(
+            "/web/partials/settings/on-call/preview",
+            post(views::on_call_calendar::preview),
+        )
+        .route(
             "/web/partials/settings/on-call/mine",
             get(views::on_call_shifts::shifts_partial),
         )

@@ -6,6 +6,7 @@
 // this).
 import { MAX_SECS, formatDuration, parseSpan } from "./_duration.js";
 import { attachDatetime } from "./_datetime.js";
+import { attachCalendar } from "./_on_call_calendar.js";
 import { fieldValues, guardUnsaved } from "./_unsaved.js";
 import { knowsZone, parseZoned, todayIn } from "./_zoned.js";
 
@@ -62,14 +63,15 @@ import { knowsZone, parseZoned, todayIn } from "./_zoned.js";
 
     // The length is converted from what was last typed, not from the previous
     // type's rendering, so passing through a type it does not fit (arrowing
-    // daily → weekly → custom) does not lose it.
+    // daily → weekly → custom) does not lose it. One period stands in where it
+    // does not fit.
     function syncUnit(row) {
         const type = rotationType(row);
         const input = row.querySelector("[data-rotation-length]");
         if (input.dataset.secs === undefined) {
             input.dataset.secs = lengthSecs(type, input.value) ?? "";
         } else {
-            input.value = lengthText(type, Number(input.dataset.secs) || null);
+            input.value = lengthText(type, Number(input.dataset.secs) || null) || (type === "custom" ? "" : "1");
         }
         input.placeholder = type === "custom" ? "12h" : "1";
         row.querySelector("[data-rotation-unit]").textContent = UNIT_LABEL[type];
@@ -347,12 +349,36 @@ import { knowsZone, parseZoned, todayIn } from "./_zoned.js";
     renumber();
     syncZoneLabels();
     // The calendar saves its overrides on its own.
-    const state = () => JSON.stringify([
-        fieldValues(form, "[data-overrides]"),
+    const rotationState = () => JSON.stringify([
+        fieldValues(form, "[data-overrides], [name=name]"),
         rows().map((row) => participantsOf(row).map((li) => li.dataset.participant)),
     ]);
+    const nameInput = form.querySelector("[name=name]");
+    const state = () => nameInput.value + rotationState();
     let saved = state();
     guardUnsaved(form, () => state() !== saved);
+
+    // The calendar follows the form: an edit is drawn once typing pauses.
+    const calendar = attachCalendar(form.querySelector("[data-overrides]"));
+    const previewLink = form.querySelector("[data-preview-link]");
+    // A new schedule has nothing saved to go back to, and a saved one may no
+    // longer hold what a save asks for.
+    const stored = form.dataset.mode === "edit" ? rotationState() : null;
+    function preview() {
+        const edited = rotationState() !== stored;
+        const { error, rotation } = edited ? buildRotation() : {};
+        previewLink.hidden = !rotation;
+        calendar.show(rotation ? JSON.stringify({ name: "", ...rotation }) : null, error);
+    }
+    let pause;
+    ["input", "change", "click", "dragend"].forEach((name) => {
+        form.addEventListener(name, (evt) => {
+            if (evt.target.closest?.("[data-overrides]")) return;
+            clearTimeout(pause);
+            pause = setTimeout(preview, 300);
+        });
+    });
+    preview();
     layers.addEventListener("input", syncRail);
     layers.addEventListener("change", syncRail);
     // Not from an open picker, whose own Enter commits the choice first, nor
@@ -474,6 +500,11 @@ import { knowsZone, parseZoned, todayIn } from "./_zoned.js";
     function buildBody() {
         const name = (form.querySelector("[name=name]").value || "").trim();
         if (!name) return { error: "Name is required." };
+        const { error, rotation } = buildRotation();
+        return error ? { error } : { payload: { name, ...rotation } };
+    }
+
+    function buildRotation() {
         const timezone = zone();
         const zoneKept = zone() === storedZone;
         const all = rows();
@@ -527,7 +558,7 @@ import { knowsZone, parseZoned, todayIn } from "./_zoned.js";
                 participants,
             });
         }
-        return { payload: { name, timezone, layers: out } };
+        return { rotation: { timezone, layers: out } };
     }
 
     function clearErrors() { window.smClearFormErrors(document.getElementById("form-errors")); }

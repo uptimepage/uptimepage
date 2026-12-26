@@ -1,16 +1,18 @@
-// Schedule calendar on the on-call edit page. The server renders each month:
-// who is on call each day, overrides highlighted, and the overrides still to
-// come. Click a start day, then an end day, then pick who covers, for whole
-// days or from one time to another; the override is POSTed to
+// Schedule calendar on the on-call form. The server renders each month: who is
+// on call each day, overrides highlighted, and the overrides still to come. It
+// draws the saved schedule, or the form's edits handed to `show`, on which no
+// override can be placed. Click a start day, then an end day, then pick who
+// covers, for whole days or from one time to another; the override is POSTed to
 // /api/v1/on-call/schedules/{id}/overrides and the month reloads. Every day
 // carries its own window as instants, so only hours are read in the schedule's
 // zone, and the API refuses an override the same person already covers.
+//
+// A month is fetched here rather than by htmx, which answers a lapsed session
+// by sending the tab to sign in, and the unsaved edits with it.
 import { coverHours } from "./_cover_hours.js";
 import { knowsZone } from "./_zoned.js";
 
-(function () {
-    const root = document.querySelector("[data-overrides]");
-    if (!root) return;
+export function attachCalendar(root) {
     const scheduleId = root.getAttribute("data-schedule-id");
     const box = root.querySelector("#on-call-calendar");
     const hint = root.querySelector("[data-cal-hint]");
@@ -18,6 +20,25 @@ import { knowsZone } from "./_zoned.js";
     const result = root.querySelector("[data-cal-result]");
     const pickerTmpl = root.querySelector("[data-cal-picker-template]");
     const HINT = hint.textContent;
+    const PREVIEW_HINT = scheduleId
+        ? "# a preview with your unsaved edits; save them to add an override"
+        : "# a preview; create the schedule to put it on call";
+    // The schedule body to draw, null for the schedule as saved, and the one
+    // the month on screen was drawn from.
+    let wanted = null;
+    let onScreen = null;
+    // Why the form's edits cannot be drawn, the last ones that could staying
+    // up, and what `show` was last handed.
+    let waits = "";
+    let asked = "";
+    // The month to show, and its request.
+    let month = shownMonth();
+    let loading = null;
+    // The month on screen is missing something: a load was held back or
+    // failed, or an override changed.
+    let behind = false;
+    // Why the last load failed, on show until one succeeds.
+    let failure = "";
     const SELECTED = ["ring-2", "ring-inset", "ring-[color:var(--theme-accent)]"];
 
     // Indexes into the rendered days; `to` is null until the second click.
@@ -55,42 +76,126 @@ import { knowsZone } from "./_zoned.js";
         picker.hidden = true;
         window.smCleanupComboboxes?.(picker);
         picker.textContent = "";
-        hint.textContent = HINT;
+        idle();
         paint();
     }
 
-    function reload() {
-        const month = box.querySelector("[data-cal]")?.getAttribute("data-month") || "";
-        window.htmx.ajax(
-            "GET",
-            `/web/partials/settings/on-call/${scheduleId}/calendar?month=${encodeURIComponent(month)}`,
-            { source: box, target: box, swap: "innerHTML" },
-        ).catch(() => { /* flashed by the htmx error events; an abort is a newer request */ });
+    // The hint while no day is picked.
+    function idle() {
+        if (sel) return;
+        hint.textContent = waits ? `# the calendar waits: ${waits}` : onScreen === null ? HINT : PREVIEW_HINT;
+    }
+
+    function shownMonth() {
+        return box.querySelector("[data-cal]")?.getAttribute("data-month") || "";
+    }
+
+    function request(body, signal) {
+        const headers = { "X-Requested-With": "uptimepage" };
+        if (body === null) {
+            return fetch(
+                `/web/partials/settings/on-call/${scheduleId}/calendar?month=${encodeURIComponent(month)}`,
+                { headers, signal, redirect: "manual" },
+            );
+        }
+        return fetch("/web/partials/settings/on-call/preview", {
+            method: "POST",
+            headers: { ...headers, "Content-Type": "application/json" },
+            body: JSON.stringify({ draft: JSON.parse(body), schedule: scheduleId || null, month }),
+            signal,
+            redirect: "manual",
+        });
+    }
+
+    // Draws `wanted`. The newest load wins, and one that fails leaves the month
+    // on screen as it is.
+    async function load() {
+        drop();
+        if (busy) {
+            behind = true;
+            return;
+        }
+        const body = wanted;
+        // Nothing of a new schedule is saved to fall back on.
+        if (body === null && !scheduleId) return;
+        const mine = loading = new AbortController();
+        let res = null;
+        let text = "";
+        try {
+            res = await request(body, mine.signal);
+            text = await res.text();
+        } catch {
+            res = null;
+        }
+        if (loading !== mine) return;
+        loading = null;
+        if (res?.ok) {
+            box.innerHTML = text;
+            onScreen = body;
+            behind = false;
+            if (result.textContent === failure) result.textContent = "";
+            month = shownMonth();
+            clearSelection();
+            return;
+        }
+        month = shownMonth();
+        if (res?.status === 422) {
+            waits = reasonIn(text, "the edits are not complete");
+            wanted = onScreen;
+            idle();
+            if (behind && body !== onScreen) load();
+            return;
+        }
+        behind = true;
+        failure = res?.type === "opaqueredirect" || res?.status === 401
+            ? "✗ you are signed out; sign in on another tab to keep your edits"
+            : "✗ could not load the calendar, try again";
+        flash(failure, false);
+    }
+
+    function drop() {
+        loading?.abort();
+        loading = null;
+    }
+
+    // An override being saved: no month lands under it, and one it stopped is
+    // loaded after.
+    function hold() {
+        busy = true;
+        if (loading) behind = true;
+        drop();
+    }
+
+    function release() {
+        busy = false;
+        if (behind) load();
     }
 
     // The API's reason for a refusal, or `fallback`.
-    async function reason(res, fallback) {
+    function reasonIn(text, fallback) {
         try {
-            const body = await res.json();
-            return body?.error?.message || fallback;
+            return JSON.parse(text)?.error?.message || fallback;
         } catch {
             return fallback;
         }
     }
 
-    box.addEventListener("htmx:beforeRequest", (evt) => {
-        if (busy) evt.preventDefault();
-    });
-    box.addEventListener("htmx:afterSwap", clearSelection);
-    ["htmx:responseError", "htmx:sendError"].forEach((name) => {
-        box.addEventListener(name, () => flash("✗ could not load the calendar, reload the page", false));
-    });
+    async function reason(res, fallback) {
+        return reasonIn(await res.text(), fallback);
+    }
 
     box.addEventListener("click", (evt) => {
         const remove = evt.target.closest("[data-override-remove]");
         if (remove) {
             if (busy) flash("✗ another change is still saving, try again", false);
             else removeOverride(remove);
+            return;
+        }
+        const turn = evt.target.closest("[data-cal-month]");
+        if (turn) {
+            if (busy) return;
+            month = turn.getAttribute("data-cal-month");
+            load();
             return;
         }
         const more = evt.target.closest("[data-day-more]");
@@ -102,7 +207,7 @@ import { knowsZone } from "./_zoned.js";
             return;
         }
         const cell = evt.target.closest("[data-day]");
-        if (busy || !cell || cell.hasAttribute("data-past")) return;
+        if (busy || !cell || cell.hasAttribute("data-past") || onScreen !== null) return;
         const i = days().indexOf(cell);
         if (!sel || sel.to !== null) {
             clearSelection();
@@ -173,16 +278,17 @@ import { knowsZone } from "./_zoned.js";
                 flash("✗ " + cover.error, false);
                 return;
             }
-            busy = assign.disabled = cancel.disabled = true;
+            assign.disabled = cancel.disabled = true;
+            hold();
             const added = await assignOverride(cover.startsAt, cover.endsAt, select.value);
-            busy = false;
             if (added) {
+                behind = true;
                 clearSelection();
                 flash("✓ override added", true);
-                reload();
             } else {
                 assign.disabled = cancel.disabled = false;
             }
+            release();
         });
         cancel.addEventListener("click", clearSelection);
         sync();
@@ -200,7 +306,7 @@ import { knowsZone } from "./_zoned.js";
             danger: true,
         });
         if (!ok) return;
-        busy = true;
+        hold();
         let msg;
         try {
             const res = await fetch(`/api/v1/on-call/schedules/${scheduleId}/overrides/${id}`, {
@@ -211,13 +317,13 @@ import { knowsZone } from "./_zoned.js";
         } catch {
             msg = "✗ network error";
         }
-        busy = false;
         if (msg) {
             flash(msg, false);
-            return;
+        } else {
+            behind = true;
+            flash("✓ removed", true);
         }
-        reload();
-        flash("✓ removed", true);
+        release();
     }
 
     // Whether the override was stored; a refusal is flashed.
@@ -239,4 +345,18 @@ import { knowsZone } from "./_zoned.js";
         }
         return false;
     }
-})();
+
+    // `next` is the form's edits as a schedule body, null when it holds none;
+    // or, with `why`, not a schedule yet.
+    function show(next, why = "") {
+        const now = why || next || "";
+        if (now === asked && !behind) return;
+        asked = now;
+        waits = why;
+        wanted = why ? onScreen : next;
+        idle();
+        if (behind || loading || wanted !== onScreen) load();
+    }
+
+    return { show };
+}

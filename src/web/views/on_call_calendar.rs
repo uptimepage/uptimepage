@@ -1,6 +1,7 @@
-//! The schedule calendar on the on-call edit page: a month of days in the
+//! The schedule calendar on the on-call form: a month of days in the
 //! schedule's timezone, each naming who is on call and from what time, with
-//! overrides marked, and the overrides still to come listed for removal.
+//! overrides marked, and the overrides still to come listed for removal. It
+//! shows the schedule as saved, or as the form's unsaved edits would make it.
 //!
 //! Month navigation swaps the partial; adding or removing an override runs
 //! against the JSON API and reloads it. Each day carries its own window as
@@ -13,14 +14,17 @@ use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Datelike, Days, Months, NaiveDate, NaiveTime, Utc};
 use chrono_tz::Tz;
 use serde::Deserialize;
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::app::AppState;
 use crate::domain::{
-    FIRST_YEAR, LAST_YEAR, OnCallScheduleDetail, OnCallShift, local_to_utc, on_call_shifts,
+    FIRST_YEAR, LAST_YEAR, NewOnCallSchedule, OnCallScheduleDetail, OnCallShift, local_to_utc,
+    on_call_shifts,
 };
 use crate::error::{AppError, codes};
 use crate::request::CurrentOrg;
+use crate::request::json::Json;
 use crate::templates::filters;
 use crate::web::error::WebResult;
 use crate::web::views::on_call_roster::{Roster, org_members};
@@ -31,6 +35,8 @@ const LINES_PER_DAY: usize = 4;
 
 pub struct CalendarModel {
     pub schedule_id: String,
+    /// Drawn from unsaved edits, so no override can be placed on it.
+    pub preview: bool,
     /// The zone the days are cut in, as resolved rather than as stored.
     pub zone: &'static str,
     /// `2026-09`: the month shown, and the one a reload asks for.
@@ -130,6 +136,59 @@ pub async fn partial(
     })?;
     Ok(CalendarPartial {
         cal: calendar(&detail, &Roster::new(&members), month, now),
+    }
+    .into_response())
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Preview {
+    /// The form as a save would send it, its name not looked at.
+    draft: NewOnCallSchedule,
+    /// The schedule being edited, whose overrides stay.
+    #[serde(default)]
+    schedule: Option<Uuid>,
+    #[serde(default)]
+    month: Option<String>,
+}
+
+/// The month as `draft` would make it. A rotation the API would refuse answers
+/// with the API's own error, which the page shows.
+pub async fn preview(
+    State(state): State<AppState>,
+    org: Result<CurrentOrg, AppError>,
+    Json(body): Json<Preview>,
+) -> WebResult<Response> {
+    let org = match resolve_org(org, "/settings/on-call") {
+        Ok(o) => o,
+        Err(resp) => return Ok(*resp),
+    };
+    if let Err(msg) = body.draft.validate_rotation() {
+        return Ok(AppError::unprocessable(codes::ON_CALL_SCHEDULE_INVALID, msg).into_response());
+    }
+    let month = body.month.as_deref().and_then(parse_month);
+    let now = Utc::now();
+    let (saved, members) = tokio::try_join!(
+        async {
+            Ok(match body.schedule {
+                Some(id) => {
+                    state
+                        .on_call_store
+                        .get_from(org, id, overrides_from(month, now))
+                        .await?
+                }
+                None => None,
+            })
+        },
+        org_members(&state, org),
+    )?;
+    let mut detail = body.draft.detail(body.schedule.unwrap_or_default(), now);
+    detail.overrides = saved.map(|s| s.overrides).unwrap_or_default();
+    Ok(CalendarPartial {
+        cal: CalendarModel {
+            preview: true,
+            ..calendar(&detail, &Roster::new(&members), month, now)
+        },
     }
     .into_response())
 }
@@ -240,6 +299,7 @@ pub fn calendar(
     upcoming.sort_by_key(|o| o.starts_at);
     CalendarModel {
         schedule_id: detail.schedule.id.to_string(),
+        preview: false,
         zone: tz.name(),
         month: first.format("%Y-%m").to_string(),
         title: first.format("%B %Y").to_string(),
@@ -639,9 +699,32 @@ mod tests {
         assert!(
             html.contains(r#"data-start="2026-09-13T21:00:00Z" data-end="2026-09-14T21:00:00Z""#)
         );
-        assert!(html.contains("?month=2026-10"));
+        assert!(html.contains(r#"data-cal-month="2026-10""#));
         assert!(html.contains(r#"data-override-remove="#));
         assert!(html.contains("Sep 28–Sep 29"));
         assert!(html.contains(r#"title="taras@example.com (no paging channels)""#));
+    }
+
+    #[test]
+    fn a_preview_says_so_and_offers_no_day_to_cover() {
+        let saved = CalendarPartial {
+            cal: september(vec![]),
+        }
+        .render()
+        .unwrap();
+        assert!(saved.contains(r#"data-cal-month="2026-10""#), "{saved}");
+        assert!(saved.contains(r#"aria-label="Sep 28""#), "{saved}");
+        assert!(!saved.contains("preview"), "{saved}");
+
+        let preview = CalendarPartial {
+            cal: CalendarModel {
+                preview: true,
+                ..september(vec![])
+            },
+        }
+        .render()
+        .unwrap();
+        assert!(preview.contains(">preview<"), "{preview}");
+        assert!(!preview.contains(r#"aria-label="Sep 28""#), "{preview}");
     }
 }

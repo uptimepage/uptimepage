@@ -1049,6 +1049,109 @@ async fn fetch(app: &axum::Router, uri: &str) -> (StatusCode, Option<String>, St
     )
 }
 
+async fn preview(app: &axum::Router, body: &serde_json::Value) -> (StatusCode, String) {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/web/partials/settings/on-call/preview")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("post");
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .expect("body");
+    (status, String::from_utf8(bytes.to_vec()).expect("utf-8"))
+}
+
+/// Edits are drawn as a save would store them, with the overrides the saved
+/// schedule has and nothing written.
+#[tokio::test]
+#[ignore]
+async fn a_draft_is_drawn_without_being_saved_pg() {
+    let Some(pool) = common::pg_pool_from_env().await else {
+        return;
+    };
+    let (org, owner) = seed_org(&pool, "ocdraft").await;
+    let other = add_member(&pool, org, "ocdraftm").await;
+    let store = PgOnCallStore::new(pool.clone());
+    let saved = store
+        .create(org, schedule("Primary", "UTC", vec![owner]), 10)
+        .await
+        .unwrap();
+    let id = saved.schedule.id;
+    let router = common::build_saas_router_with_pg_cfg(pool.clone(), |_| {}).await;
+    let app = common::with_session(router, owner, Some(org), None);
+    let email: String = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
+        .bind(other.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let name = email.split_once('@').unwrap().0;
+    let draft = |participants: serde_json::Value| {
+        serde_json::json!({
+            "name": "",
+            "timezone": "Europe/Kyiv",
+            "layers": [{
+                "rotation_type": "daily",
+                "rotation_length_secs": 86_400,
+                "handoff_at": "2026-01-01T09:00:00Z",
+                "participants": participants,
+            }],
+        })
+    };
+    let staffed = draft(serde_json::json!([{ "user_id": other.0 }]));
+
+    let (status, html) = preview(
+        &app,
+        &serde_json::json!({ "draft": staffed, "month": "2030-05" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert!(html.contains(r#"data-month="2030-05""#), "{html}");
+    assert!(html.contains("Europe/Kyiv"), "{html}");
+    assert!(html.contains(name), "{html}");
+    assert!(html.contains(">preview<"), "{html}");
+
+    store
+        .add_override(
+            org,
+            id,
+            Some(owner),
+            window(owner, "2030-05-10T00:00:00Z", "2030-05-11T00:00:00Z"),
+        )
+        .await
+        .unwrap();
+    let edit = serde_json::json!({ "draft": staffed, "schedule": id, "month": "2030-05" });
+    let (_, html) = preview(&app, &edit).await;
+    assert!(html.contains("override: "), "{html}");
+
+    let (stranger_org, stranger) = seed_org(&pool, "ocdrafto").await;
+    let router = common::build_saas_router_with_pg_cfg(pool.clone(), |_| {}).await;
+    let theirs = common::with_session(router, stranger, Some(stranger_org), None);
+    let (status, html) = preview(&theirs, &edit).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert!(!html.contains("override: "), "{html}");
+    assert!(!html.contains(name), "{html}");
+
+    let (status, body) = preview(
+        &app,
+        &serde_json::json!({ "draft": draft(serde_json::json!([])) }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        body.contains("each layer needs at least one participant"),
+        "{body}"
+    );
+    let now = store.get(org, id).await.unwrap().unwrap();
+    assert_eq!(now.schedule, saved.schedule);
+    assert_eq!(now.layers, saved.layers);
+}
+
 /// Make the session member a new feed link; its path.
 async fn new_feed_path(app: &axum::Router) -> String {
     let resp = app

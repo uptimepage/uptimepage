@@ -699,43 +699,6 @@ impl InMemoryOnCallStore {
     }
 }
 
-fn materialise(id: Uuid, new: &NewOnCallSchedule, now: DateTime<Utc>) -> OnCallScheduleDetail {
-    OnCallScheduleDetail {
-        schedule: OnCallSchedule {
-            id,
-            name: new.name.clone(),
-            timezone: new.timezone.clone(),
-            created_at: now,
-            updated_at: now,
-        },
-        layers: new
-            .layers
-            .iter()
-            .map(|l| OnCallLayer {
-                id: Uuid::now_v7(),
-                name: l.name.clone(),
-                rotation_type: l.rotation_type,
-                rotation_length_secs: l.rotation_length_secs,
-                handoff_at: l.handoff_at,
-                layer_order: l.layer_order,
-                windows: l.windows.clone(),
-                created_at: now,
-                participants: l
-                    .participants
-                    .iter()
-                    .enumerate()
-                    .map(|(pos, p)| OnCallParticipant {
-                        id: Uuid::now_v7(),
-                        user_id: p.user_id,
-                        position: pos as i32,
-                    })
-                    .collect(),
-            })
-            .collect(),
-        overrides: vec![],
-    }
-}
-
 impl InMemoryOnCallStore {
     fn assert_members(g: &MemState, org: OrgId, new: &NewOnCallSchedule) -> Result<()> {
         for l in &new.layers {
@@ -833,7 +796,7 @@ impl OnCallStore for InMemoryOnCallStore {
             ));
         }
         Self::assert_members(&g, org, &new)?;
-        let detail = materialise(Uuid::now_v7(), &new, Utc::now());
+        let detail = new.detail(Uuid::now_v7(), Utc::now());
         g.schedules.push((org, detail.clone(), false));
         Ok(detail)
     }
@@ -859,7 +822,7 @@ impl OnCallStore for InMemoryOnCallStore {
             return Ok(None);
         };
         Self::assert_members(&g, org, &new)?;
-        let mut detail = materialise(id, &new, Utc::now());
+        let mut detail = new.detail(id, Utc::now());
         detail.schedule.created_at = created_at;
         detail.overrides = overrides;
         if let Some(slot) = g

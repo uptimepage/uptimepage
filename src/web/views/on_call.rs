@@ -851,7 +851,7 @@ mod tests {
     }
 
     #[test]
-    fn new_form_renders_one_layer_no_calendar() {
+    fn new_form_renders_one_layer_and_an_empty_calendar_below_it() {
         let html = ScheduleFormPage {
             active_tab: TAB_ON_CALL,
             form: form("create"),
@@ -860,9 +860,10 @@ mod tests {
         .unwrap();
         assert!(html.contains("data-layer-row"));
         assert!(html.contains(r#"data-rotation-type"#));
-        // The calendar shows a saved schedule, so the create form has none.
+        let calendar = html.find(r#"id="on-call-calendar""#).unwrap();
+        assert!(html.find("add layer").unwrap() < calendar);
+        assert!(html.contains("Nothing is saved yet."));
         assert!(!html.contains("data-cal-grid"));
-        assert!(!html.contains("on_call_calendar"));
     }
 
     #[test]
@@ -922,7 +923,8 @@ mod tests {
         assert!(html.contains(r#"id="on-call-calendar""#));
         assert!(html.contains(r#"data-month="2026-09""#));
         assert!(html.contains("data-cal-grid"));
-        assert!(html.contains("on_call_calendar"));
+        assert!(html.find("data-cal-grid").unwrap() < html.find("add layer").unwrap());
+        assert_eq!(html.matches(r#"id="on-call-calendar""#).count(), 1);
         assert!(html.contains(r#"data-cover-from value="09:00""#));
     }
 }

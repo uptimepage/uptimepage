@@ -15,11 +15,9 @@ use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 use crate::app::AppState;
-use crate::domain::preferences::validate_timezone;
 use crate::domain::{
     FIRST_YEAR, LAST_YEAR, NewOnCallOverride, NewOnCallSchedule, OnCallOverride,
-    OnCallScheduleDetail, OnCallScheduleSummary, OnCallWindow, RotationType, Shadowed, UserId,
-    never_pages,
+    OnCallScheduleDetail, OnCallScheduleSummary, UserId,
 };
 use crate::error::ApiError;
 use crate::error::codes;
@@ -28,12 +26,6 @@ use crate::request::{Authorized, CurrentUser, OnCallRead, OnCallWrite, OwnerAuth
 use crate::storage::on_call_feeds;
 
 const MAX_NAME: usize = 100;
-const MAX_LAYERS: usize = 10;
-const MAX_PARTICIPANTS: usize = 50;
-const MAX_WINDOWS: usize = 14;
-const HOUR_SECS: i32 = 3_600;
-const DAY_SECS: i32 = 86_400;
-const WEEK_SECS: i32 = 7 * DAY_SECS;
 
 fn invalid(msg: impl Into<String>) -> AppError {
     AppError::unprocessable(codes::ON_CALL_SCHEDULE_INVALID, msg)
@@ -56,90 +48,7 @@ fn validate(new: &NewOnCallSchedule) -> Result<()> {
     if name.len() > MAX_NAME {
         return Err(invalid("schedule name is too long"));
     }
-    validate_timezone(&new.timezone).map_err(|_| invalid("timezone must be a known IANA name"))?;
-    if new.layers.len() > MAX_LAYERS {
-        return Err(invalid("too many layers"));
-    }
-    let mut orders = std::collections::HashSet::new();
-    if !new.layers.iter().all(|l| orders.insert(l.layer_order)) {
-        return Err(invalid("each layer needs its own layer_order"));
-    }
-    for layer in &new.layers {
-        if layer.windows.len() > MAX_WINDOWS {
-            return Err(invalid("too many windows in one layer"));
-        }
-        for w in &layer.windows {
-            let mut seen = std::collections::HashSet::new();
-            if w.days.is_empty() || !w.days.iter().all(|d| seen.insert(*d)) {
-                return Err(invalid(
-                    "each window needs one or more days, each named once",
-                ));
-            }
-        }
-        if layer.rotation_length_secs <= 0 {
-            return Err(invalid("rotation length must be positive"));
-        }
-        match layer.rotation_type {
-            RotationType::Daily if layer.rotation_length_secs % DAY_SECS != 0 => {
-                return Err(invalid(
-                    "a daily rotation length must be a whole number of days",
-                ));
-            }
-            RotationType::Weekly if layer.rotation_length_secs % WEEK_SECS != 0 => {
-                return Err(invalid(
-                    "a weekly rotation length must be a whole number of weeks",
-                ));
-            }
-            RotationType::Custom if layer.rotation_length_secs < HOUR_SECS => {
-                return Err(invalid("a custom rotation length must be at least an hour"));
-            }
-            _ => {}
-        }
-        if !(FIRST_YEAR..=LAST_YEAR).contains(&layer.handoff_at.year()) {
-            return Err(invalid(format!(
-                "the first handoff must fall within years {FIRST_YEAR} to {LAST_YEAR}"
-            )));
-        }
-        if layer.participants.is_empty() {
-            return Err(invalid("each layer needs at least one participant"));
-        }
-        if layer.participants.len() > MAX_PARTICIPANTS {
-            return Err(invalid("too many participants in one layer"));
-        }
-    }
-    // Layers are numbered as sent, which is how the builder lists them.
-    let mut asked: Vec<usize> = (0..new.layers.len()).collect();
-    asked.sort_by_key(|&i| new.layers[i].layer_order);
-    let stack: Vec<&[OnCallWindow]> = asked
-        .iter()
-        .map(|&i| new.layers[i].windows.as_slice())
-        .collect();
-    if let Some(Shadowed {
-        layer,
-        behind,
-        whole_week,
-    }) = never_pages(&stack)
-    {
-        let layer = asked[layer] + 1;
-        return Err(invalid(match (behind, whole_week) {
-            (Some(before), _) => {
-                let before = asked[before] + 1;
-                format!(
-                    "layer {layer} would never page: layer {before} is on call at all hours; \
-                     add hours to layer {before}, or remove layer {layer}"
-                )
-            }
-            (None, true) => format!(
-                "layer {layer} would never page: the layers before it are on call at all \
-                 hours; remove it"
-            ),
-            (None, false) => format!(
-                "layer {layer} would never page: the layers before it are on call at all its \
-                 hours; change its hours, or remove it"
-            ),
-        }));
-    }
-    Ok(())
+    new.validate_rotation().map_err(invalid)
 }
 
 /// The window to store. One already over would change no page, and could
@@ -457,7 +366,11 @@ pub(crate) fn gate_on_call(state: &AppState, plan: &crate::domain::Plan) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{NewOnCallLayer, NewOnCallParticipant};
+    use crate::domain::{NewOnCallLayer, NewOnCallParticipant, OnCallWindow, RotationType};
+
+    const HOUR_SECS: i32 = 3_600;
+    const DAY_SECS: i32 = 24 * HOUR_SECS;
+    const MAX_WINDOWS: usize = 14;
 
     fn layer(rotation: RotationType, len: i32) -> NewOnCallLayer {
         NewOnCallLayer {

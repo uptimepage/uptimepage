@@ -10,6 +10,7 @@
 //! unit-tested here; the store loads the rows and the engine maps the resolved
 //! users to their contact channels.
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::str::FromStr;
 
@@ -22,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::domain::preferences::validate_timezone;
 use crate::domain::user::UserId;
 
 /// How a layer hands off. `daily`/`weekly` boundaries land at the same wall
@@ -382,6 +384,136 @@ pub struct NewOnCallSchedule {
     pub timezone: String,
     #[serde(default)]
     pub layers: Vec<NewOnCallLayer>,
+}
+
+const MAX_LAYERS: usize = 10;
+const MAX_PARTICIPANTS: usize = 50;
+const MAX_WINDOWS: usize = 14;
+const HOUR_SECS: i32 = 3_600;
+const DAY_SECS: i32 = 86_400;
+const WEEK_SECS: i32 = 7 * DAY_SECS;
+
+impl NewOnCallSchedule {
+    /// Whether the zone and the layers make a rotation; the error says what to
+    /// change. Who the participants are is the store's to check on write.
+    pub fn validate_rotation(&self) -> Result<(), String> {
+        validate_timezone(&self.timezone).map_err(|_| "timezone must be a known IANA name")?;
+        if self.layers.len() > MAX_LAYERS {
+            return Err("too many layers".into());
+        }
+        let mut orders = HashSet::new();
+        if !self.layers.iter().all(|l| orders.insert(l.layer_order)) {
+            return Err("each layer needs its own layer_order".into());
+        }
+        for layer in &self.layers {
+            if layer.windows.len() > MAX_WINDOWS {
+                return Err("too many windows in one layer".into());
+            }
+            for w in &layer.windows {
+                let mut seen = HashSet::new();
+                if w.days.is_empty() || !w.days.iter().all(|d| seen.insert(*d)) {
+                    return Err("each window needs one or more days, each named once".into());
+                }
+            }
+            if layer.rotation_length_secs <= 0 {
+                return Err("rotation length must be positive".into());
+            }
+            match layer.rotation_type {
+                RotationType::Daily if layer.rotation_length_secs % DAY_SECS != 0 => {
+                    return Err("a daily rotation length must be a whole number of days".into());
+                }
+                RotationType::Weekly if layer.rotation_length_secs % WEEK_SECS != 0 => {
+                    return Err("a weekly rotation length must be a whole number of weeks".into());
+                }
+                RotationType::Custom if layer.rotation_length_secs < HOUR_SECS => {
+                    return Err("a custom rotation length must be at least an hour".into());
+                }
+                _ => {}
+            }
+            if !(FIRST_YEAR..=LAST_YEAR).contains(&layer.handoff_at.year()) {
+                return Err(format!(
+                    "the first handoff must fall within years {FIRST_YEAR} to {LAST_YEAR}"
+                ));
+            }
+            if layer.participants.is_empty() {
+                return Err("each layer needs at least one participant".into());
+            }
+            if layer.participants.len() > MAX_PARTICIPANTS {
+                return Err("too many participants in one layer".into());
+            }
+        }
+        // Layers are numbered as sent, which is how the builder lists them.
+        let mut asked: Vec<usize> = (0..self.layers.len()).collect();
+        asked.sort_by_key(|&i| self.layers[i].layer_order);
+        let stack: Vec<&[OnCallWindow]> = asked
+            .iter()
+            .map(|&i| self.layers[i].windows.as_slice())
+            .collect();
+        if let Some(Shadowed {
+            layer,
+            behind,
+            whole_week,
+        }) = never_pages(&stack)
+        {
+            let layer = asked[layer] + 1;
+            return Err(match (behind, whole_week) {
+                (Some(before), _) => {
+                    let before = asked[before] + 1;
+                    format!(
+                        "layer {layer} would never page: layer {before} is on call at all hours; \
+                         add hours to layer {before}, or remove layer {layer}"
+                    )
+                }
+                (None, true) => format!(
+                    "layer {layer} would never page: the layers before it are on call at all \
+                     hours; remove it"
+                ),
+                (None, false) => format!(
+                    "layer {layer} would never page: the layers before it are on call at all its \
+                     hours; change its hours, or remove it"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// The schedule as it stands once stored, with no overrides.
+    pub fn detail(&self, id: Uuid, now: DateTime<Utc>) -> OnCallScheduleDetail {
+        OnCallScheduleDetail {
+            schedule: OnCallSchedule {
+                id,
+                name: self.name.clone(),
+                timezone: self.timezone.clone(),
+                created_at: now,
+                updated_at: now,
+            },
+            layers: self
+                .layers
+                .iter()
+                .map(|l| OnCallLayer {
+                    id: Uuid::now_v7(),
+                    name: l.name.clone(),
+                    rotation_type: l.rotation_type,
+                    rotation_length_secs: l.rotation_length_secs,
+                    handoff_at: l.handoff_at,
+                    layer_order: l.layer_order,
+                    windows: l.windows.clone(),
+                    created_at: now,
+                    participants: l
+                        .participants
+                        .iter()
+                        .enumerate()
+                        .map(|(pos, p)| OnCallParticipant {
+                            id: Uuid::now_v7(),
+                            user_id: p.user_id,
+                            position: pos as i32,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            overrides: vec![],
+        }
+    }
 }
 
 fn default_timezone() -> String {
